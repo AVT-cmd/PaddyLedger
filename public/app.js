@@ -623,7 +623,7 @@ function purchaseForm(p) {
     field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160"') +
     field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160"') +
     field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
-    field(t('Customer email (optional)'), 'farmerEmail', d.farmerEmail || '', 'email', 'maxlength="254"') +
+    field(t('Farmer email (optional)'), 'farmerEmail', d.farmerEmail || '', 'email', 'maxlength="254" placeholder="' + esc(t('Optional')) + '"') +
     '<div class="span-2">' + field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') + '</div>' +
     '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
@@ -718,7 +718,7 @@ async function auditForm(p) {
   }).join('') || empty(t('No history'), t('No changes have been recorded.')));
 }
 function detailForm(p) {
-  const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Customer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
+  const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Farmer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
   [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Purchase value'), money(p.gross)],
   [t('Daduvai'), money(p.daduvai)], [t('Labour'), money(p.labour)], [t('Cash cutting'), money(p.cash)], [t('Net payable'), money(p.net)],
@@ -1299,6 +1299,7 @@ document.addEventListener('submit', async e => {
       case 'purchase-form': {
         const id = f.dataset.id;
         v.feesApplicable = f.elements.feesApplicable.checked;
+        v.farmerEmail = (v.farmerEmail || '').trim();
         const original = S.purchases.find(p => p.id === Number(id));
         if (original) v.revision = original.revision;
         v.purchaseAt = original && localInput(original.purchaseAt) === v.purchaseAt ? original.purchaseAt : iso(v.purchaseAt);

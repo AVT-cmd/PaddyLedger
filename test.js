@@ -295,6 +295,22 @@ test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', asy
       assert.equal(data.status, 200);
       assert.equal(data.body.company.name, 'V Farm');
       assert.equal(data.body.user.email, 'v@example.com');
+      const noEmailPurchase = await invoke({
+        method: 'POST', url: '/api/index.js?__path=/api/purchases',
+        headers: { host: 'example.vercel.app', cookie, 'content-type': 'application/json' },
+        body: {
+          farmer: 'Ravi', location: 'Eluru', farmerEmail: '', price: 2200,
+          bags: 10, bagWeight: 65, extraKg: 0, variety: 'Common', feesApplicable: false
+        },
+        socket: {}
+      });
+      assert.equal(noEmailPurchase.status, 201);
+      const dataAfter = await invoke({
+        method: 'GET', url: '/api/index.js?__path=/api/data',
+        headers: { host: 'example.vercel.app', cookie },
+        socket: {}
+      });
+      assert.equal(dataAfter.body.purchases[0].farmerEmail, '');
       const adminSetup = await invoke({
         method: 'POST', url: '/api/index.js?__path=/api/admin/setup',
         headers: { host: 'example.vercel.app', 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4' },
