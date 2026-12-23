@@ -1,12 +1,34 @@
 const http = require('node:http');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync, backup } = require('node:sqlite');
+const mailer = require('./mailer');
+
+const isVercel = Boolean(process.env.VERCEL);
+
+// Load .env if present without overriding existing process.env
+try {
+  const envFile = path.join(__dirname, '.env');
+  if (fs.existsSync(envFile)) {
+    for (const rawLine of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq === -1) continue;
+      const k = line.slice(0, eq).trim();
+      const v = line.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+      if (k && process.env[k] === undefined) process.env[k] = v;
+    }
+  }
+} catch {}
+
+let actualServerPort = Number(process.env.PORT || 3000);
 
 const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 3000);
-const dataDir = path.join(__dirname, 'data');
+const dataDir = isVercel ? path.join(os.tmpdir(), 'paddyledger') : path.join(__dirname, 'data');
 fs.mkdirSync(dataDir, { recursive: true });
 const db = new DatabaseSync(process.env.DB_PATH || path.join(dataDir, 'app.sqlite'));
 db.exec(`
@@ -79,6 +101,27 @@ db.exec(`
     created_at TEXT NOT NULL,
     is_read INTEGER NOT NULL DEFAULT 0
   );
+  CREATE TABLE IF NOT EXISTS platform_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS email_logs (
+    id INTEGER PRIMARY KEY,
+    company_id INTEGER REFERENCES companies(id),
+    view_token TEXT NOT NULL UNIQUE,
+    event_type TEXT NOT NULL,
+    recipients TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    html TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    sent_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS automated_runs (
+    run_key TEXT PRIMARY KEY,
+    ran_at TEXT NOT NULL
+  );
   INSERT OR IGNORE INTO plans VALUES ('Monthly', 0, 1), ('Yearly', 0, 12);
   CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id);
   CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id);
@@ -86,6 +129,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id);
   CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id);
   CREATE INDEX IF NOT EXISTS notifications_company ON notifications(company_id, id DESC);
+  CREATE INDEX IF NOT EXISTS email_logs_company ON email_logs(company_id, id DESC);
 `);
 if (!db.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'revision'))
   db.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
@@ -129,6 +173,10 @@ function email(v) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) fail(400, 'Enter a valid email address.');
   return e;
 }
+function optEmail(v) {
+  if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) return '';
+  return email(v);
+}
 function password(v) {
   if (typeof v !== 'string' || v.length < 8 || v.length > 200) fail(400, 'Password must be 8–200 characters.');
   return v;
@@ -153,6 +201,7 @@ function calculate(body, settings) {
     farmer: str(body.farmer, 'Farmer name'),
     location: str(body.location, 'Farmer location'),
     phone: optStr(body.phone, 30),
+    farmerEmail: optEmail(body.farmerEmail),
     notes: optStr(body.notes, 500),
     price: num(body.price, 'Price per quintal', 0.01, 1e6),
     bags: num(body.bags, 'Bags', 0, 1e6, true),
@@ -183,6 +232,7 @@ function calculateSale(body, settings) {
     buyer: str(body.buyer, 'Mill / buyer name'),
     location: optStr(body.location, 160),
     phone: optStr(body.phone, 30),
+    buyerEmail: optEmail(body.buyerEmail),
     vehicle: optStr(body.vehicle, 40),
     notes: optStr(body.notes, 500),
     price: num(body.price, 'Selling price per quintal', 0.01, 1e6),
@@ -258,8 +308,72 @@ function serializePurchase(p) {
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Paid' : totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
     overdue };
 }
+function getEmailSettings() {
+  let saved = {};
+  try {
+    const row = db.prepare("SELECT value FROM platform_settings WHERE key='email'").get();
+    if (row) saved = JSON.parse(row.value);
+  } catch {}
+  return {
+    companyEmail: saved.companyEmail || process.env.COMPANY_EMAIL || process.env.SMTP_USER || mailer.COMPANY_DEFAULT_EMAIL,
+    smtpHost: saved.smtpHost || process.env.SMTP_HOST || 'smtp.gmail.com',
+    smtpPort: Number(saved.smtpPort || process.env.SMTP_PORT || 465),
+    smtpUser: saved.smtpUser || process.env.SMTP_USER || mailer.COMPANY_DEFAULT_EMAIL,
+    smtpPass: saved.smtpPass || process.env.SMTP_PASS || '',
+    autoPaymentAlerts: saved.autoPaymentAlerts !== false,
+    autoFestivalGreetings: saved.autoFestivalGreetings !== false,
+    publicUrl: saved.publicUrl || process.env.PUBLIC_URL || ''
+  };
+}
+function publicEmailSettings() {
+  const cfg = getEmailSettings();
+  return {
+    companyEmail: cfg.companyEmail, smtpHost: cfg.smtpHost, smtpPort: cfg.smtpPort, smtpUser: cfg.smtpUser,
+    hasSmtpPass: Boolean(cfg.smtpPass), autoPaymentAlerts: cfg.autoPaymentAlerts,
+    autoFestivalGreetings: cfg.autoFestivalGreetings, publicUrl: cfg.publicUrl
+  };
+}
+function adminEmails() {
+  const cfg = getEmailSettings();
+  const rows = db.prepare("SELECT email FROM users WHERE role='admin' AND active=1").all().map(r => r.email);
+  return [...new Set([cfg.companyEmail, ...rows].filter(Boolean))];
+}
+function companyEmails(cid) {
+  return db.prepare('SELECT email FROM users WHERE company_id=? AND active=1').all(cid).map(r => r.email);
+}
+function purchaseRecipients(cid, farmerEmail, actorId) {
+  const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(cid).map(r => r.email);
+  const actor = actorId ? db.prepare('SELECT email FROM users WHERE id=?').get(actorId)?.email : '';
+  return [...new Set([farmerEmail, ...owners, actor, ...adminEmails()].filter(Boolean).map(x => String(x).toLowerCase()))];
+}
+function dispatchEmail({ companyId, eventType, recipients, build }) {
+  const to = [...new Set((recipients || []).filter(Boolean).map(x => String(x).trim().toLowerCase()))];
+  if (!to.length) return null;
+  const cfg = getEmailSettings();
+  const token = crypto.randomBytes(12).toString('hex');
+  const baseUrl = (cfg.publicUrl ||
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL :
+      process.env.VERCEL_URL ? 'https://' + process.env.VERCEL_URL :
+        'http://localhost:' + actualServerPort)).replace(/\/+$/, '');
+  const viewUrl = baseUrl + '/email/' + token;
+  const { subject, html } = build(viewUrl, cfg.companyEmail);
+  const canSend = Boolean(cfg.smtpPass) && process.env.DISABLE_SMTP !== '1';
+  const status = canSend ? 'sending' : 'queued';
+  const logId = Number(db.prepare(
+    'INSERT INTO email_logs(company_id,view_token,event_type,recipients,subject,html,status,error,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
+  ).run(companyId ?? null, token, eventType, to.join(', '), String(subject).slice(0, 300), html, status, '', now()).lastInsertRowid);
+  if (canSend) {
+    mailer.sendSmtpEmail(cfg, { to, subject, html }).then(() => {
+      db.prepare("UPDATE email_logs SET status='sent', sent_at=?, error='' WHERE id=?").run(now(), logId);
+    }).catch(err => {
+      db.prepare("UPDATE email_logs SET status='failed', error=? WHERE id=?").run(String(err.message || err).slice(0, 300), logId);
+    });
+  }
+  return { id: logId, viewToken: token, status };
+}
 function addPurchase(cid, uid, body) {
-  return transaction(() => {
+  let result;
+  const id = transaction(() => {
     const key = body.requestKey ? str(body.requestKey, 'Purchase reference', 100) : null;
     const existing = key && db.prepare('SELECT purchase_id FROM purchase_requests WHERE company_id=? AND request_key=?').get(cid, key);
     if (existing) return existing.purchase_id;
@@ -268,15 +382,24 @@ function addPurchase(cid, uid, body) {
     const initialPaise = Number(body.initialPaid) > 0 ? cents(num(body.initialPaid, 'Payment amount', 0.01, 1e8)) : 0;
     const remainingDue = Math.max(0, d.net - initialPaise);
     const { commitments, dueAt } = parseCommitments(body, remainingDue);
-    const id = Number(db.prepare('INSERT INTO purchases(company_id,created_by,created_at,details,due_at,commitments) VALUES(?,?,?,?,?,?)')
+    const newId = Number(db.prepare('INSERT INTO purchases(company_id,created_by,created_at,details,due_at,commitments) VALUES(?,?,?,?,?,?)')
       .run(cid, uid, now(), JSON.stringify(d), dueAt, JSON.stringify(commitments)).lastInsertRowid);
-    audit(id, uid, 'Created purchase', {});
-    if (key) db.prepare('INSERT INTO purchase_requests VALUES(?,?,?)').run(cid, key, id);
-    if (initialPaise > 0) writePayment(id, uid, {
+    audit(newId, uid, 'Created purchase', {});
+    if (key) db.prepare('INSERT INTO purchase_requests VALUES(?,?,?)').run(cid, key, newId);
+    if (initialPaise > 0) writePayment(newId, uid, {
       amount: body.initialPaid, paidAt: body.paidAt, method: body.method, requestKey: 'initial'
-    });
-    return id;
+    }, { skipEmail: true });
+    result = { c, p: serializePurchase(getPurchase(newId, cid)) };
+    return newId;
   });
+  if (result) {
+    dispatchEmail({
+      companyId: cid, eventType: 'purchase_created',
+      recipients: purchaseRecipients(cid, result.p.farmerEmail, uid),
+      build: (viewUrl, sender) => mailer.purchaseCreatedEmail(result.p, result.c.name, viewUrl, sender)
+    });
+  }
+  return id;
 }
 function getSale(id, cid) {
   const s = db.prepare('SELECT * FROM sales WHERE id=? AND company_id=?').get(id, cid);
@@ -295,7 +418,7 @@ function serializeSale(s) {
     ...d, payments, received, due, overpaid,
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Received' : received > 0 ? 'Partially Received' : 'Pending' };
 }
-function writeSalePayment(id, uid, body) {
+function writeSalePayment(id, uid, body, opts = {}) {
   const key = str(body.requestKey, 'Payment reference', 100);
   const existing = db.prepare('SELECT id FROM sale_payments WHERE sale_id=? AND request_key=?').get(id, key);
   if (existing) return existing.id;
@@ -310,28 +433,47 @@ function writeSalePayment(id, uid, body) {
   const actor = db.prepare('SELECT name FROM users WHERE id=?').get(uid).name;
   const buyer = JSON.parse(s.details).buyer;
   notify(s.company_id, 'payment', 'Mill receipt recorded', inr(amount) + ' received from ' + buyer + ' (' + method + ') by ' + actor + (notes ? ' · ' + notes : ''), 'sale', id);
+  if (!opts.skipEmail) {
+    const c = company(s.company_id);
+    const full = serializeSale(s);
+    dispatchEmail({
+      companyId: s.company_id, eventType: 'sale_payment',
+      recipients: purchaseRecipients(s.company_id, full.buyerEmail, uid),
+      build: (viewUrl, sender) => mailer.saleUpdateEmail(full, { amount, method }, actor, c.name, viewUrl, sender)
+    });
+  }
   return paymentId;
 }
 function addSale(cid, uid, body) {
-  return transaction(() => {
+  let created;
+  const id = transaction(() => {
     const key = body.requestKey ? str(body.requestKey, 'Sale reference', 100) : null;
     const existing = key && db.prepare('SELECT sale_id FROM sale_requests WHERE company_id=? AND request_key=?').get(cid, key);
     if (existing) return existing.sale_id;
     const c = company(cid);
     const d = calculateSale(body, c.settings);
-    const id = Number(db.prepare('INSERT INTO sales(company_id,created_by,created_at,details) VALUES(?,?,?,?)')
+    const newId = Number(db.prepare('INSERT INTO sales(company_id,created_by,created_at,details) VALUES(?,?,?,?)')
       .run(cid, uid, now(), JSON.stringify(d)).lastInsertRowid);
-    if (key) db.prepare('INSERT INTO sale_requests VALUES(?,?,?)').run(cid, key, id);
-    if (Number(body.initialReceived) > 0) writeSalePayment(id, uid, {
+    if (key) db.prepare('INSERT INTO sale_requests VALUES(?,?,?)').run(cid, key, newId);
+    if (Number(body.initialReceived) > 0) writeSalePayment(newId, uid, {
       amount: body.initialReceived, paidAt: body.paidAt, method: body.method, requestKey: 'initial'
-    });
-    return id;
+    }, { skipEmail: true });
+    created = { c, sale: serializeSale(getSale(newId, cid)), actor: db.prepare('SELECT name FROM users WHERE id=?').get(uid).name };
+    return newId;
   });
+  if (created) {
+    dispatchEmail({
+      companyId: cid, eventType: 'sale_recorded',
+      recipients: purchaseRecipients(cid, created.sale.buyerEmail, uid),
+      build: (viewUrl, sender) => mailer.saleUpdateEmail(created.sale, null, created.actor, created.c.name, viewUrl, sender)
+    });
+  }
+  return id;
 }
 function addPayment(id, uid, body) {
   return transaction(() => writePayment(id, uid, body));
 }
-function writePayment(id, uid, body) {
+function writePayment(id, uid, body, opts = {}) {
     const key = str(body.requestKey, 'Payment reference', 100);
     const existing = db.prepare('SELECT id FROM payments WHERE purchase_id=? AND request_key=?').get(id, key);
     if (existing) return existing.id;
@@ -347,13 +489,22 @@ function writePayment(id, uid, body) {
     const actor = db.prepare('SELECT name FROM users WHERE id=?').get(uid).name;
     const farmer = JSON.parse(p.details).farmer;
     notify(p.company_id, 'payment', 'Payment recorded', inr(amount) + ' paid to ' + farmer + ' (' + method + ') by ' + actor + (notes ? ' · ' + notes : ''), 'purchase', id);
+    if (!opts.skipEmail) {
+      const c = company(p.company_id);
+      const full = serializePurchase(p);
+      dispatchEmail({
+        companyId: p.company_id, eventType: 'payment_recorded',
+        recipients: purchaseRecipients(p.company_id, full.farmerEmail, uid),
+        build: (viewUrl, sender) => mailer.paymentRecordedEmail(full, { amount, method }, actor, c.name, viewUrl, sender)
+      });
+    }
     return paymentId;
 }
 function session(res, uid) {
   const token = crypto.randomBytes(32).toString('hex');
   db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
   db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(crypto.createHash('sha256').update(token).digest('hex'), uid, Date.now() + 7 * 86400000);
-  res.setHeader('Set-Cookie', 'paddy_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800' + (process.env.SECURE_COOKIES === '1' ? '; Secure' : ''));
+  res.setHeader('Set-Cookie', 'paddy_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
 }
 function sessionUser(req) {
   const token = /(?:^|;\s*)paddy_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
@@ -362,6 +513,13 @@ function sessionUser(req) {
     WHERE s.token=? AND s.expires>? AND u.active=1`).get(crypto.createHash('sha256').update(token).digest('hex'), Date.now());
 }
 function readBody(req) {
+  if (req.body !== undefined) {
+    if (typeof req.body === 'string') {
+      try { return Promise.resolve(req.body ? JSON.parse(req.body) : {}); }
+      catch { return Promise.reject(Object.assign(Error('Invalid JSON.'), { status: 400 })); }
+    }
+    return Promise.resolve(req.body || {});
+  }
   return new Promise((resolve, reject) => {
     let raw = '';
     req.on('data', chunk => { raw += chunk; if (raw.length > 100000) { reject(Object.assign(Error('Request too large.'), { status: 413 })); req.destroy(); } });
@@ -377,7 +535,8 @@ function owner(u) { if (u.role !== 'owner') fail(403, 'Owner access required.');
 function admin(u) { if (u.role !== 'admin') fail(403, 'Platform admin access required.'); }
 const attempts = new Map();
 function throttle(req) {
-  const ip = req.socket.remoteAddress;
+  const fwd = req.headers['x-forwarded-for'];
+  const ip = (fwd ? String(fwd).split(',')[0].trim() : '') || req.socket?.remoteAddress || 'unknown';
   const t = Date.now();
   const entry = attempts.get(ip) || { start: t, count: 0 };
   if (t - entry.start > 60000) { entry.start = t; entry.count = 0; }
@@ -388,7 +547,8 @@ async function api(req, res, url) {
   const route = url.pathname, method = req.method;
   if (!['GET', 'HEAD'].includes(method)) {
     const origin = req.headers.origin;
-    if (origin && new URL(origin).host !== req.headers.host) fail(403, 'Cross-origin requests are not allowed.');
+    const reqHost = req.headers['x-forwarded-host'] || req.headers.host;
+    if (origin && reqHost && new URL(origin).host !== reqHost) fail(403, 'Cross-origin requests are not allowed.');
     if (!req.headers['content-type']?.startsWith('application/json')) fail(415, 'JSON required.');
   }
   if (route === '/api/meta' && method === 'GET') {
@@ -435,6 +595,11 @@ async function api(req, res, url) {
       return makeUser(cid, name, mail, pass, 'owner');
     });
     const u = db.prepare('SELECT * FROM users WHERE id=?').get(uid);
+    dispatchEmail({
+      companyId: u.company_id, eventType: 'welcome',
+      recipients: [mail, ...adminEmails()],
+      build: (viewUrl, sender) => mailer.welcomeEmail(business, name, mail, viewUrl, sender)
+    });
     session(res, uid); return json(res, 201, { user: publicUser(u) });
   }
   const u = sessionUser(req);
@@ -446,6 +611,15 @@ async function api(req, res, url) {
     return json(res, 200, { ok: true });
   }
   if (route === '/api/me' && method === 'GET') return json(res, 200, { user: publicUser(u) });
+  const emailMatch = /^\/api\/emails\/(\d+)$/.exec(route);
+  if (emailMatch && method === 'GET') {
+    const eid = Number(emailMatch[1]);
+    const row = u.role === 'admin'
+      ? db.prepare('SELECT * FROM email_logs WHERE id=?').get(eid)
+      : db.prepare('SELECT * FROM email_logs WHERE id=? AND company_id=?').get(eid, u.company_id);
+    if (!row) fail(404, 'Email not found.');
+    return json(res, 200, { email: row });
+  }
   if (route === '/api/notifications/read' && method === 'POST') {
     const b = await readBody(req);
     if (u.role === 'admin') {
@@ -458,14 +632,134 @@ async function api(req, res, url) {
     return json(res, 200, { ok: true });
   }
   if (u.role === 'admin') {
-    if (route === '/api/admin' && method === 'GET') return json(res, 200, {
-      companies: db.prepare('SELECT id,name,plan,expires,active FROM companies ORDER BY id DESC').all(),
-      plans: db.prepare('SELECT * FROM plans').all(),
-      requests: db.prepare('SELECT r.*,c.name AS companyName FROM subscription_requests r JOIN companies c ON c.id=r.company_id ORDER BY r.id DESC').all(),
-      payments: db.prepare('SELECT p.*,c.name AS companyName FROM subscription_payments p JOIN companies c ON c.id=p.company_id ORDER BY p.id DESC LIMIT 100').all(),
-      revenue: db.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM subscription_payments').get().total,
-      notifications: db.prepare('SELECT * FROM notifications WHERE company_id IS NULL ORDER BY id DESC LIMIT 50').all()
-    });
+    const summarizeCompany = cRow => {
+      const ownerRow = db.prepare("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1").get(cRow.id);
+      const teamCounts = db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id=?').get(cRow.id);
+      const pRows = db.prepare('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC').all(cRow.id).map(serializePurchase);
+      const sRows = db.prepare('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC').all(cRow.id).map(serializeSale);
+      const pendingRequests = db.prepare('SELECT COUNT(*) AS n FROM subscription_requests WHERE company_id=? AND resolved=0').get(cRow.id).n;
+      const boughtQtl = pRows.reduce((s, p) => s + Number(p.quintals || 0), 0);
+      const soldQtl = sRows.reduce((s, x) => s + Number(x.quintals || 0), 0);
+      const lastDates = [...pRows.map(p => p.createdAt), ...sRows.map(x => x.createdAt)].filter(Boolean).sort();
+      const nowMs = Date.now(), expMs = Date.parse(cRow.expires);
+      const status = !cRow.active ? 'Suspended' : expMs < nowMs ? 'Expired' : expMs <= nowMs + 7 * 86400000 ? 'Expiring soon' : 'Active';
+      return {
+        id: cRow.id, name: cRow.name, plan: cRow.plan, expires: cRow.expires, active: Boolean(cRow.active), status,
+        ownerId: ownerRow?.id || null, ownerName: ownerRow?.name || '—', ownerEmail: ownerRow?.email || '—',
+        teamCount: Number(teamCounts?.total || 0), activeUsers: Number(teamCounts?.active || 0),
+        pendingRequests,
+        purchaseCount: pRows.length,
+        totalBags: pRows.reduce((s, p) => s + Number(p.bags || 0), 0),
+        totalQuintals: Math.round(boughtQtl * 1000) / 1000,
+        totalGross: pRows.reduce((s, p) => s + Number(p.gross || 0), 0),
+        totalNet: pRows.reduce((s, p) => s + Number(p.net || 0), 0),
+        totalPaid: pRows.reduce((s, p) => s + Number(p.paid || 0), 0),
+        totalDue: pRows.reduce((s, p) => s + Number(p.due || 0), 0),
+        overdueCount: pRows.filter(p => p.overdue).length,
+        saleCount: sRows.length,
+        totalSalesNet: sRows.reduce((s, x) => s + Number(x.net || 0), 0),
+        totalSalesDue: sRows.reduce((s, x) => s + Number(x.due || 0), 0),
+        stockQuintals: Math.round((boughtQtl - soldQtl) * 1000) / 1000,
+        lastActivityAt: lastDates.length ? lastDates[lastDates.length - 1] : null
+      };
+    };
+    if (route === '/api/admin' && method === 'GET') {
+      const companies = db.prepare('SELECT id,name,plan,expires,active FROM companies ORDER BY id DESC').all().map(summarizeCompany);
+      const emailCounts = db.prepare("SELECT SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed FROM email_logs").get();
+      const platformStats = {
+        totalCompanies: companies.length,
+        activeCompanies: companies.filter(c => c.status === 'Active' || c.status === 'Expiring soon').length,
+        expiringSoon: companies.filter(c => c.status === 'Expiring soon').length,
+        expiredCompanies: companies.filter(c => c.status === 'Expired').length,
+        suspendedCompanies: companies.filter(c => c.status === 'Suspended').length,
+        totalUsers: companies.reduce((s, c) => s + c.teamCount, 0),
+        totalPurchases: companies.reduce((s, c) => s + c.purchaseCount, 0),
+        totalQuintals: Math.round(companies.reduce((s, c) => s + c.totalQuintals, 0) * 1000) / 1000,
+        totalGross: companies.reduce((s, c) => s + c.totalGross, 0),
+        totalPaid: companies.reduce((s, c) => s + c.totalPaid, 0),
+        totalDue: companies.reduce((s, c) => s + c.totalDue, 0),
+        totalOverdue: companies.reduce((s, c) => s + c.overdueCount, 0),
+        totalSalesNet: companies.reduce((s, c) => s + c.totalSalesNet, 0),
+        emailsSent: Number(emailCounts?.sent || 0),
+        emailsFailed: Number(emailCounts?.failed || 0)
+      };
+      return json(res, 200, {
+        companies, platformStats,
+        plans: db.prepare('SELECT * FROM plans').all(),
+        requests: db.prepare('SELECT r.*,c.name AS companyName FROM subscription_requests r JOIN companies c ON c.id=r.company_id ORDER BY r.id DESC').all(),
+        payments: db.prepare('SELECT p.*,c.name AS companyName FROM subscription_payments p JOIN companies c ON c.id=p.company_id ORDER BY p.id DESC LIMIT 100').all(),
+        revenue: db.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM subscription_payments').get().total,
+        notifications: db.prepare('SELECT * FROM notifications WHERE company_id IS NULL ORDER BY id DESC LIMIT 50').all(),
+        emails: db.prepare('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs ORDER BY id DESC LIMIT 50').all(),
+        emailSettings: publicEmailSettings(),
+        festivals: mailer.FESTIVALS.map(f => ({ id: f.id, en: f.en, te: f.te, hi: f.hi }))
+      });
+    }
+    const detailMatch = /^\/api\/admin\/companies\/(\d+)$/.exec(route);
+    if (detailMatch && method === 'GET') {
+      const cid = Number(detailMatch[1]);
+      const cRow = db.prepare('SELECT id,name,plan,expires,active FROM companies WHERE id=?').get(cid);
+      if (!cRow) fail(404, 'Company not found.');
+      return json(res, 200, {
+        company: summarizeCompany(cRow),
+        team: db.prepare('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id').all(cid),
+        recentPurchases: db.prepare('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC LIMIT 15').all(cid).map(serializePurchase),
+        recentSales: db.prepare('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC LIMIT 10').all(cid).map(serializeSale),
+        payments: db.prepare('SELECT * FROM subscription_payments WHERE company_id=? ORDER BY id DESC LIMIT 30').all(cid),
+        requests: db.prepare('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC LIMIT 20').all(cid),
+        emails: db.prepare('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 15').all(cid)
+      });
+    }
+    const resetOwnerMatch = /^\/api\/admin\/companies\/(\d+)\/reset-owner-password$/.exec(route);
+    if (resetOwnerMatch && method === 'POST') {
+      const cid = Number(resetOwnerMatch[1]);
+      const b = await readBody(req);
+      const newPass = password(b.password);
+      const ownerRow = db.prepare("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1").get(cid);
+      if (!ownerRow) fail(404, 'Company owner not found.');
+      transaction(() => {
+        db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(newPass), ownerRow.id);
+        db.prepare('DELETE FROM sessions WHERE user_id=?').run(ownerRow.id);
+        notify(cid, 'admin', 'Owner password reset', 'Your owner password was reset by the platform administrator.', 'subscription', cid);
+      });
+      return json(res, 200, { ok: true });
+    }
+    if (route === '/api/admin/email-settings' && method === 'PUT') {
+      const b = await readBody(req);
+      const prev = getEmailSettings();
+      const next = {
+        companyEmail: email(b.companyEmail || prev.companyEmail),
+        smtpHost: str(b.smtpHost || prev.smtpHost, 'SMTP host', 160),
+        smtpPort: num(b.smtpPort || prev.smtpPort, 'SMTP port', 1, 65535, true),
+        smtpUser: str(b.smtpUser || b.companyEmail || prev.smtpUser, 'SMTP username', 254),
+        smtpPass: typeof b.smtpPass === 'string' && b.smtpPass.trim() ? b.smtpPass.trim() : prev.smtpPass,
+        autoPaymentAlerts: Boolean(b.autoPaymentAlerts),
+        autoFestivalGreetings: Boolean(b.autoFestivalGreetings),
+        publicUrl: optStr(b.publicUrl, 250)
+      };
+      db.prepare("INSERT OR REPLACE INTO platform_settings(key,value) VALUES('email',?)").run(JSON.stringify(next));
+      return json(res, 200, { ok: true, emailSettings: publicEmailSettings() });
+    }
+    if (route === '/api/admin/email-test' && method === 'POST') {
+      const b = await readBody(req);
+      const cfg = getEmailSettings();
+      const target = optEmail(b.to) || cfg.companyEmail;
+      const logged = dispatchEmail({
+        companyId: null, eventType: 'test',
+        recipients: [target],
+        build: (viewUrl, sender) => mailer.adminNoticeEmail('PaddyLedger', 'Automated Email Test', 'Your 3-language automated email service (English, Telugu, Hindi) is configured and ready.', viewUrl, sender)
+      });
+      return json(res, 201, { ok: true, email: logged });
+    }
+    if (route === '/api/admin/festivals/send' && method === 'POST') {
+      const b = await readBody(req);
+      const result = runAutomatedFestivals(str(b.festivalId, 'Festival', 60));
+      return json(res, 201, { ok: true, ...result });
+    }
+    if (route === '/api/admin/reminders/run' && method === 'POST') {
+      const result = runAutomatedReminders(true);
+      return json(res, 200, { ok: true, ...result });
+    }
     if (route === '/api/admin/plans' && method === 'POST') {
       const b = await readBody(req), name = str(b.name, 'Plan name', 40);
       const pricePaise = cents(num(b.price, 'Plan price', 0, 1e7));
@@ -478,16 +772,29 @@ async function api(req, res, url) {
       const b = await readBody(req);
       const title = str(b.title, 'Title', 120);
       const msg = str(b.body, 'Message', 500);
+      const targets = [];
       transaction(() => {
         if (b.companyId === 'all') {
-          for (const row of db.prepare('SELECT id FROM companies WHERE active=1').all())
+          for (const row of db.prepare('SELECT id,name FROM companies WHERE active=1').all()) {
             notify(row.id, 'admin', title, msg, 'subscription', row.id);
+            targets.push(row);
+          }
         } else {
           const cid = num(b.companyId, 'Company', 1, 1e9, true);
-          if (!db.prepare('SELECT id FROM companies WHERE id=?').get(cid)) fail(404, 'Company not found.');
+          const row = db.prepare('SELECT id,name FROM companies WHERE id=?').get(cid);
+          if (!row) fail(404, 'Company not found.');
           notify(cid, 'admin', title, msg, 'subscription', cid);
+          targets.push(row);
         }
       });
+      for (const row of targets) {
+        const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(row.id).map(r => r.email);
+        dispatchEmail({
+          companyId: row.id, eventType: 'admin_notice',
+          recipients: [...owners, ...adminEmails()],
+          build: (viewUrl, sender) => mailer.adminNoticeEmail(row.name, title, msg, viewUrl, sender)
+        });
+      }
       return json(res, 201, { ok: true });
     }
     const m = /^\/api\/admin\/companies\/(\d+)$/.exec(route);
@@ -498,9 +805,12 @@ async function api(req, res, url) {
       const cid = Number(m[1]), expires = timestamp(b.expires, 'Expiry');
       const amount = cents(num(b.amount ?? 0, 'Subscription payment', 0, 1e7));
       const note = optStr(b.note, 300);
+      let compName = '';
       transaction(() => {
-        const result = db.prepare('UPDATE companies SET plan=?, expires=?, active=? WHERE id=?').run(plan, expires, b.active ? 1 : 0, cid);
-        if (!result.changes) fail(404, 'Company not found.');
+        const existingComp = db.prepare('SELECT name FROM companies WHERE id=?').get(cid);
+        if (!existingComp) fail(404, 'Company not found.');
+        compName = existingComp.name;
+        db.prepare('UPDATE companies SET plan=?, expires=?, active=? WHERE id=?').run(plan, expires, b.active ? 1 : 0, cid);
         if (amount) db.prepare('INSERT INTO subscription_payments(company_id,plan,amount,at) VALUES(?,?,?,?)').run(cid, plan, amount, now());
         db.prepare('UPDATE subscription_requests SET resolved=1 WHERE company_id=? AND plan=?').run(cid, plan);
         const summary = 'Plan: ' + plan + ' · Valid until ' + expires.slice(0, 10) +
@@ -508,6 +818,12 @@ async function api(req, res, url) {
           (!b.active ? ' · Account suspended' : '') +
           (note ? ' · ' + note : '');
         notify(cid, 'admin', 'Subscription updated by Admin', summary, 'subscription', cid);
+      });
+      const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(cid).map(r => r.email);
+      dispatchEmail({
+        companyId: cid, eventType: 'subscription_update',
+        recipients: [...owners, ...adminEmails()],
+        build: (viewUrl, sender) => mailer.subscriptionUpdateEmail(compName, plan, expires, amount, Boolean(b.active), note, viewUrl, sender)
       });
       return json(res, 200, { ok: true });
     }
@@ -521,7 +837,8 @@ async function api(req, res, url) {
     const team = db.prepare('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id').all(c.id);
     const requests = db.prepare('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC').all(c.id);
     const notifications = db.prepare('SELECT * FROM notifications WHERE company_id=? ORDER BY id DESC LIMIT 50').all(c.id);
-    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, plans: db.prepare('SELECT * FROM plans').all() });
+    const emails = db.prepare('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30').all(c.id);
+    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans: db.prepare('SELECT * FROM plans').all() });
   }
   if (route === '/api/subscription/request' && method === 'POST') {
     owner(u); const b = await readBody(req), plan = str(b.plan, 'Plan');
@@ -587,21 +904,36 @@ async function api(req, res, url) {
         const farmer = JSON.parse(p.details).farmer;
         notify(c.id, 'reminder', 'Commitment updated', farmer + ' · ' + (commitments.length ? commitments.length + ' settlement(s) scheduled' : 'Commitment cleared') + ' by ' + u.name, 'purchase', id);
       });
+      const fullCommit = serializePurchase(getPurchase(id, c.id));
+      dispatchEmail({
+        companyId: c.id, eventType: 'commitment_updated',
+        recipients: purchaseRecipients(c.id, fullCommit.farmerEmail, u.id),
+        build: (viewUrl, sender) => mailer.commitmentUpdatedEmail(fullCommit, u.name, c.name, viewUrl, sender)
+      });
       return json(res, 200, { ok: true });
     }
     if (!sub && method === 'PATCH') {
       const b = await readBody(req);
+      let changedList = [];
       transaction(() => {
         const current = getPurchase(id, c.id);
         if (b.revision !== undefined && Number(b.revision) !== current.revision) fail(409, 'This purchase changed. Reopen it before editing.');
         const old = JSON.parse(current.details);
         const settings = { ...c.settings, varieties: [...new Set([...c.settings.varieties, old.variety])] };
         const updated = calculate(b, settings);
-        const labels = ['farmer','location','phone','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','daduvaiRate','labourRate','cashPercent','purchaseAt'];
-        const changes = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
+        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','daduvaiRate','labourRate','cashPercent','purchaseAt'];
+        changedList = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
         db.prepare('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?').run(JSON.stringify(updated), id);
-        if (changes.length) audit(id, u.id, 'Edited purchase', changes);
+        if (changedList.length) audit(id, u.id, 'Edited purchase', changedList);
       });
+      if (changedList.length) {
+        const fullUpdated = serializePurchase(getPurchase(id, c.id));
+        dispatchEmail({
+          companyId: c.id, eventType: 'purchase_updated',
+          recipients: purchaseRecipients(c.id, fullUpdated.farmerEmail, u.id),
+          build: (viewUrl, sender) => mailer.purchaseUpdatedEmail(fullUpdated, changedList, u.name, c.name, viewUrl, sender)
+        });
+      }
       return json(res, 200, { ok: true });
     }
   }
@@ -649,11 +981,107 @@ async function dailyBackup() {
     if (!fs.existsSync(target)) await backup(db, target);
   } catch (e) { console.error('Daily backup failed:', e.message); }
 }
-dailyBackup();
-setInterval(dailyBackup, 60 * 60 * 1000).unref();
+if (!isVercel && process.env.DISABLE_BACKUP !== '1') {
+  dailyBackup();
+  setInterval(dailyBackup, 60 * 60 * 1000).unref();
+}
+function runAutomatedReminders(force = false) {
+  const cfg = getEmailSettings();
+  if (!force && !cfg.autoPaymentAlerts) return { remindersSent: 0 };
+  const { ymd } = mailer.istDateParts();
+  const nowMs = Date.now();
+  const soonMs = nowMs + 2 * 86400000;
+  let remindersSent = 0;
+  for (const cRow of db.prepare('SELECT * FROM companies WHERE active=1').all()) {
+    const purchases = db.prepare('SELECT * FROM purchases WHERE company_id=?').all(cRow.id).map(serializePurchase);
+    for (const p of purchases) {
+      if (!(p.due > 0)) continue;
+      const list = p.commitments.length ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
+      let remPaid = Number(p.paid || 0);
+      for (const s of list) {
+        if (remPaid >= s.amount) { remPaid -= s.amount; continue; }
+        const dueMs = Date.parse(s.dueAt);
+        if (dueMs > soonMs) continue;
+        const overdue = dueMs < nowMs;
+        const runKey = 'rem:' + p.id + ':' + s.dueAt.slice(0, 10) + ':' + ymd;
+        if (!force && db.prepare('SELECT run_key FROM automated_runs WHERE run_key=?').get(runKey)) continue;
+        db.prepare('INSERT OR REPLACE INTO automated_runs(run_key,ran_at) VALUES(?,?)').run(runKey, now());
+        notify(cRow.id, 'reminder', overdue ? 'Overdue settlement' : 'Upcoming reminder',
+          p.farmer + ' · Purchase #' + p.id + ' · ' + inr(s.amount) + ' (' + s.dueAt.slice(0, 10) + ')', 'purchase', p.id);
+        dispatchEmail({
+          companyId: cRow.id, eventType: overdue ? 'payment_overdue' : 'payment_reminder',
+          recipients: purchaseRecipients(cRow.id, p.farmerEmail, p.createdBy),
+          build: (viewUrl, sender) => mailer.paymentReminderEmail(p, s, overdue, cRow.name, viewUrl, sender)
+        });
+        remindersSent++;
+      }
+    }
+    const expMs = Date.parse(cRow.expires);
+    if (expMs <= nowMs + 5 * 86400000) {
+      const subKey = 'sub:' + cRow.id + ':' + ymd;
+      if (force || !db.prepare('SELECT run_key FROM automated_runs WHERE run_key=?').get(subKey)) {
+        db.prepare('INSERT OR REPLACE INTO automated_runs(run_key,ran_at) VALUES(?,?)').run(subKey, now());
+        const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(cRow.id).map(r => r.email);
+        dispatchEmail({
+          companyId: cRow.id, eventType: 'subscription_reminder',
+          recipients: [...owners, ...adminEmails()],
+          build: (viewUrl, sender) => mailer.subscriptionUpdateEmail(cRow.name, cRow.plan, cRow.expires, 0, Boolean(cRow.active), expMs < nowMs ? 'Your subscription has expired. Please renew.' : 'Your subscription is expiring soon.', viewUrl, sender)
+        });
+        remindersSent++;
+      }
+    }
+  }
+  return { remindersSent };
+}
+function runAutomatedFestivals(forceFestivalId = null) {
+  const cfg = getEmailSettings();
+  if (!forceFestivalId && !cfg.autoFestivalGreetings) return { festival: null, count: 0 };
+  const { year } = mailer.istDateParts();
+  const festival = forceFestivalId
+    ? mailer.FESTIVALS.find(f => f.id === forceFestivalId)
+    : mailer.getTodayFestival();
+  if (!festival) return { festival: null, count: 0 };
+  const runKey = 'fest:' + festival.id + ':' + year;
+  if (!forceFestivalId && db.prepare('SELECT run_key FROM automated_runs WHERE run_key=?').get(runKey)) {
+    return { festival: festival.id, count: 0 };
+  }
+  if (!forceFestivalId) db.prepare('INSERT OR REPLACE INTO automated_runs(run_key,ran_at) VALUES(?,?)').run(runKey, now());
+  let count = 0;
+  for (const cRow of db.prepare('SELECT id,name FROM companies WHERE active=1').all()) {
+    const farmerMails = db.prepare('SELECT details FROM purchases WHERE company_id=?').all(cRow.id)
+      .map(r => { try { return JSON.parse(r.details).farmerEmail; } catch { return ''; } }).filter(Boolean);
+    const recipients = [...new Set([...companyEmails(cRow.id), ...farmerMails, ...adminEmails()])];
+    if (recipients.length) {
+      dispatchEmail({
+        companyId: cRow.id, eventType: 'festival_' + festival.id,
+        recipients,
+        build: (viewUrl, sender) => mailer.festivalEmail(festival, cRow.name, viewUrl, sender)
+      });
+      count += recipients.length;
+    }
+  }
+  if (!count) {
+    dispatchEmail({
+      companyId: null, eventType: 'festival_' + festival.id,
+      recipients: adminEmails(),
+      build: (viewUrl, sender) => mailer.festivalEmail(festival, 'PaddyLedger', viewUrl, sender)
+    });
+    count = adminEmails().length;
+  }
+  return { festival: festival.en, count };
+}
+if (!isVercel && process.env.DISABLE_AUTOMATION !== '1') {
+  setTimeout(() => {
+    try { runAutomatedReminders(); runAutomatedFestivals(); } catch (e) { console.error('Automation error:', e.message); }
+  }, 5000).unref();
+  setInterval(() => {
+    try { runAutomatedReminders(); runAutomatedFestivals(); } catch (e) { console.error('Automation error:', e.message); }
+  }, 60 * 60 * 1000).unref();
+}
 const staticFiles = { '/': ['index.html','text/html'], '/admin': ['index.html','text/html'], '/i18n.js': ['i18n.js','text/javascript'],
-  '/app.js': ['app.js','text/javascript'], '/style.css': ['style.css','text/css'], '/mark.svg': ['mark.svg','image/svg+xml'] };
-const server = http.createServer(async (req, res) => {
+  '/email-view.js': ['email-view.js','text/javascript'], '/app.js': ['app.js','text/javascript'],
+  '/style.css': ['style.css','text/css'], '/mark.svg': ['mark.svg','image/svg+xml'] };
+async function handleRequest(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -661,6 +1089,13 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
+    const ev = /^\/email\/([a-f0-9]{24})$/.exec(url.pathname);
+    if (ev && req.method === 'GET') {
+      const row = db.prepare('SELECT subject, html FROM email_logs WHERE view_token=?').get(ev[1]);
+      if (!row) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Email not found</h1>'); }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PaddyLedger Email</title><script src="/email-view.js" defer></script></head><body style="margin:0;background:#f4f5f0">' + row.html + '</body></html>');
+    }
     const file = staticFiles[url.pathname];
     if (!file || !['GET','HEAD'].includes(req.method)) return json(res, 404, { error: 'Not found.' });
     res.writeHead(200, { 'Content-Type': file[1] + '; charset=utf-8', 'Cache-Control': 'no-cache' });
@@ -669,9 +1104,13 @@ const server = http.createServer(async (req, res) => {
     if (!e.status) console.error(e);
     if (!res.headersSent) json(res, e.status || 500, { error: e.status ? e.message : 'Something went wrong. Please try again.' });
   }
-});
-server.listen(port, host, () => {
-  const actualPort = server.address().port;
-  console.log('PaddyLedger Trader Portal: http://localhost:' + actualPort);
-  console.log('PaddyLedger Admin Portal:  http://localhost:' + actualPort + '/admin');
-});
+}
+module.exports = handleRequest;
+if (require.main === module) {
+  const server = http.createServer(handleRequest);
+  server.listen(port, host, () => {
+    actualServerPort = server.address().port;
+    console.log('PaddyLedger Trader Portal: http://localhost:' + actualServerPort);
+    console.log('PaddyLedger Admin Portal:  http://localhost:' + actualServerPort + '/admin');
+  });
+}

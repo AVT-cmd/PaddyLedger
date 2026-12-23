@@ -45,7 +45,7 @@ function initials(s) { return String(s).split(/\s+/).slice(0, 2).map(x => x[0] |
 const app = document.querySelector('#app'), dialog = document.querySelector('#modal'), modalContent = document.querySelector('#modal-content');
 const isAdminPortal = typeof location !== 'undefined' && location.pathname.startsWith('/admin');
 const S = {
-  user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
+  user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
   query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '', auth: 'login', hasAdmin: true, menu: false, admin: null
 };
 function langSelect() {
@@ -69,7 +69,7 @@ async function api(url, method = 'GET', body) {
 async function refresh() {
   if (S.user?.role === 'admin') { S.admin = await api('admin'); return; }
   const d = await api('data');
-  Object.assign(S, { user: d.user, company: d.company, purchases: d.purchases, sales: d.sales || [], team: d.team, plans: d.plans, requests: d.requests, notifications: d.notifications || [] });
+  Object.assign(S, { user: d.user, company: d.company, purchases: d.purchases, sales: d.sales || [], team: d.team, plans: d.plans, requests: d.requests, notifications: d.notifications || [], emails: d.emails || [] });
 }
 function liveReminders() {
   const out = [];
@@ -132,14 +132,74 @@ function storedNotifications() {
 function notifBadgeCount() {
   return liveReminders().length + storedNotifications().filter(n => !n.is_read).length;
 }
+function storedEmails() {
+  return S.user?.role === 'admin' ? (S.admin?.emails || []) : (S.emails || []);
+}
+function emailStatusBadge(status) {
+  const cls = status === 'failed' ? 'overdue' : status === 'sent' ? '' : 'partial';
+  const label = status === 'sent' ? 'Sent' : status === 'failed' ? 'Failed' : status === 'sending' ? 'Sending' : 'Queued';
+  return '<span class="badge ' + cls + '">' + esc(t(label)) + '</span>';
+}
+function emailLogHtml(list) {
+  if (!list.length) return empty(t('No emails logged yet.'), '');
+  return list.map(e =>
+    '<div class="notif-item"><div><div class="notif-meta">' + emailStatusBadge(e.status) + '<b>' + esc(e.subject) + '</b></div>' +
+    '<div class="notif-body small muted">' + esc(t('Recipients')) + ': ' + esc(e.recipients) + '</div>' +
+    '<div class="notif-time">' + esc(timeText(e.created_at)) + (e.error ? ' · ' + esc(e.error) : '') + '</div></div>' +
+    '<button type="button" class="secondary" style="min-height:32px;padding:5px 10px;font-size:12px" data-action="email-preview" data-id="' + e.id + '">' + esc(t('Preview')) + '</button></div>').join('');
+}
+async function emailPreviewModal(emailId) {
+  const data = await api('emails/' + emailId);
+  const em = data.email;
+  modal(t('Email preview'),
+    '<div class="notif-meta">' + emailStatusBadge(em.status) + '<b>' + esc(em.subject) + '</b></div>' +
+    '<div class="small muted">' + esc(t('Recipients')) + ': ' + esc(em.recipients) + ' · ' + esc(timeText(em.created_at)) + '</div>' +
+    '<div class="email-lang-bar">' +
+      '<button type="button" class="secondary" data-email-lang="en" style="min-height:32px;padding:5px 12px;font-size:12px;background:#d8eb9c;color:#183e30">English</button>' +
+      '<button type="button" class="secondary" data-email-lang="te" style="min-height:32px;padding:5px 12px;font-size:12px">తెలుగు</button>' +
+      '<button type="button" class="secondary" data-email-lang="hi" style="min-height:32px;padding:5px 12px;font-size:12px">हिन्दी</button>' +
+      '<button type="button" class="ghost" data-email-lang="all" style="min-height:32px;padding:5px 12px;font-size:12px">' + esc(t('All 3')) + '</button>' +
+    '</div>' +
+    '<div class="email-preview-frame">' + em.html + '</div>', true);
+}
+function adminEmailModal() {
+  const cfg = S.admin?.emailSettings || { companyEmail: 'traderledgeradmin@gmail.com', smtpHost: 'smtp.gmail.com', smtpPort: 465, smtpUser: 'traderledgeradmin@gmail.com', hasSmtpPass: false, autoPaymentAlerts: true, autoFestivalGreetings: true, publicUrl: '' };
+  const fests = S.admin?.festivals || [];
+  modal(t('Email & Automation'),
+    '<form id="email-settings-form"><div class="form-grid cols-3">' +
+    field(t('Company sender email'), 'companyEmail', cfg.companyEmail, 'email', 'required maxlength="254"') +
+    field(t('SMTP host'), 'smtpHost', cfg.smtpHost, 'text', 'required maxlength="160"') +
+    field(t('SMTP port'), 'smtpPort', cfg.smtpPort, 'number', 'required min="1" max="65535" step="1"') +
+    field(t('SMTP username'), 'smtpUser', cfg.smtpUser, 'text', 'required maxlength="254"') +
+    field(t('Gmail App Password'), 'smtpPass', '', 'password', 'placeholder="' + esc(cfg.hasSmtpPass ? t('Leave blank to keep saved') : '') + '" autocomplete="new-password"') +
+    field(t('Public URL (optional)'), 'publicUrl', cfg.publicUrl || '', 'text', 'maxlength="250" placeholder="http://localhost:3000"') +
+    '</div><div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:12px">' +
+    '<label class="checkline"><input name="autoPaymentAlerts" type="checkbox" ' + (cfg.autoPaymentAlerts ? 'checked' : '') + '> ' + esc(t('Auto payment alerts')) + '</label>' +
+    '<label class="checkline"><input name="autoFestivalGreetings" type="checkbox" ' + (cfg.autoFestivalGreetings ? 'checked' : '') + '> ' + esc(t('Auto festival greetings')) + '</label>' +
+    '</div>' + formEnd(t('Save settings')) +
+    '<div class="form-section"><div class="toolbar" style="margin:0">' +
+    btn(t('Send test email'), 'email-test', 'bell', 'secondary') +
+    btn(t('Run payment alerts'), 'run-reminders', 'clock', 'secondary') +
+    '<select id="festival-select" aria-label="Festival">' +
+      fests.map(f => '<option value="' + esc(f.id) + '">' + esc(f.en + ' / ' + f.te + ' / ' + f.hi) + '</option>').join('') +
+    '</select>' +
+    btn(t('Send festival greeting'), 'send-festival', 'plus', 'primary') +
+    '</div></div>', true);
+}
 function notificationsModal() {
   const isAdmin = S.user?.role === 'admin';
-  const tabs = isAdmin ? [['all', 'All'], ['reminder', 'Reminders'], ['admin', 'Admin']]
-    : [['all', 'All'], ['reminder', 'Reminders'], ['payment', 'Payments'], ['admin', 'Admin']];
+  const tabs = isAdmin ? [['all', 'All'], ['reminder', 'Reminders'], ['admin', 'Admin'], ['emails', 'Emails']]
+    : [['all', 'All'], ['reminder', 'Reminders'], ['payment', 'Payments'], ['admin', 'Admin'], ['emails', 'Emails']];
   if (!tabs.some(([k]) => k === S.notifTab)) S.notifTab = 'all';
+  const hasUnread = storedNotifications().some(n => !n.is_read);
+  const tabsHtml = '<div class="segments">' + tabs.map(([k, l]) =>
+    '<button type="button" data-action="notif-tab" data-value="' + k + '" class="' + (S.notifTab === k ? 'selected' : '') + '">' + esc(t(l)) + '</button>').join('') + '</div>';
+  if (S.notifTab === 'emails') {
+    modal(t('Notifications'), '<div class="notif-bar">' + tabsHtml + '</div><div class="notif-list">' + emailLogHtml(storedEmails()) + '</div>', true);
+    return;
+  }
   const reminders = liveReminders().filter(r => S.notifTab === 'all' || r.category === S.notifTab);
   const stored = storedNotifications().filter(n => S.notifTab === 'all' || n.category === S.notifTab);
-  const hasUnread = storedNotifications().some(n => !n.is_read);
   const catLabel = c => c === 'payment' ? t('Payment') : c === 'reminder' ? t('Reminder') : t('Admin');
   const remHtml = reminders.map(r =>
     '<div class="notif-item ' + r.kind + '"><div><div class="notif-meta"><span class="badge ' + (r.kind === 'urgent' ? 'overdue' : 'partial') + '">' + esc(catLabel(r.category)) +
@@ -151,8 +211,6 @@ function notificationsModal() {
     '</span><b>' + esc(t(n.title)) + '</b></div><div class="notif-body">' + esc(n.body) + '</div><div class="notif-time">' + esc(timeText(n.created_at)) + '</div></div>' +
     (n.ref_type ? '<button type="button" class="ghost" style="min-height:32px;padding:5px 10px;font-size:12px" data-action="notif-open" data-id="' + n.id + '" data-ref-type="' + esc(n.ref_type) + '" data-ref-id="' + (n.ref_id || 0) + '" data-read="' + (n.is_read ? 1 : 0) + '">' + esc(t('Open')) + '</button>' : '') +
     '</div>').join('');
-  const tabsHtml = '<div class="segments">' + tabs.map(([k, l]) =>
-    '<button type="button" data-action="notif-tab" data-value="' + k + '" class="' + (S.notifTab === k ? 'selected' : '') + '">' + esc(t(l)) + '</button>').join('') + '</div>';
   const listHtml = (remHtml + storedHtml) || empty(t('No notifications'), t('You are all caught up.'));
   modal(t('Notifications'), '<div class="notif-bar">' + tabsHtml + (hasUnread ? btn(t('Mark all read'), 'mark-all-read', '', 'ghost') : '') + '</div><div class="notif-list">' + listHtml + '</div>');
 }
@@ -167,7 +225,9 @@ function navButton(name, ico) {
   return '<button class="nav-item ' + (S.page === name ? 'active' : '') + '" data-nav="' + esc(name) + '">' + icon(ico) + esc(t(name)) + '</button>';
 }
 function shell() {
-  const groups = S.user.role === 'admin' ? [['Platform', [['Admin console', 'shield']]]] : navGroups;
+  const groups = S.user.role === 'admin'
+    ? [['Platform', [['Admin console', 'grid'], ['Traders', 'users'], ['Billing & plans', 'card'], ['Email automation', 'bell']]]]
+    : navGroups;
   const side = groups.map(([label, links]) => '<div class="nav-label">' + esc(t(label)) + '</div>' +
     links.filter(([n]) => S.user.role !== 'employee' || !['Team members', 'Settings', 'Subscription'].includes(n)).map(([n, i]) => navButton(n, i)).join('')).join('');
   const companyName = S.company?.name || t('Platform administration');
@@ -551,15 +611,16 @@ function formEnd(label) {
 }
 function purchaseForm(p) {
   const s = S.company.settings, d = p || {
-    farmer: '', location: '', phone: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
+    farmer: '', location: '', phone: '', farmerEmail: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
     variety: s.varieties[0], feesApplicable: true, daduvaiRate: s.daduvai, labourRate: s.labour, cashPercent: s.cashPercent, purchaseAt: new Date()
   };
   modal(t(p ? 'Edit purchase details' : 'New purchase'),
     '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
-    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-4">' +
+    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-5">' +
     field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160"') +
     field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160"') +
     field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
+    field(t('Customer email (optional)'), 'farmerEmail', d.farmerEmail || '', 'email', 'maxlength="254"') +
     field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') +
     '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
@@ -654,7 +715,7 @@ async function auditForm(p) {
   }).join('') || empty(t('No history'), t('No changes have been recorded.')));
 }
 function detailForm(p) {
-  const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
+  const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Customer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
   [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Purchase value'), money(p.gross)],
   [t('Daduvai'), money(p.daduvai)], [t('Labour'), money(p.labour)], [t('Cash cutting'), money(p.cash)], [t('Net payable'), money(p.net)],
@@ -690,15 +751,16 @@ function receiptForm(p) {
 }
 function saleForm(s) {
   const cfg = S.company.settings, d = s || {
-    buyer: '', location: '', phone: '', vehicle: '', notes: '', price: '', bags: '', bagWeight: cfg.bagWeight, extraKg: 0,
+    buyer: '', location: '', phone: '', buyerEmail: '', vehicle: '', notes: '', price: '', bags: '', bagWeight: cfg.bagWeight, extraKg: 0,
     variety: cfg.varieties[0], transport: 0, saleAt: new Date()
   };
   modal(t(s ? 'Edit mill dispatch' : 'New mill dispatch'),
     '<form id="sale-form" data-id="' + (s?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
-    '<div class="form-section"><h3>' + esc(t('Mill / buyer details')) + '</h3><div class="form-grid cols-4">' +
+    '<div class="form-section"><h3>' + esc(t('Mill / buyer details')) + '</h3><div class="form-grid cols-5">' +
     field(t('Mill / buyer name'), 'buyer', d.buyer, 'text', 'required list="buyer-list" maxlength="160"') +
     field(t('Location'), 'location', d.location || '', 'text', 'maxlength="160"') +
     field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
+    field(t('Buyer email (optional)'), 'buyerEmail', d.buyerEmail || '', 'email', 'maxlength="254"') +
     field(t('Vehicle / lorry no.'), 'vehicle', d.vehicle || '', 'text', 'maxlength="40"') +
     '</div><datalist id="buyer-list">' + [...new Set(S.sales.map(x => x.buyer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist></div><div class="form-section"><h3>' + esc(t('Dispatch details')) + '</h3><div class="form-grid cols-4">' +
@@ -785,27 +847,142 @@ function subscriptionPage() {
       '</b> · ' + esc(t(r.resolved ? 'Resolved' : 'Pending')) + '<div class="muted small">' + esc(timeText(r.created_at)) + '</div></div>').join('') ||
       '<p class="muted small">' + esc(t('No requests yet.')) + '</p>') + '</div></section>';
 }
+function companyStatusBadge(status) {
+  const cls = status === 'Suspended' || status === 'Expired' ? 'overdue' : status === 'Expiring soon' ? 'partial' : '';
+  return '<span class="badge ' + cls + '">' + esc(t(status || 'Active')) + '</span>';
+}
+function adminTraderRow(c) {
+  const status = c.status || (c.active ? 'Active' : 'Suspended');
+  return '<tr>' +
+    '<td><div class="cell-main">' + esc(c.name) + '</div><div class="cell-sub">' + esc(c.ownerName || '—') + ' · ' + esc(c.ownerEmail || '—') + '</div></td>' +
+    '<td>' + esc(c.activeUsers ?? c.teamCount ?? 0) + ' / ' + esc(c.teamCount ?? 0) + '</td>' +
+    '<td><div class="cell-main">' + esc(t('{n} qtl', { n: count(c.totalQuintals || 0) })) + '</div><div class="cell-sub">' + esc(t('{n} purchases', { n: c.purchaseCount || 0 })) + '</div></td>' +
+    '<td><div class="cell-main">' + compact(c.totalGross || 0) + '</div><div class="cell-sub">' + esc(t('Stock')) + ': ' + esc(t('{n} qtl', { n: count(c.stockQuintals || 0) })) + '</div></td>' +
+    '<td><div class="cell-main">' + compact(c.totalDue || 0) + '</div>' + (c.overdueCount ? '<span class="badge overdue">' + esc(t('{n} overdue', { n: c.overdueCount })) + '</span>' : '') + '</td>' +
+    '<td><div>' + esc(c.plan) + '</div><div class="cell-sub">' + esc(dateText(c.expires)) + '</div></td>' +
+    '<td>' + companyStatusBadge(status) + '</td>' +
+    '<td class="small muted">' + esc(c.lastActivityAt ? timeText(c.lastActivityAt) : t('No activity yet')) + '</td>' +
+    '<td><button class="link-btn" data-action="admin-company-detail" data-id="' + c.id + '">' + esc(t('Details')) + '</button> · <button class="link-btn" data-action="admin-company" data-id="' + c.id + '">' + esc(t('Manage')) + '</button></td>' +
+  '</tr>';
+}
+function adminTradersTable(rows) {
+  if (!rows.length) return empty(t('No matching purchases'), t('Try changing your filters.'));
+  return '<div class="table-wrap"><table><thead><tr>' +
+    '<th>' + esc(t('Company')) + ' / ' + esc(t('Owner')) + '</th>' +
+    '<th>' + esc(t('Team')) + '</th>' +
+    '<th>' + esc(t('Volume')) + '</th>' +
+    '<th>' + esc(t('Purchase value')) + '</th>' +
+    '<th>' + esc(t('Dues')) + '</th>' +
+    '<th>' + esc(t('Plan')) + '</th>' +
+    '<th>' + esc(t('Status')) + '</th>' +
+    '<th>' + esc(t('Last activity')) + '</th>' +
+    '<th>' + esc(t('Actions')) + '</th>' +
+  '</tr></thead><tbody>' + rows.map(adminTraderRow).join('') + '</tbody></table></div>';
+}
+function filteredAdminCompanies() {
+  const q = (S.query || '').toLowerCase();
+  return (S.admin?.companies || []).filter(c => {
+    const st = c.status || (c.active ? 'Active' : 'Suspended');
+    return (!q || [c.name, c.ownerName, c.ownerEmail, c.plan].join(' ').toLowerCase().includes(q)) &&
+      (S.status === 'All statuses' || st === S.status);
+  });
+}
 function adminPage() {
   const a = S.admin;
-  return head(t('Admin console'), t('Manage trader subscriptions and platform access.'),
-    '<div class="head-actions">' + btn(t('Send notice'), 'admin-notify', 'bell', 'primary') + btn(t('Set plan pricing'), 'plan', 'edit', 'secondary') + '</div>') +
-    '<div class="stats">' + stat(t('Companies'), count(a.companies.length), t('Registered traders'), 'users', 'green') +
-    stat(t('Active accounts'), count(a.companies.filter(c => c.active && Date.parse(c.expires) > Date.now()).length), t('Current access'), 'shield', 'blue') +
-    stat(t('Recorded revenue'), compact(a.revenue), t('Subscription payments'), 'coins', 'gold') +
-    stat(t('Pending requests'), count(a.requests.filter(r => !r.resolved).length), t('Awaiting review'), 'card', 'rose') + '</div>' +
-    '<section class="panel"><div class="panel-head" style="padding-bottom:15px"><h2>' + esc(t('Trading companies')) + '</h2></div><div class="table-wrap"><table>' +
-    '<thead><tr><th>' + esc(t('Company')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Expiry')) + '</th><th>' + esc(t('Access')) + '</th><th></th></tr></thead><tbody>' +
-    a.companies.map(c => '<tr><td class="cell-main">' + esc(c.name) + '</td><td>' + esc(c.plan) + '</td><td>' + esc(dateText(c.expires)) +
-      '</td><td>' + esc(t(c.active ? 'Active' : 'Suspended')) + '</td><td><button class="link-btn" data-action="admin-company" data-id="' + c.id +
-      '">' + esc(t('Manage')) + '</button></td></tr>').join('') + '</tbody></table></div></section>' +
-    '<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>' + esc(t('Subscription requests')) + '</h2></div><div class="panel-body">' +
-    (a.requests.map(r => '<div class="history-item"><b>' + esc(r.companyName) + '</b> · ' + esc(r.plan) + ' · ' +
-      esc(t(r.resolved ? 'Resolved' : 'Pending')) + '<div class="muted small">' + esc(timeText(r.created_at)) + '</div></div>').join('') ||
+  const st = a.platformStats || {
+    totalCompanies: a.companies.length,
+    activeCompanies: a.companies.filter(c => c.active && Date.parse(c.expires) > Date.now()).length,
+    expiringSoon: 0, expiredCompanies: 0,
+    totalUsers: 0, totalPurchases: 0, totalQuintals: 0, totalGross: 0, totalDue: 0, totalOverdue: 0
+  };
+  const pendingReqs = (a.requests || []).filter(r => !r.resolved);
+  const urgentCos = (a.companies || []).filter(c => c.status === 'Expired' || c.status === 'Expiring soon');
+  const attentionHtml = (pendingReqs.map(r =>
+    '<div class="attention-item"><div><div class="cell-main">' + esc(r.companyName) + '</div><div class="small muted">' + esc(t('Pending plan request')) + ' · ' + esc(r.plan) + '</div></div>' +
+    btn(t('Approve'), 'admin-company', 'card', 'primary', 'data-id="' + r.company_id + '"') + '</div>').join('') +
+    urgentCos.map(c =>
+      '<div class="attention-item ' + (c.status === 'Expired' ? 'urgent' : '') + '"><div><div class="cell-main">' + esc(c.name) + '</div><div class="small muted">' +
+      esc(t(c.status === 'Expired' ? 'Subscription expired' : 'Subscription expiring soon')) + ' · ' + esc(dateText(c.expires)) + '</div></div>' +
+      btn(t('Manage'), 'admin-company', 'settings', 'secondary', 'data-id="' + c.id + '"') + '</div>').join(''));
+  return head(t('Platform overview'), t('Complete snapshot of all trading companies, volume and billing.'),
+    '<div class="head-actions">' + btn(t('Export CSV'), 'export-traders', 'download', 'secondary') + btn(t('Send notice'), 'admin-notify', 'bell', 'primary') + btn(t('Email & Automation'), 'admin-email', 'settings', 'secondary') + '</div>') +
+    '<div class="stats">' +
+    stat(t('Companies'), count(st.totalCompanies), t('{active} active · {expiring} expiring · {expired} expired', { active: st.activeCompanies, expiring: st.expiringSoon, expired: st.expiredCompanies }), 'users', 'green') +
+    stat(t('Platform volume'), compact(st.totalGross), t('{qtl} qtl · {n} purchases', { qtl: count(st.totalQuintals), n: st.totalPurchases }), 'grain', 'blue') +
+    stat(t('Total dues'), compact(st.totalDue), t('{n} overdue', { n: st.totalOverdue }), 'wallet', 'rose') +
+    stat(t('Recorded revenue'), compact(a.revenue), t('{n} pending requests', { n: pendingReqs.length }), 'coins', 'gold') + '</div>' +
+    '<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>' + esc(t('Needs attention')) + '</h2></div><div class="panel-body">' +
+    (attentionHtml ? '<div class="attention-grid">' + attentionHtml + '</div>' : empty(t('No urgent items'), t('All accounts and requests are in good standing.'))) +
+    '</div></section>' +
+    '<section class="panel"><div class="panel-head" style="padding-bottom:15px"><h2>' + esc(t('Trading companies')) + '</h2><button class="link-btn" data-nav="Traders">' + esc(t('View all')) + ' ' + icon('arrow') + '</button></div>' +
+    adminTradersTable((a.companies || []).slice(0, 8)) + '</section>';
+}
+function adminTradersPage() {
+  const statusOpts = ['All statuses', 'Active', 'Expiring soon', 'Expired', 'Suspended'].map(x =>
+    '<option value="' + esc(x) + '" ' + (S.status === x ? 'selected' : '') + '>' + esc(t(x)) + '</option>').join('');
+  return head(t('Trader directory'), t("Inspect every registered trader's team, purchases, stock and payments."),
+    '<div class="head-actions">' + btn(t('Export CSV'), 'export-traders', 'download', 'secondary') + btn(t('Send notice'), 'admin-notify', 'bell', 'primary') + '</div>') +
+    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search company, owner name or email')) + '" value="' + esc(S.query) + '">' +
+    '<select id="status-filter" aria-label="' + esc(t('Status')) + '">' + statusOpts + '</select>' +
+    btn(t('Clear'), 'clear-filters', '', 'ghost') + '</div>' +
+    '<section class="panel" id="admin-traders-results">' + adminTradersTable(filteredAdminCompanies()) + '</section>';
+}
+function adminBillingPage() {
+  const a = S.admin;
+  return head(t('Subscriptions & billing'), t('Manage plan prices, renewal requests and subscription revenue.'),
+    btn(t('Set plan pricing'), 'plan', 'edit', 'primary')) +
+    '<div class="plan-cards" style="margin-bottom:16px">' + (a.plans || []).map(p =>
+      '<div class="plan-card"><div class="eyebrow">' + esc(p.name) + '</div><div class="plan-price">' + (p.price ? money(p.price) : t('Price set by administrator')) +
+      '</div><div class="small muted">' + esc(t('{months} month(s) · {price}', { months: p.months, price: p.price ? money(p.price) : '₹0' })) + '</div></div>').join('') + '</div>' +
+    '<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>' + esc(t('Subscription requests')) + '</h2></div><div class="panel-body">' +
+    ((a.requests || []).map(r => '<div class="notif-item ' + (r.resolved ? '' : 'soon') + '"><div><div class="notif-meta"><b>' + esc(r.companyName) + '</b><span class="badge ' + (r.resolved ? '' : 'partial') + '">' + esc(t(r.resolved ? 'Resolved' : 'Pending')) +
+      '</span></div><div class="small muted">' + esc(r.plan) + ' · ' + esc(timeText(r.created_at)) + '</div></div>' +
+      (!r.resolved ? btn(t('Approve'), 'admin-company', 'card', 'primary', 'data-id="' + r.company_id + '"') : '') + '</div>').join('') ||
       '<p class="muted">' + esc(t('No requests yet.')) + '</p>') + '</div></section>' +
-    '<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>' + esc(t('Subscription payment history')) + '</h2></div><div class="panel-body">' +
-    ((a.payments || []).map(p => '<div class="history-item"><b>' + esc(p.companyName) + '</b> · ' + money(p.amount) +
-      '<div class="muted small">' + esc(p.plan) + ' · ' + esc(timeText(p.at)) + '</div></div>').join('') ||
-      '<p class="muted">' + esc(t('No payments recorded.')) + '</p>') + '</div></section>';
+    '<section class="panel"><div class="panel-head" style="padding-bottom:12px"><h2>' + esc(t('Subscription payment history')) + '</h2></div>' +
+    '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Company')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Payment date & time')) + '</th></tr></thead><tbody>' +
+    ((a.payments || []).map(p => '<tr><td class="cell-main">' + esc(p.companyName) + '</td><td>' + esc(p.plan) + '</td><td class="cell-main">' + money(p.amount) + '</td><td>' + esc(timeText(p.at)) + '</td></tr>').join('') ||
+      '<tr><td colspan="4" class="muted">' + esc(t('No payments recorded.')) + '</td></tr>') + '</tbody></table></div></section>';
+}
+function adminAutomationPage() {
+  const a = S.admin;
+  const cfg = a.emailSettings || { companyEmail: 'traderledgeradmin@gmail.com', hasSmtpPass: false, autoPaymentAlerts: true, autoFestivalGreetings: true };
+  const st = a.platformStats || { emailsSent: 0, emailsFailed: 0 };
+  return head(t('Automated email service'), t('Configure company Gmail SMTP, auto alerts, festival greetings and logs.'),
+    '<div class="head-actions">' + btn(t('Email & Automation'), 'admin-email', 'settings', 'primary') + btn(t('Send notice'), 'admin-notify', 'bell', 'secondary') + '</div>') +
+    '<div class="status-banner ' + (cfg.hasSmtpPass ? '' : 'warn') + '"><div><div class="cell-main">' + esc(cfg.companyEmail) +
+    '</div><div class="small muted">' + esc(t(cfg.hasSmtpPass ? 'SMTP connected' : 'SMTP not configured')) + ' · ' + esc(t('Sent')) + ': ' + count(st.emailsSent || 0) + ' · ' + esc(t('Failed')) + ': ' + count(st.emailsFailed || 0) + '</div></div>' +
+    '<div class="head-actions">' + btn(t('Send test email'), 'email-test', 'bell', 'secondary') + btn(t('Run payment alerts'), 'run-reminders', 'clock', 'secondary') + '</div></div>' +
+    '<section class="panel"><div class="panel-head"><h2>' + esc(t('Automated email log')) + '</h2></div><div class="panel-body"><div class="notif-list">' +
+    emailLogHtml(a.emails || []) + '</div></div></section>';
+}
+async function adminCompanyDetail(id) {
+  const data = await api('admin/companies/' + id);
+  const c = data.company;
+  const teamHtml = (data.team || []).map(u => '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc(t(u.role)) + '</td><td>' + esc(t(u.active ? 'Active' : 'Disabled')) + '</td></tr>').join('') || '<tr><td colspan="4" class="muted">—</td></tr>';
+  const purchHtml = (data.recentPurchases || []).map(p => '<tr><td>' + esc(dateText(p.purchaseAt)) + '</td><td class="cell-main">' + esc(p.farmer) + '</td><td>' + esc(p.variety) + '</td><td>' + esc(t('{n} qtl', { n: count(p.quintals) })) + '</td><td>' + money(p.net) + '</td><td>' + money(p.paid) + '</td><td>' + money(p.due) + '</td><td>' + badge(p) + '</td><td>' + esc(p.employee) + '</td></tr>').join('') || '<tr><td colspan="9" class="muted">' + esc(t('No purchases yet')) + '</td></tr>';
+  const salesHtml = (data.recentSales || []).map(s => '<tr><td>' + esc(dateText(s.saleAt)) + '</td><td class="cell-main">' + esc(s.buyer) + '</td><td>' + esc(s.variety) + '</td><td>' + esc(t('{n} qtl', { n: count(s.quintals) })) + '</td><td>' + money(s.net) + '</td><td>' + money(s.due) + '</td><td>' + saleBadge(s) + '</td></tr>').join('') || '<tr><td colspan="7" class="muted">' + esc(t('No mill dispatches yet')) + '</td></tr>';
+  modal(t('Trader details') + ' · ' + c.name,
+    '<div class="stats">' +
+      stat(t('Purchases'), count(c.purchaseCount), t('{n} qtl', { n: count(c.totalQuintals) }), 'grain', 'green') +
+      stat(t('Dues'), compact(c.totalDue), t('{n} overdue', { n: c.overdueCount }), 'wallet', 'rose') +
+      stat(t('Sales & Stock'), compact(c.totalSalesNet), t('Stock') + ': ' + t('{n} qtl', { n: count(c.stockQuintals) }), 'truck', 'blue') +
+      stat(t('Plan'), c.plan, dateText(c.expires) + ' · ' + t(c.status), 'card', 'gold') +
+    '</div>' +
+    '<div class="head-actions" style="margin-bottom:14px">' +
+      btn(t('Manage subscription'), 'admin-company', 'card', 'primary', 'data-id="' + c.id + '"') +
+      btn(t('Send notice'), 'admin-notify', 'bell', 'secondary') +
+      btn(t('Reset owner password'), 'admin-reset-owner', 'edit', 'ghost', 'data-id="' + c.id + '"') +
+    '</div>' +
+    '<div class="form-section"><h3>' + esc(t('Team members ({n})', { n: (data.team || []).length })) + '</h3><div class="table-wrap"><table><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('Status')) + '</th></tr></thead><tbody>' + teamHtml + '</tbody></table></div></div>' +
+    '<div class="form-section"><h3>' + esc(t('Recent purchases')) + '</h3><div class="table-wrap"><table><thead><tr><th>' + esc(t('Purchase date')) + '</th><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Net payable')) + '</th><th>' + esc(t('Paid')) + '</th><th>' + esc(t('Outstanding')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Recorded by')) + '</th></tr></thead><tbody>' + purchHtml + '</tbody></table></div></div>' +
+    '<div class="form-section"><h3>' + esc(t('Recent sales')) + '</h3><div class="table-wrap"><table><thead><tr><th>' + esc(t('Dispatch date & time')) + '</th><th>' + esc(t('Mill / buyer name')) + '</th><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Net receivable')) + '</th><th>' + esc(t('Pending')) + '</th><th>' + esc(t('Status')) + '</th></tr></thead><tbody>' + salesHtml + '</tbody></table></div></div>' +
+    '<div class="form-section"><h3>' + esc(t('Automated email log')) + '</h3><div class="notif-list">' + emailLogHtml(data.emails || []) + '</div></div>', true);
+}
+function adminResetOwnerForm(id) {
+  const c = S.admin.companies.find(x => x.id === id);
+  modal(t('Reset owner password'), '<p class="muted">' + esc(c ? c.name + ' · ' + c.ownerEmail : '') + '</p><form id="admin-reset-owner-form" data-id="' + id + '"><div class="form-grid">' +
+    field(t('New password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') + '</div>' + formEnd(t('Reset password')));
 }
 function pageContent() {
   switch (S.page) {
@@ -818,6 +995,9 @@ function pageContent() {
     case 'Settings': return settingsPage();
     case 'Subscription': return subscriptionPage();
     case 'Admin console': return adminPage();
+    case 'Traders': return adminTradersPage();
+    case 'Billing & plans': return adminBillingPage();
+    case 'Email automation': return adminAutomationPage();
     default: return overview();
   }
 }
@@ -877,9 +1057,11 @@ function nav(page) {
 function resultsOnly() {
   const cards = document.querySelector('#card-results'), analytics = document.querySelector('#analytics-results');
   const farmers = document.querySelector('#farmers-results'), sales = document.querySelector('#sales-results');
+  const adminTraders = document.querySelector('#admin-traders-results');
   if (cards) cards.innerHTML = cardResults();
   if (analytics) analytics.innerHTML = analyticsResult();
   if (farmers) farmers.innerHTML = farmersTable();
+  if (adminTraders) adminTraders.innerHTML = adminTradersTable(filteredAdminCompanies());
   if (sales) {
     const q = S.query.toLowerCase();
     const rows = S.sales.filter(s => !q || [s.buyer, s.location, s.vehicle, s.variety, s.notes].join(' ').toLowerCase().includes(q))
@@ -930,6 +1112,19 @@ function planForm() {
 document.addEventListener('click', async e => {
   const navEl = e.target.closest('[data-nav]');
   if (navEl) { nav(navEl.dataset.nav); return; }
+  const langBtn = e.target.closest('[data-email-lang]');
+  if (langBtn) {
+    const lang = langBtn.getAttribute('data-email-lang');
+    modalContent.querySelectorAll('[data-lang-card]').forEach(c => {
+      c.style.display = lang === 'all' || c.getAttribute('data-lang-card') === lang ? 'block' : 'none';
+    });
+    modalContent.querySelectorAll('[data-email-lang]').forEach(b => {
+      const active = b.getAttribute('data-email-lang') === lang;
+      b.style.background = active ? '#d8eb9c' : (b.getAttribute('data-email-lang') === 'all' ? '#23503c' : '#ffffff');
+      b.style.color = active ? '#183e30' : (b.getAttribute('data-email-lang') === 'all' ? '#e6efdf' : '#183e30');
+    });
+    return;
+  }
   const el = e.target.closest('[data-action]'); if (!el) return;
   const a = el.dataset.action, id = Number(el.dataset.id), p = S.purchases.find(x => x.id === id);
   try {
@@ -979,7 +1174,26 @@ document.addEventListener('click', async e => {
       case 'request-plan':
         await api('subscription/request', 'POST', { plan: el.dataset.value }); await refresh(); render(); toast(t('Plan request sent.')); break;
       case 'admin-company': adminCompany(id); break;
+      case 'admin-company-detail': await adminCompanyDetail(id); break;
+      case 'admin-reset-owner': adminResetOwnerForm(id); break;
+      case 'export-traders':
+        exportCsv('traders-overview.csv', ['ID', 'Company', 'Owner', 'Owner Email', 'Plan', 'Expiry', 'Status', 'Team', 'Purchases', 'Quintals', 'Gross', 'Paid', 'Due', 'Overdue', 'Sales Net', 'Stock qtl'],
+          (S.admin?.companies || []).map(c => [c.id, c.name, c.ownerName, c.ownerEmail, c.plan, dateText(c.expires), c.status, c.teamCount, c.purchaseCount, c.totalQuintals, (c.totalGross || 0) / 100, (c.totalPaid || 0) / 100, (c.totalDue || 0) / 100, c.overdueCount, (c.totalSalesNet || 0) / 100, c.stockQuintals]));
+        toast(t('Traders exported to CSV.')); break;
       case 'admin-notify': adminNotifyForm(); break;
+      case 'admin-email': adminEmailModal(); break;
+      case 'email-preview': await emailPreviewModal(id); break;
+      case 'email-test': {
+        const res = await api('admin/email-test', 'POST', {}); await refresh(); toast(t('Test email generated.')); if (res.email?.id) await emailPreviewModal(res.email.id); break;
+      }
+      case 'run-reminders': {
+        await api('admin/reminders/run', 'POST', {}); await refresh(); toast(t('Payment alerts run complete.')); break;
+      }
+      case 'send-festival': {
+        const fid = document.querySelector('#festival-select')?.value;
+        if (fid) { await api('admin/festivals/send', 'POST', { festivalId: fid }); await refresh(); toast(t('Festival greeting queued.')); }
+        break;
+      }
       case 'notifications': notificationsModal(); break;
       case 'notif-tab': S.notifTab = el.dataset.value; notificationsModal(); break;
       case 'mark-all-read':
@@ -1031,9 +1245,10 @@ document.addEventListener('change', e => {
   }
   if (id === 'f-farmer') {
     const match = S.purchases.find(p => p.farmer.toLowerCase() === e.target.value.trim().toLowerCase());
-    const location = document.querySelector('#f-location'), phone = document.querySelector('#f-phone');
+    const location = document.querySelector('#f-location'), phone = document.querySelector('#f-phone'), fEmail = document.querySelector('#f-farmerEmail');
     if (match && location && !location.value) location.value = match.location;
     if (match && phone && !phone.value && match.phone) phone.value = match.phone;
+    if (match && fEmail && !fEmail.value && match.farmerEmail) fEmail.value = match.farmerEmail;
   }
   if (id === 'chart-range') { S.chartDays = Number(e.target.value); render(); }
   if (e.target.name === 'name' && e.target.closest('#plan-form')) {
@@ -1122,8 +1337,14 @@ document.addEventListener('submit', async e => {
       case 'admin-company-form':
         v.expires = iso(v.expires); v.active = f.elements.active.checked;
         await api('admin/companies/' + f.dataset.id, 'PATCH', v); dialog.close(); await refresh(); render(); toast(t('Subscription updated.')); break;
+      case 'admin-reset-owner-form':
+        await api('admin/companies/' + f.dataset.id + '/reset-owner-password', 'POST', v); dialog.close(); toast(t('Owner password reset.')); break;
       case 'admin-notify-form':
         await api('admin/notifications', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Notification sent.')); break;
+      case 'email-settings-form':
+        v.autoPaymentAlerts = f.elements.autoPaymentAlerts.checked;
+        v.autoFestivalGreetings = f.elements.autoFestivalGreetings.checked;
+        await api('admin/email-settings', 'PUT', v); dialog.close(); await refresh(); render(); toast(t('Email settings saved.')); break;
       case 'plan-form':
         await api('admin/plans', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Plan saved.')); break;
     }

@@ -8,7 +8,7 @@ const path = require('node:path');
 test('Company purchase, payments, edits and isolation', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paddyledger-test-'));
   const child = spawn(process.execPath, ['server.js'], {
-    cwd: __dirname, env: { ...process.env, HOST:'127.0.0.1', PORT:'0', DISABLE_BACKUP:'1', DB_PATH:path.join(dir,'test.sqlite') },
+    cwd: __dirname, env: { ...process.env, HOST:'127.0.0.1', PORT:'0', DISABLE_BACKUP:'1', DISABLE_AUTOMATION:'1', DISABLE_SMTP:'1', DB_PATH:path.join(dir,'test.sqlite') },
     stdio:['ignore','pipe','pipe']
   });
   let errors = '';
@@ -34,7 +34,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('team','POST',{name:'Buyer',email:'buyer@example.com',password:'password123'},a.cookie)).status,201);
     const employee = await call('login','POST',{email:'buyer@example.com',password:'password123'});
     assert.equal(employee.status,200);
-    const entry = {farmer:'Ramesh',location:'Kothapeta',phone:'9848011223',notes:'14% moisture',price:2200,bags:40,bagWeight:65,extraKg:30,
+    const entry = {farmer:'Ramesh',location:'Kothapeta',phone:'9848011223',farmerEmail:'farmer@example.com',notes:'14% moisture',price:2200,bags:40,bagWeight:65,extraKg:30,
       variety:'Common',feesApplicable:true,daduvaiRate:5,labourRate:8,cashPercent:1,requestKey:'purchase-one',
       initialPaid:40000,paidAt:new Date().toISOString(),method:'Cash',
       commitments:[
@@ -127,6 +127,41 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok((await call('data','GET',null,a2.cookie)).data.notifications.every(n => n.is_read === 1));
     assert.equal((await call('notifications/read','POST',{},adminLogin.cookie)).status, 200);
     assert.ok((await call('admin','GET',null,adminLogin.cookie)).data.notifications.every(n => n.is_read === 1));
+    // Automated 3-language email verification
+    const emailList = (await call('data','GET',null,a2.cookie)).data.emails;
+    const purchaseMail = emailList.find(e => e.event_type === 'purchase_created');
+    assert.ok(purchaseMail);
+    assert.ok(purchaseMail.recipients.includes('farmer@example.com'));
+    assert.ok(purchaseMail.recipients.includes('a@example.com'));
+    assert.ok(purchaseMail.recipients.includes('traderledgeradmin@gmail.com'));
+    assert.ok(emailList.some(e => e.event_type === 'payment_recorded'));
+    assert.ok(emailList.some(e => e.event_type === 'commitment_updated'));
+    assert.ok(emailList.some(e => e.event_type === 'purchase_updated'));
+    const fullMail = (await call('emails/'+purchaseMail.id,'GET',null,a2.cookie)).data.email;
+    assert.ok(fullMail.html.includes('తెలుగు'));
+    assert.ok(fullMail.html.includes('हिन्दी'));
+    assert.ok(fullMail.html.includes('data-email-lang="en"'));
+    assert.equal((await call('emails/'+purchaseMail.id,'GET',null,b.cookie)).status, 404);
+    const webViewRes = await fetch(base+'/email/'+purchaseMail.view_token, { signal:AbortSignal.timeout(5000) });
+    assert.equal(webViewRes.status, 200);
+    assert.ok((await webViewRes.text()).includes('email-view.js'));
+    assert.equal((await call('admin/email-settings','PUT',{companyEmail:'traderledgeradmin@gmail.com',smtpHost:'smtp.gmail.com',smtpPort:465,smtpUser:'traderledgeradmin@gmail.com',autoPaymentAlerts:true,autoFestivalGreetings:true},adminLogin.cookie)).status, 200);
+    assert.equal((await call('admin/festivals/send','POST',{festivalId:'sankranti'},adminLogin.cookie)).status, 201);
+    assert.equal((await call('admin/reminders/run','POST',{},adminLogin.cookie)).status, 200);
+    const adminEmails = (await call('admin','GET',null,adminLogin.cookie)).data.emails;
+    assert.ok(adminEmails.some(e => e.event_type === 'festival_sankranti'));
+    // Enriched admin console: platformStats, company drill-down, reset owner password
+    const adminOverview = (await call('admin','GET',null,adminLogin.cookie)).data;
+    assert.ok(adminOverview.platformStats.totalCompanies >= 2);
+    assert.ok(adminOverview.platformStats.totalPurchases >= 1);
+    const enrichedA = adminOverview.companies.find(c => c.id === compA.id);
+    assert.equal(enrichedA.ownerEmail, 'a@example.com');
+    assert.equal(enrichedA.purchaseCount, 1);
+    const compDetail = (await call('admin/companies/'+compA.id,'GET',null,adminLogin.cookie)).data;
+    assert.equal(compDetail.recentPurchases.length, 1);
+    assert.equal(compDetail.team.length, 2);
+    assert.equal((await call('admin/companies/'+compA.id+'/reset-owner-password','POST',{password:'ownerreset123'},adminLogin.cookie)).status, 200);
+    assert.equal((await call('login','POST',{email:'a@example.com',password:'ownerreset123'})).status, 200);
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
@@ -162,6 +197,8 @@ test('Workspace screens render with sample records', () => {
       gross:3055000,expenses:50000,net:3005000,received:2000000,due:1005000,overpaid:0,totalKg:1300,quintals:13,
       status:'Partially Received',payments:[],employee:'Buyer',notes:''}];
     S.team=[]; S.plans=[]; S.requests=[];
+    S.emails=[{id:1,event_type:'purchase_created',recipients:'farmer@example.com, traderledgeradmin@gmail.com',subject:'New Purchase #1',status:'queued',created_at:new Date().toISOString()}];
+    S.admin={companies:[{id:1,name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),active:true}],plans:[{name:'Monthly',price:99900,months:1}],requests:[],payments:[],revenue:0,notifications:[],emails:S.emails,emailSettings:{companyEmail:'traderledgeradmin@gmail.com',smtpHost:'smtp.gmail.com',smtpPort:465,smtpUser:'traderledgeradmin@gmail.com',hasSmtpPass:false,autoPaymentAlerts:true,autoFestivalGreetings:true,publicUrl:''},festivals:[{id:'sankranti',en:'Makar Sankranti',te:'మకర సంక్రాంతి',hi:'मकर संक्रांति'}]};
     S.notifications=[
       {id:1,category:'payment',title:'Payment recorded',body:'₹10,000.00 paid to Ramesh',ref_type:'purchase',ref_id:1,created_at:new Date().toISOString(),is_read:0},
       {id:2,category:'admin',title:'Subscription updated by Admin',body:'Plan: Monthly · Payment ₹999.00 recorded',ref_type:'subscription',ref_id:1,created_at:new Date().toISOString(),is_read:0}
@@ -176,9 +213,62 @@ test('Workspace screens render with sample records', () => {
     }
     if (lang==='te') assert.ok(elements['#app'].innerHTML.includes('కొనుగోళ్లు'));
     if (lang==='hi') assert.ok(elements['#app'].innerHTML.includes('खरीद'));
-    vm.runInContext('purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]); notificationsModal();',context);
+    vm.runInContext('purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]); notificationsModal(); adminEmailModal();',context);
     assert.ok(!elements['#modal-content'].innerHTML.includes('undefined'),lang+':modals');
   }
   vm.runInContext('S.lang=setLang("en"); purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]);',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('Record mill receipt'));
+  vm.runInContext("S.user={id:99,role:'admin',name:'Admin'};",context);
+  for (const lang of ['en','te','hi']) {
+    vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+');',context);
+    for (const page of ['Admin console','Traders','Billing & plans','Email automation']) {
+      vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
+      assert.ok(elements['#app'].innerHTML.includes('PaddyLedger'),lang+':'+page);
+      assert.ok(!elements['#app'].innerHTML.includes('undefined'),lang+':'+page);
+    }
+  }
+});
+
+test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paddyledger-vercel-'));
+  const script = `
+    const handler = require('./api/index.js');
+    const assert = require('node:assert/strict');
+    function invoke(req) {
+      return new Promise(resolve => {
+        const headers = {};
+        let status = 200;
+        const res = {
+          headersSent: false,
+          setHeader(k, v) { headers[k.toLowerCase()] = v; },
+          writeHead(s, h) { status = s; Object.assign(headers, h || {}); this.headersSent = true; },
+          end(body) { resolve({ status, headers, body: body ? JSON.parse(String(body)) : null }); }
+        };
+        handler(req, res);
+      });
+    }
+    (async () => {
+      assert.equal(typeof handler, 'function');
+      const meta = await invoke({ method: 'GET', url: '/api/meta', headers: { host: 'example.vercel.app' }, socket: {} });
+      assert.equal(meta.status, 200);
+      assert.equal(meta.body.ok, true);
+      const signup = await invoke({
+        method: 'POST', url: '/api/signup',
+        headers: { host: 'example.vercel.app', 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4' },
+        body: { name: 'Vercel Owner', company: 'V Farm', email: 'v@example.com', password: 'password123' },
+        socket: {}
+      });
+      assert.equal(signup.status, 201);
+      assert.ok(String(signup.headers['set-cookie']).includes('Secure'));
+      console.log('VERCEL_TEST_OK');
+    })().catch(err => { console.error(err); process.exit(1); });
+  `;
+  const res = require('node:child_process').spawnSync(process.execPath, ['-e', script], {
+    cwd: __dirname,
+    env: { ...process.env, VERCEL: '1', DISABLE_SMTP: '1', DB_PATH: path.join(dir, 'v.sqlite') },
+    encoding: 'utf8'
+  });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  assert.ok(res.stdout.includes('VERCEL_TEST_OK'));
 });
