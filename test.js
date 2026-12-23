@@ -421,3 +421,60 @@ test('Postgres adapter translates SQL, appends RETURNING id, and manages transac
     'RELEASE'
   ]);
 });
+
+test('Blob SQLite adapter persists data across fresh instances and batches tx uploads', async () => {
+  const { Readable } = require('node:stream');
+  const { createBlobSqliteAdapter } = require('./db');
+  let storedBuf = null;
+  let storedEtag = null;
+  let putCount = 0;
+  const mockBlob = {
+    async get(_pathname, opts) {
+      assert.equal(opts.access, 'private');
+      assert.equal(opts.useCache, false);
+      if (!storedBuf) return null;
+      if (opts.ifNoneMatch && opts.ifNoneMatch === storedEtag) return { statusCode: 304 };
+      return {
+        statusCode: 200,
+        stream: Readable.from([storedBuf]),
+        blob: { etag: storedEtag }
+      };
+    },
+    async put(_pathname, data, opts) {
+      assert.equal(opts.access, 'private');
+      assert.equal(opts.addRandomSuffix, false);
+      assert.equal(opts.allowOverwrite, true);
+      putCount++;
+      storedBuf = Buffer.from(data);
+      storedEtag = '"etag-' + putCount + '"';
+      return { etag: storedEtag };
+    }
+  };
+  const dir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'paddyledger-blob1-'));
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'paddyledger-blob2-'));
+  try {
+    const db1 = createBlobSqliteAdapter(mockBlob, { dataDir: dir1, dbPath: path.join(dir1, 'app.sqlite') });
+    await db1.init();
+    assert.equal(putCount, 0);
+    await db1.tx(async () => {
+      const cid = await db1.insert('INSERT INTO companies(name,settings,expires) VALUES(?,?,?)', ['Persistent Farm', '{}', new Date().toISOString()]);
+      await db1.insert('INSERT INTO users(company_id,name,email,password,role) VALUES(?,?,?,?,?)', [cid, 'Owner', 'persist@example.com', 'hash', 'owner']);
+    });
+    assert.equal(putCount, 1);
+    await db1.close();
+
+    // Fresh instance in a brand-new empty directory simulates a new Vercel deployment
+    const db2 = createBlobSqliteAdapter(mockBlob, { dataDir: dir2, dbPath: path.join(dir2, 'app.sqlite') });
+    await db2.init();
+    const user = await db2.get('SELECT name,email,role FROM users WHERE email=?', ['persist@example.com']);
+    assert.ok(user);
+    assert.equal(user.name, 'Owner');
+    assert.equal(user.role, 'owner');
+    const comp = await db2.get('SELECT name FROM companies');
+    assert.equal(comp.name, 'Persistent Farm');
+    await db2.close();
+  } finally {
+    fs.rmSync(dir1, { recursive: true, force: true });
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});

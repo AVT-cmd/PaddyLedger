@@ -433,8 +433,15 @@ async function session(res, uid) {
 async function sessionUser(req) {
   const token = /(?:^|;\s*)paddy_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
   if (!token) return null;
-  return db.get(`SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
-    WHERE s.token=? AND s.expires>? AND u.active=1`, [crypto.createHash('sha256').update(token).digest('hex'), Date.now()]);
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const q = `SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
+    WHERE s.token=? AND s.expires>? AND u.active=1`;
+  let u = await db.get(q, [hash, Date.now()]);
+  if (!u && db.engine === 'blob-sqlite') {
+    await db.sync();
+    u = await db.get(q, [hash, Date.now()]);
+  }
+  return u;
 }
 function readBody(req) {
   if (req.body !== undefined) {
@@ -485,6 +492,7 @@ async function api(req, res, url) {
     if (!req.headers['content-type']?.startsWith('application/json')) fail(415, 'JSON required.');
   }
   if (route === '/api/meta' && method === 'GET') {
+    if (db.engine === 'blob-sqlite') await db.sync();
     const hasAdmin = !!await db.get("SELECT id FROM users WHERE role='admin'");
     return json(res, 200, { ok: true, hasAdmin, storage: db.engine, persistent: db.isPersistent });
   }
@@ -508,7 +516,11 @@ async function api(req, res, url) {
   if (route === '/api/login' && method === 'POST') {
     throttle(req);
     const b = await readBody(req), mail = email(b.email);
-    const u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
+    let u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
+    if (!u && db.engine === 'blob-sqlite') {
+      await db.sync();
+      u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
+    }
     if (typeof b.password !== 'string' || b.password.length > 200 || !u || !verifyPassword(b.password, u.password)) fail(401, 'Incorrect email or password.');
     if (b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
     await session(res, u.id); return json(res, 200, { user: publicUser(u) });

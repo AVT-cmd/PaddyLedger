@@ -12,8 +12,14 @@ function postgresUrl() {
   return process.env.DATABASE_URL || process.env.POSTGRES_URL || '';
 }
 
+function blobToken() {
+  return (isVercel || process.env.USE_BLOB_STORAGE === '1') ? (process.env.BLOB_READ_WRITE_TOKEN || '') : '';
+}
+
 function activeEngine() {
-  return postgresUrl() ? 'postgres' : 'sqlite';
+  if (postgresUrl()) return 'postgres';
+  if (blobToken()) return 'blob-sqlite';
+  return 'sqlite';
 }
 
 function toPgSql(sql) {
@@ -408,6 +414,175 @@ function createSqliteAdapter() {
   };
 }
 
+async function streamToBuffer(stream) {
+  const chunks = [];
+  if (stream && typeof stream.getReader === 'function') {
+    const reader = stream.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(Buffer.from(value));
+    }
+  } else if (stream) {
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+function createBlobSqliteAdapter(blobClient, opts = {}) {
+  const { DatabaseSync } = require('node:sqlite');
+  const pathname = opts.pathname || 'paddyledger/app.sqlite';
+  const dir = opts.dataDir || (isVercel ? path.join(os.tmpdir(), 'paddyledger') : path.join(__dirname, 'data'));
+  fs.mkdirSync(dir, { recursive: true });
+  const dbPath = opts.dbPath || process.env.DB_PATH || path.join(dir, 'app.sqlite');
+  const blobDdl = SQLITE_DDL.replace('PRAGMA journal_mode=WAL;', 'PRAGMA journal_mode=DELETE;');
+  const als = new AsyncLocalStorage();
+  let lockChain = Promise.resolve();
+  let conn = null;
+  let lastEtag = null;
+  let lastSyncMs = 0;
+
+  async function withLock(fn) {
+    let release;
+    const prev = lockChain;
+    lockChain = new Promise(resolve => { release = resolve; });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  function ensureSchema() {
+    conn.exec(blobDdl);
+    if (!conn.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'revision'))
+      conn.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
+    if (!conn.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'commitments'))
+      conn.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
+  }
+
+  function openConn() {
+    conn = new DatabaseSync(dbPath);
+    conn.exec('PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;');
+  }
+
+  async function loadFromBlob(force = false) {
+    const getOpts = { access: 'private', useCache: false };
+    if (lastEtag && !force) getOpts.ifNoneMatch = lastEtag;
+    let res;
+    try {
+      res = await blobClient.get(pathname, getOpts);
+    } catch (err) {
+      if (err && (err.name === 'BlobNotFoundError' || err.status === 404)) {
+        lastSyncMs = Date.now();
+        return false;
+      }
+      throw err;
+    }
+    lastSyncMs = Date.now();
+    if (!res || res.statusCode === 404 || res.statusCode === 304) return false;
+    if (res.statusCode === 200 && res.stream) {
+      const buf = await streamToBuffer(res.stream);
+      if (buf.length > 0) {
+        if (conn) { conn.close(); conn = null; }
+        const tmpPath = dbPath + '.tmp';
+        fs.writeFileSync(tmpPath, buf);
+        for (const ext of ['-wal', '-shm']) {
+          try { fs.rmSync(dbPath + ext, { force: true }); } catch {}
+        }
+        fs.renameSync(tmpPath, dbPath);
+        openConn();
+        ensureSchema();
+        lastEtag = res.blob?.etag || null;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function saveToBlob() {
+    const buf = fs.readFileSync(dbPath);
+    const putRes = await blobClient.put(pathname, buf, {
+      access: 'private',
+      addRandomSuffix: false,
+      allowOverwrite: true,
+      contentType: 'application/octet-stream'
+    });
+    if (putRes?.etag) lastEtag = putRes.etag;
+    lastSyncMs = Date.now();
+  }
+
+  return {
+    async init() {
+      return withLock(async () => {
+        const loaded = await loadFromBlob(true);
+        if (!loaded) {
+          openConn();
+          ensureSchema();
+        }
+      });
+    },
+    async sync(force = false) {
+      if (als.getStore()) return false;
+      if (!force && Date.now() - lastSyncMs < 1500) return false;
+      return withLock(() => loadFromBlob(force));
+    },
+    async get(sql, params = []) {
+      if (als.getStore()) return conn.prepare(sql).get(...params) || null;
+      return withLock(() => conn.prepare(sql).get(...params) || null);
+    },
+    async all(sql, params = []) {
+      if (als.getStore()) return conn.prepare(sql).all(...params);
+      return withLock(() => conn.prepare(sql).all(...params));
+    },
+    async run(sql, params = []) {
+      if (als.getStore()) {
+        const r = conn.prepare(sql).run(...params);
+        return { changes: Number(r.changes || 0) };
+      }
+      return withLock(async () => {
+        const r = conn.prepare(sql).run(...params);
+        await saveToBlob();
+        return { changes: Number(r.changes || 0) };
+      });
+    },
+    async insert(sql, params = []) {
+      if (als.getStore()) {
+        const r = conn.prepare(sql).run(...params);
+        return Number(r.lastInsertRowid);
+      }
+      return withLock(async () => {
+        const r = conn.prepare(sql).run(...params);
+        await saveToBlob();
+        return Number(r.lastInsertRowid);
+      });
+    },
+    async tx(fn) {
+      if (als.getStore()) return fn();
+      return withLock(async () => {
+        conn.exec('BEGIN IMMEDIATE');
+        let result;
+        try {
+          result = await als.run('blob-tx', fn);
+          conn.exec('COMMIT');
+        } catch (err) {
+          try { conn.exec('ROLLBACK'); } catch {}
+          throw err;
+        }
+        await saveToBlob();
+        return result;
+      });
+    },
+    async backup() {},
+    async close() {
+      await withLock(() => {
+        if (conn) { conn.close(); conn = null; }
+      });
+    }
+  };
+}
+
 function getDataDir() {
   return isVercel ? path.join(os.tmpdir(), 'paddyledger') : path.join(__dirname, 'data');
 }
@@ -415,13 +590,18 @@ function getDataDir() {
 async function init() {
   if (!initPromise) {
     initPromise = (async () => {
-      if (activeEngine() === 'postgres') {
+      const engine = activeEngine();
+      if (engine === 'postgres') {
         const { Pool } = require('@neondatabase/serverless');
         pgPool = new Pool({ connectionString: postgresUrl() });
+        pgPool.on('error', err => console.error('Postgres pool error:', err.message));
         if (typeof attachDatabasePool === 'function') {
           try { attachDatabasePool(pgPool); } catch {}
         }
         adapter = createPostgresAdapter(pgPool);
+      } else if (engine === 'blob-sqlite') {
+        const blobClient = require('@vercel/blob');
+        adapter = createBlobSqliteAdapter(blobClient);
       } else {
         adapter = createSqliteAdapter();
       }
@@ -438,11 +618,17 @@ async function init() {
 
 module.exports = {
   get engine() { return activeEngine(); },
-  get isPersistent() { return activeEngine() === 'postgres' || !isVercel; },
+  get isPersistent() { return activeEngine() !== 'sqlite' || !isVercel; },
   dataDir: getDataDir(),
   toPgSql,
   createPostgresAdapter,
+  createBlobSqliteAdapter,
   init,
+  async sync(force = false) {
+    const a = await init();
+    if (typeof a.sync === 'function') return a.sync(force);
+    return false;
+  },
   async get(sql, params) { return (await init()).get(sql, params); },
   async all(sql, params) { return (await init()).all(sql, params); },
   async run(sql, params) { return (await init()).run(sql, params); },
