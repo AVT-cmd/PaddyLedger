@@ -504,7 +504,7 @@ function session(res, uid) {
   const token = crypto.randomBytes(32).toString('hex');
   db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
   db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(crypto.createHash('sha256').update(token).digest('hex'), uid, Date.now() + 7 * 86400000);
-  res.setHeader('Set-Cookie', 'paddy_session=' + token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
+  res.setHeader('Set-Cookie', 'paddy_session=' + token + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
 }
 function sessionUser(req) {
   const token = /(?:^|;\s*)paddy_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
@@ -514,6 +514,11 @@ function sessionUser(req) {
 }
 function readBody(req) {
   if (req.body !== undefined) {
+    if (Buffer.isBuffer(req.body)) {
+      const raw = req.body.toString('utf8');
+      try { return Promise.resolve(raw ? JSON.parse(raw) : {}); }
+      catch { return Promise.reject(Object.assign(Error('Invalid JSON.'), { status: 400 })); }
+    }
     if (typeof req.body === 'string') {
       try { return Promise.resolve(req.body ? JSON.parse(req.body) : {}); }
       catch { return Promise.reject(Object.assign(Error('Invalid JSON.'), { status: 400 })); }
@@ -547,8 +552,12 @@ async function api(req, res, url) {
   const route = url.pathname, method = req.method;
   if (!['GET', 'HEAD'].includes(method)) {
     const origin = req.headers.origin;
-    const reqHost = req.headers['x-forwarded-host'] || req.headers.host;
-    if (origin && reqHost && new URL(origin).host !== reqHost) fail(403, 'Cross-origin requests are not allowed.');
+    const allowedHosts = [req.headers['x-forwarded-host'], req.headers.host]
+      .filter(Boolean)
+      .flatMap(h => String(h).split(',').map(x => x.trim().toLowerCase()));
+    if (origin && allowedHosts.length && !allowedHosts.includes(new URL(origin).host.toLowerCase())) {
+      fail(403, 'Cross-origin requests are not allowed.');
+    }
     if (!req.headers['content-type']?.startsWith('application/json')) fail(415, 'JSON required.');
   }
   if (route === '/api/meta' && method === 'GET') {
@@ -607,7 +616,7 @@ async function api(req, res, url) {
   if (route === '/api/logout' && method === 'POST') {
     const token = /paddy_session=([a-f0-9]{64})/.exec(req.headers.cookie || '')[1];
     db.prepare('DELETE FROM sessions WHERE token=?').run(crypto.createHash('sha256').update(token).digest('hex'));
-    res.setHeader('Set-Cookie', 'paddy_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+    res.setHeader('Set-Cookie', 'paddy_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
     return json(res, 200, { ok: true });
   }
   if (route === '/api/me' && method === 'GET') return json(res, 200, { user: publicUser(u) });
@@ -1088,6 +1097,11 @@ async function handleRequest(req, res) {
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   try {
     const url = new URL(req.url, 'http://localhost');
+    const rewritten = url.searchParams.get('__path');
+    if (rewritten && (url.pathname === '/api/index.js' || url.pathname === '/api/index')) {
+      url.pathname = rewritten.startsWith('/') ? rewritten : '/' + rewritten;
+      url.searchParams.delete('__path');
+    }
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     const ev = /^\/email\/([a-f0-9]{24})$/.exec(url.pathname);
     if (ev && req.method === 'GET') {

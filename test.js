@@ -262,17 +262,45 @@ test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', asy
     }
     (async () => {
       assert.equal(typeof handler, 'function');
-      const meta = await invoke({ method: 'GET', url: '/api/meta', headers: { host: 'example.vercel.app' }, socket: {} });
+      const meta = await invoke({ method: 'GET', url: '/api/index.js?__path=/api/meta', headers: { host: 'example.vercel.app' }, socket: {} });
       assert.equal(meta.status, 200);
       assert.equal(meta.body.ok, true);
+      assert.equal(meta.body.hasAdmin, false);
       const signup = await invoke({
-        method: 'POST', url: '/api/signup',
-        headers: { host: 'example.vercel.app', 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4' },
+        method: 'POST', url: '/api/index.js?__path=/api/signup',
+        headers: { host: 'example.vercel.app', origin: 'https://example.vercel.app', 'x-forwarded-host': 'example.vercel.app, internal.vercel.app', 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4' },
         body: { name: 'Vercel Owner', company: 'V Farm', email: 'v@example.com', password: 'password123' },
         socket: {}
       });
       assert.equal(signup.status, 201);
-      assert.ok(String(signup.headers['set-cookie']).includes('Secure'));
+      const setCookie = String(signup.headers['set-cookie']);
+      assert.ok(setCookie.includes('paddy_session='));
+      assert.ok(setCookie.includes('Secure'));
+      assert.ok(setCookie.includes('SameSite=Lax'));
+      const cookie = setCookie.split(';')[0];
+      const login = await invoke({
+        method: 'POST', url: '/api/index.js?__path=/api/login',
+        headers: { host: 'example.vercel.app', 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4' },
+        body: Buffer.from(JSON.stringify({ email: 'v@example.com', password: 'password123' })),
+        socket: {}
+      });
+      assert.equal(login.status, 200);
+      const data = await invoke({
+        method: 'GET', url: '/api/index.js?__path=/api/data',
+        headers: { host: 'example.vercel.app', cookie },
+        socket: {}
+      });
+      assert.equal(data.status, 200);
+      assert.equal(data.body.company.name, 'V Farm');
+      assert.equal(data.body.user.email, 'v@example.com');
+      const adminSetup = await invoke({
+        method: 'POST', url: '/api/index.js?__path=/api/admin/setup',
+        headers: { host: 'example.vercel.app', 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4' },
+        body: { name: 'Vercel Admin', email: 'admin@example.com', password: 'password123' },
+        socket: {}
+      });
+      assert.equal(adminSetup.status, 201);
+      assert.equal(adminSetup.body.user.role, 'admin');
       console.log('VERCEL_TEST_OK');
     })().catch(err => { console.error(err); process.exit(1); });
   `;
