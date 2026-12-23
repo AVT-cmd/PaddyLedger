@@ -1,0 +1,184 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+test('Company purchase, payments, edits and isolation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paddyledger-test-'));
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: __dirname, env: { ...process.env, HOST:'127.0.0.1', PORT:'0', DISABLE_BACKUP:'1', DB_PATH:path.join(dir,'test.sqlite') },
+    stdio:['ignore','pipe','pipe']
+  });
+  let errors = '';
+  child.stderr.on('data', b => errors += b);
+  try {
+    const base = await new Promise((resolve,reject) => {
+      const timer = setTimeout(() => reject(Error('Server startup timed out: '+errors)), 10000);
+      child.stdout.on('data', b => {
+        const m = String(b).match(/http:\/\/(?:localhost|127\.0\.0\.1):(\d+)/);
+        if (m) { clearTimeout(timer); resolve('http://127.0.0.1:'+m[1]); }
+      });
+      child.on('exit', code => { clearTimeout(timer); reject(Error('Server exited '+code+': '+errors)); });
+    });
+    async function call(route, method='GET', body, cookie) {
+      const res = await fetch(base+'/api/'+route, { method, headers:{
+        ...(body ? {'Content-Type':'application/json'} : {}), ...(cookie ? {Cookie:cookie} : {})
+      }, body:body ? JSON.stringify(body) : undefined, signal:AbortSignal.timeout(5000) });
+      return { status:res.status, cookie:res.headers.get('set-cookie')?.split(';')[0], data:await res.json() };
+    }
+    const a = await call('signup','POST',{name:'Owner A',company:'Farm A',email:'a@example.com',password:'password123'});
+    const b = await call('signup','POST',{name:'Owner B',company:'Farm B',email:'b@example.com',password:'password123'});
+    assert.equal(a.status,201); assert.equal(a.data.code, undefined); assert.equal(b.status,201);
+    assert.equal((await call('team','POST',{name:'Buyer',email:'buyer@example.com',password:'password123'},a.cookie)).status,201);
+    const employee = await call('login','POST',{email:'buyer@example.com',password:'password123'});
+    assert.equal(employee.status,200);
+    const entry = {farmer:'Ramesh',location:'Kothapeta',phone:'9848011223',notes:'14% moisture',price:2200,bags:40,bagWeight:65,extraKg:30,
+      variety:'Common',feesApplicable:true,daduvaiRate:5,labourRate:8,cashPercent:1,requestKey:'purchase-one',
+      initialPaid:40000,paidAt:new Date().toISOString(),method:'Cash',
+      commitments:[
+        {dueAt:new Date(Date.now()+10*86400000).toISOString(),amount:10000},
+        {dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:6761.4}
+      ]};
+    const created = await call('purchases','POST',entry,employee.cookie);
+    assert.equal(created.status,201);
+    const id=created.data.id;
+    assert.equal((await call('purchases','POST',entry,employee.cookie)).data.id,id);
+    const rows=(await call('data','GET',null,a.cookie)).data.purchases;
+    assert.equal(rows.length,1);
+    const p=rows[0];
+    assert.equal(p.totalKg,2630); assert.equal(p.gross,5786000); assert.equal(p.fees,109860);
+    assert.equal(p.net,5676140); assert.equal(p.due,1676140); assert.equal(p.employee,'Buyer');
+    assert.equal(p.phone,'9848011223'); assert.equal(p.notes,'14% moisture');
+    assert.equal(p.commitments.length,2);
+    assert.equal(p.commitments[0].amount,676140);
+    assert.equal(p.commitments[1].amount,1000000);
+    assert.equal(p.dueAt,p.commitments[0].dueAt);
+    assert.equal((await call('purchases/'+id+'/commitment','PATCH',{commitments:[{dueAt:new Date(Date.now()+86400000).toISOString(),amount:999999}]},employee.cookie)).status,400);
+    assert.equal((await call('purchases/'+id+'/commitment','PATCH',{commitments:[
+      {dueAt:new Date(Date.now()+3*86400000).toISOString(),amount:5000},
+      {dueAt:new Date(Date.now()+7*86400000).toISOString(),amount:5000},
+      {dueAt:new Date(Date.now()+14*86400000).toISOString(),amount:6761.4}
+    ]},employee.cookie)).status,200);
+    assert.equal((await call('data','GET',null,a.cookie)).data.purchases[0].commitments.length,3);
+    const sale = await call('sales','POST',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
+      variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2350,transport:500,requestKey:'sale-one',
+      initialReceived:15000,method:'Bank Transfer'},employee.cookie);
+    assert.equal(sale.status,201);
+    assert.equal((await call('sales','POST',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
+      variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2350,transport:500,requestKey:'sale-one'},employee.cookie)).data.id,sale.data.id);
+    assert.equal((await call('sales/'+sale.data.id+'/payments','POST',{amount:5000,requestKey:'sp-2'},employee.cookie)).status,201);
+    assert.equal((await call('sales/'+sale.data.id,'PATCH',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
+      variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2350,transport:500},b.cookie)).status,404);
+    const salesRows = (await call('data','GET',null,a.cookie)).data.sales;
+    assert.equal(salesRows.length,1);
+    assert.equal(salesRows[0].net,3005000); assert.equal(salesRows[0].received,2000000); assert.equal(salesRows[0].due,1005000);
+    assert.equal((await call('data','GET',null,b.cookie)).data.purchases.length,0);
+    assert.equal((await call('purchases/'+id+'/audit','GET',null,b.cookie)).status,404);
+    assert.equal((await call('purchases/'+id,'PATCH',{...entry,price:2250},b.cookie)).status,404);
+    assert.equal((await call('purchases/'+id+'/payments','POST',{amount:10000,requestKey:'pay-two'},employee.cookie)).status,201);
+    assert.equal((await call('purchases/'+id+'/payments','POST',{amount:10000,requestKey:'pay-two'},employee.cookie)).status,201);
+    assert.equal((await call('purchases/'+id+'/payments','POST',{amount:100000,requestKey:'too-much'},employee.cookie)).status,400);
+    assert.equal((await call('purchases/'+id,'PATCH',{...entry,price:2250},employee.cookie)).status,200);
+    assert.equal((await call('purchases/'+id,'PATCH',{...entry,revision:1},employee.cookie)).status,409);
+    const updated=(await call('data','GET',null,a.cookie)).data.purchases[0];
+    assert.equal(updated.revision,2);
+    assert.equal(updated.paid,5000000);
+    const history=(await call('purchases/'+id+'/audit','GET',null,a.cookie)).data.audit;
+    assert.ok(history.some(x=>x.action==='Edited purchase' && x.userName==='Buyer' && x.changes.some(c=>c.field==='price' && c.old===2200 && c.new===2250)));
+    assert.equal((await call('settings','PUT',{},employee.cookie)).status,403);
+    assert.equal((await call('recover','POST',{email:'nobody@example.com',password:'newpassword123'})).status,404);
+    const recovery=await call('recover','POST',{email:'a@example.com',password:'newpassword123'});
+    assert.equal(recovery.status,200);
+    assert.equal((await call('me','GET',null,a.cookie)).status,401);
+    assert.equal((await call('login','POST',{email:'a@example.com',password:'newpassword123'})).status,200);
+    // Admin portal route, first-time setup, portal role enforcement, and admin password reset
+    const adminPageRes = await fetch(base+'/admin', { signal:AbortSignal.timeout(5000) });
+    assert.equal(adminPageRes.status, 200);
+    const i18nRes = await fetch(base+'/i18n.js', { signal:AbortSignal.timeout(5000) });
+    assert.equal(i18nRes.status, 200);
+    assert.equal((await call('meta','GET')).data.hasAdmin, false);
+    const adminSetup = await call('admin/setup','POST',{name:'Super Admin',email:'admin@example.com',password:'adminpass123'});
+    assert.equal(adminSetup.status, 201); assert.equal(adminSetup.data.code, undefined);
+    assert.equal((await call('meta','GET')).data.hasAdmin, true);
+    assert.equal((await call('admin/setup','POST',{name:'Second',email:'admin2@example.com',password:'adminpass123'})).status, 409);
+    assert.equal((await call('login','POST',{email:'a@example.com',password:'newpassword123',portal:'admin'})).status, 403);
+    assert.equal((await call('recover','POST',{email:'a@example.com',password:'anotherpass123',portal:'admin'})).status, 403);
+    assert.equal((await call('login','POST',{email:'admin@example.com',password:'adminpass123',portal:'admin'})).status, 200);
+    assert.equal((await call('recover','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'})).status, 200);
+    assert.equal((await call('login','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'})).status, 200);
+    // Notifications flow: trader payment/commitment, admin signup/request, admin update & custom notice, mark read
+    const a2 = await call('login','POST',{email:'a@example.com',password:'newpassword123'});
+    assert.equal((await call('subscription/request','POST',{plan:'Monthly'},a2.cookie)).status, 201);
+    const adminLogin = await call('login','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'});
+    const adminData = (await call('admin','GET',null,adminLogin.cookie)).data;
+    assert.ok(adminData.notifications.some(n => n.title === 'New company registered'));
+    assert.ok(adminData.notifications.some(n => n.title === 'Subscription request'));
+    const compA = adminData.companies.find(c => c.name === 'Farm A');
+    assert.equal((await call('admin/companies/'+compA.id,'PATCH',{plan:'Monthly',expires:new Date(Date.now()+30*86400000).toISOString(),amount:999,active:true,note:'Thanks for renewing'},adminLogin.cookie)).status, 200);
+    assert.equal((await call('admin/notifications','POST',{companyId:'all',title:'System update',body:'Maintenance tonight at 11 PM'},adminLogin.cookie)).status, 201);
+    const traderNotifs = (await call('data','GET',null,a2.cookie)).data.notifications;
+    assert.ok(traderNotifs.some(n => n.category === 'payment' && n.title === 'Payment recorded'));
+    assert.ok(traderNotifs.some(n => n.category === 'reminder' && n.title === 'Commitment updated'));
+    assert.ok(traderNotifs.some(n => n.category === 'admin' && n.body.includes('Thanks for renewing')));
+    assert.ok(traderNotifs.some(n => n.category === 'admin' && n.title === 'System update'));
+    assert.equal((await call('notifications/read','POST',{},a2.cookie)).status, 200);
+    assert.ok((await call('data','GET',null,a2.cookie)).data.notifications.every(n => n.is_read === 1));
+    assert.equal((await call('notifications/read','POST',{},adminLogin.cookie)).status, 200);
+    assert.ok((await call('admin','GET',null,adminLogin.cookie)).data.notifications.every(n => n.is_read === 1));
+  } finally {
+    child.kill();
+    await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('Workspace screens render with sample records', () => {
+  const vm=require('node:vm');
+  const elements={
+    '#app':{innerHTML:''},
+    '#modal':{open:false,addEventListener(){},showModal(){this.open=true;},close(){this.open=false;}},
+    '#modal-content':{innerHTML:''}
+  };
+  const document={querySelector(s){return elements[s] || null;},addEventListener(){}};
+  const context=vm.createContext({document,window:{addEventListener(){},scrollTo(){}},console,Date,Map,Set,Math});
+  const i18nSource=fs.readFileSync(path.join(__dirname,'public','i18n.js'),'utf8');
+  vm.runInContext(i18nSource,context);
+  const source=fs.readFileSync(path.join(__dirname,'public','app.js'),'utf8').replace(/\ninit\(\);\s*$/,'');
+  vm.runInContext(source,context);
+  assert.equal(vm.runInContext('S.lang',context),'en');
+  vm.runInContext(`
+    S.user={id:1,companyId:1,name:'Owner',role:'owner'};
+    S.company={name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),
+      settings:{bagWeight:65,daduvai:5,labour:8,cashPercent:1,varieties:['Common']}};
+    S.purchases=[{id:1,revision:1,farmer:'Ramesh',location:'Village',price:2200,bags:40,bagWeight:65,
+      extraKg:30,variety:'Common',feesApplicable:true,daduvaiRate:5,labourRate:8,cashPercent:1,
+      purchaseAt:new Date().toISOString(),gross:5786000,fees:109860,net:5676140,paid:4000000,
+      due:1676140,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
+      commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:676140},{dueAt:new Date(Date.now()+10*86400000).toISOString(),amount:1000000}]}];
+    S.sales=[{id:1,revision:1,buyer:'Sri Mill',location:'Eluru',phone:'9848011223',vehicle:'AP 37 TC 1234',
+      price:2350,bags:20,bagWeight:65,extraKg:0,variety:'Common',transport:500,saleAt:new Date().toISOString(),
+      gross:3055000,expenses:50000,net:3005000,received:2000000,due:1005000,overpaid:0,totalKg:1300,quintals:13,
+      status:'Partially Received',payments:[],employee:'Buyer',notes:''}];
+    S.team=[]; S.plans=[]; S.requests=[];
+    S.notifications=[
+      {id:1,category:'payment',title:'Payment recorded',body:'₹10,000.00 paid to Ramesh',ref_type:'purchase',ref_id:1,created_at:new Date().toISOString(),is_read:0},
+      {id:2,category:'admin',title:'Subscription updated by Admin',body:'Plan: Monthly · Payment ₹999.00 recorded',ref_type:'subscription',ref_id:1,created_at:new Date().toISOString(),is_read:0}
+    ];
+  `,context);
+  for (const lang of ['en','te','hi']) {
+    vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+');',context);
+    for (const page of ['Overview','Purchases','Farmers','Sales & Stock','Payments','Analytics','Team members','Settings','Subscription']) {
+      vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
+      assert.ok(elements['#app'].innerHTML.includes('PaddyLedger'),lang+':'+page);
+      assert.ok(!elements['#app'].innerHTML.includes('undefined'),lang+':'+page);
+    }
+    if (lang==='te') assert.ok(elements['#app'].innerHTML.includes('కొనుగోళ్లు'));
+    if (lang==='hi') assert.ok(elements['#app'].innerHTML.includes('खरीद'));
+    vm.runInContext('purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]); notificationsModal();',context);
+    assert.ok(!elements['#modal-content'].innerHTML.includes('undefined'),lang+':modals');
+  }
+  vm.runInContext('S.lang=setLang("en"); purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]);',context);
+  assert.ok(elements['#modal-content'].innerHTML.includes('Record mill receipt'));
+});

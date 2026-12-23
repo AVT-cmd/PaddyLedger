@@ -1,0 +1,1163 @@
+const paths = {
+  grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  receipt: 'M5 3l3 2 4-2 4 2 3-2v18l-3-2-4 2-4-2-3 2z M8 9h8 M8 13h8',
+  wallet: 'M3 6a2 2 0 0 1 2-2h13v4H5a2 2 0 0 0 0 4h16v7H5a2 2 0 0 1-2-2z M21 12h-5a2 2 0 0 0 0 4h5',
+  chart: 'M4 20h16 M7 16v-5 M12 16V5 M17 16V8',
+  users: 'M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M10 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M17 7a4 4 0 0 1 0 8 M20 21v-2a4 4 0 0 0-3-4',
+  settings: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M9 3h6l1 3 3 1 2 4-2 2v3l-4 3-3-1-3 1-4-3v-3l-2-2 2-4 3-1z',
+  card: 'M3 6h18v12H3z M3 10h18 M7 15h4',
+  calendar: 'M4 6h16v15H4z M8 3v6 M16 3v6 M4 11h16',
+  plus: 'M12 5v14 M5 12h14',
+  coins: 'M12 3c5 0 9 2 9 5s-4 5-9 5-9-2-9-5 4-5 9-5z M3 8v5c0 3 4 5 9 5s9-2 9-5V8 M3 13v4c0 3 4 5 9 5s9-2 9-5v-4',
+  grain: 'M5 21C11 16 15 10 19 3 M10 16c-5 0-6-4-6-7 4 1 7 3 6 7 M14 11c-4 0-5-4-5-7 4 1 6 4 5 7 M12 14c5 1 8-2 9-5-4 0-7 2-9 5',
+  clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M12 7v5l3 2',
+  chevron: 'M9 6l6 6-6 6',
+  arrow: 'M5 12h14 M13 6l6 6-6 6',
+  logout: 'M10 4H4v16h6 M14 8l4 4-4 4 M8 12h10',
+  menu: 'M3 6h18 M3 12h18 M3 18h18',
+  close: 'M6 6l12 12 M18 6L6 18',
+  edit: 'M4 20l4-1L20 7l-3-3L5 16z M14 7l3 3',
+  history: 'M3 12a9 9 0 1 0 3-7 M3 4v6h6 M12 7v5l3 2',
+  shield: 'M12 3l8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6z M8 12l3 3 5-6',
+  bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9 M9 20h6',
+  truck: 'M3 6h11v9H3z M14 9h4l3 3v3h-7z M7 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4 M17 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4',
+  printer: 'M6 9V3h12v6 M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2 M6 14h12v7H6z',
+  download: 'M12 3v12 M7 10l5 5 5-5 M4 20h16',
+  book: 'M4 5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-2z M8 7h8 M8 11h8'
+};
+const icon = n => '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="' + (paths[n] || paths.grid) + '"/></svg>';
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = c => '₹' + (Number(c || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const compact = c => {
+  const n = Number(c || 0) / 100;
+  return n >= 10000000 ? '₹' + (n / 10000000).toFixed(2) + ' Cr' : n >= 100000 ? '₹' + (n / 100000).toFixed(2) + ' L' : money(c);
+};
+const count = n => Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 3 });
+const dateText = d => d ? new Date(d).toLocaleDateString(getLocale(), { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+const timeText = d => d ? new Date(d).toLocaleString(getLocale(), { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—';
+function localInput(d = new Date()) {
+  const x = new Date(d);
+  return new Date(x.getTime() - x.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+function iso(v) { return v ? new Date(v).toISOString() : null; }
+function dayKey(d) { return localInput(d).slice(0, 10); }
+function initials(s) { return String(s).split(/\s+/).slice(0, 2).map(x => x[0] || '').join('').toUpperCase(); }
+const app = document.querySelector('#app'), dialog = document.querySelector('#modal'), modalContent = document.querySelector('#modal-content');
+const isAdminPortal = typeof location !== 'undefined' && location.pathname.startsWith('/admin');
+const S = {
+  user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
+  query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '', auth: 'login', hasAdmin: true, menu: false, admin: null
+};
+function langSelect() {
+  return '<select id="lang-select" class="lang-select" aria-label="' + esc(t('Language')) + '">' +
+    LANGS.map(l => '<option value="' + l.code + '" ' + (S.lang === l.code ? 'selected' : '') + '>' + esc(l.label) + '</option>').join('') + '</select>';
+}
+let toastTimer;
+function toast(msg) {
+  const t = document.querySelector('#toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 3500);
+}
+async function api(url, method = 'GET', body) {
+  const res = await fetch('/api/' + url, {
+    method, credentials: 'same-origin',
+    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(body || {})
+  });
+  const data = await res.json();
+  if (!res.ok) { const e = Error(data.error || t('Request failed.')); e.status = res.status; throw e; }
+  return data;
+}
+async function refresh() {
+  if (S.user?.role === 'admin') { S.admin = await api('admin'); return; }
+  const d = await api('data');
+  Object.assign(S, { user: d.user, company: d.company, purchases: d.purchases, sales: d.sales || [], team: d.team, plans: d.plans, requests: d.requests, notifications: d.notifications || [] });
+}
+function liveReminders() {
+  const out = [];
+  const nowMs = Date.now();
+  const soonMs = nowMs + 3 * 86400000;
+  const subSoonMs = nowMs + 7 * 86400000;
+  if (S.user?.role === 'admin') {
+    for (const r of (S.admin?.requests || []).filter(x => !x.resolved)) {
+      out.push({ kind: 'soon', category: 'admin', title: t('Pending plan request'), body: r.companyName + ' · ' + r.plan, action: 'admin-company', id: r.company_id });
+    }
+    for (const c of (S.admin?.companies || [])) {
+      const exp = Date.parse(c.expires);
+      if (exp <= subSoonMs) {
+        const expired = exp < nowMs;
+        out.push({
+          kind: expired ? 'urgent' : 'soon', category: 'reminder', title: t(expired ? 'Subscription expired' : 'Subscription expiring soon'),
+          body: c.name + ' · ' + t('Expires {date}', { date: dateText(c.expires) }), action: 'admin-company', id: c.id
+        });
+      }
+    }
+    return out;
+  }
+  for (const p of (S.purchases || [])) {
+    if (!(p.due > 0)) continue;
+    const list = Array.isArray(p.commitments) && p.commitments.length ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
+    let remPaid = Number(p.paid || 0);
+    for (const c of list) {
+      if (remPaid >= c.amount) { remPaid -= c.amount; continue; }
+      const dueMs = Date.parse(c.dueAt);
+      if (dueMs < nowMs) {
+        out.push({
+          kind: 'urgent', category: 'reminder', title: t('Overdue settlement'),
+          body: p.farmer + ' · ' + t('Purchase #{id}', { id: p.id }) + ' · ' + t('Due {date} · {amount}', { date: dateText(c.dueAt), amount: money(c.amount) }),
+          action: 'notif-purchase', id: p.id
+        });
+      } else if (dueMs <= soonMs) {
+        out.push({
+          kind: 'soon', category: 'reminder', title: t('Upcoming reminder'),
+          body: p.farmer + ' · ' + t('Purchase #{id}', { id: p.id }) + ' · ' + t('Due {date} · {amount}', { date: dateText(c.dueAt), amount: money(c.amount) }),
+          action: 'notif-purchase', id: p.id
+        });
+      }
+    }
+  }
+  if (S.company?.expires) {
+    const exp = Date.parse(S.company.expires);
+    if (exp <= subSoonMs) {
+      const expired = exp < nowMs;
+      out.push({
+        kind: expired ? 'urgent' : 'soon', category: 'admin', title: t(expired ? 'Subscription expired' : 'Subscription expiring soon'),
+        body: S.company.name + ' · ' + t('Expires {date}', { date: dateText(S.company.expires) }), action: 'nav-sub', id: 0
+      });
+    }
+  }
+  return out;
+}
+function storedNotifications() {
+  return S.user?.role === 'admin' ? (S.admin?.notifications || []) : (S.notifications || []);
+}
+function notifBadgeCount() {
+  return liveReminders().length + storedNotifications().filter(n => !n.is_read).length;
+}
+function notificationsModal() {
+  const isAdmin = S.user?.role === 'admin';
+  const tabs = isAdmin ? [['all', 'All'], ['reminder', 'Reminders'], ['admin', 'Admin']]
+    : [['all', 'All'], ['reminder', 'Reminders'], ['payment', 'Payments'], ['admin', 'Admin']];
+  if (!tabs.some(([k]) => k === S.notifTab)) S.notifTab = 'all';
+  const reminders = liveReminders().filter(r => S.notifTab === 'all' || r.category === S.notifTab);
+  const stored = storedNotifications().filter(n => S.notifTab === 'all' || n.category === S.notifTab);
+  const hasUnread = storedNotifications().some(n => !n.is_read);
+  const catLabel = c => c === 'payment' ? t('Payment') : c === 'reminder' ? t('Reminder') : t('Admin');
+  const remHtml = reminders.map(r =>
+    '<div class="notif-item ' + r.kind + '"><div><div class="notif-meta"><span class="badge ' + (r.kind === 'urgent' ? 'overdue' : 'partial') + '">' + esc(catLabel(r.category)) +
+    '</span><b>' + esc(r.title) + '</b></div><div class="notif-body">' + esc(r.body) + '</div></div>' +
+    '<button type="button" class="secondary" style="min-height:32px;padding:5px 10px;font-size:12px" data-action="' + esc(r.action) + '" data-id="' + r.id + '">' + esc(t('Open')) + '</button></div>').join('');
+  const storedHtml = stored.map(n =>
+    '<div class="notif-item ' + (n.is_read ? '' : 'unread') + '"><div><div class="notif-meta">' + (n.is_read ? '' : '<span class="notif-dot"></span>') +
+    '<span class="badge ' + (n.category === 'admin' ? 'partial' : n.category === 'reminder' ? 'unpaid' : '') + '">' + esc(catLabel(n.category)) +
+    '</span><b>' + esc(t(n.title)) + '</b></div><div class="notif-body">' + esc(n.body) + '</div><div class="notif-time">' + esc(timeText(n.created_at)) + '</div></div>' +
+    (n.ref_type ? '<button type="button" class="ghost" style="min-height:32px;padding:5px 10px;font-size:12px" data-action="notif-open" data-id="' + n.id + '" data-ref-type="' + esc(n.ref_type) + '" data-ref-id="' + (n.ref_id || 0) + '" data-read="' + (n.is_read ? 1 : 0) + '">' + esc(t('Open')) + '</button>' : '') +
+    '</div>').join('');
+  const tabsHtml = '<div class="segments">' + tabs.map(([k, l]) =>
+    '<button type="button" data-action="notif-tab" data-value="' + k + '" class="' + (S.notifTab === k ? 'selected' : '') + '">' + esc(t(l)) + '</button>').join('') + '</div>';
+  const listHtml = (remHtml + storedHtml) || empty(t('No notifications'), t('You are all caught up.'));
+  modal(t('Notifications'), '<div class="notif-bar">' + tabsHtml + (hasUnread ? btn(t('Mark all read'), 'mark-all-read', '', 'ghost') : '') + '</div><div class="notif-list">' + listHtml + '</div>');
+}
+function brand() {
+  return '<div class="brand"><img src="/mark.svg" alt=""><div><div class="brand-name">PaddyLedger</div><div class="brand-sub">' + esc(t('Trader workspace')) + '</div></div></div>';
+}
+const navGroups = [
+  ['Workspace', [['Overview', 'grid'], ['Purchases', 'receipt'], ['Farmers', 'book'], ['Sales & Stock', 'truck'], ['Payments', 'wallet'], ['Analytics', 'chart']]],
+  ['Management', [['Team members', 'users'], ['Settings', 'settings'], ['Subscription', 'card']]]
+];
+function navButton(name, ico) {
+  return '<button class="nav-item ' + (S.page === name ? 'active' : '') + '" data-nav="' + esc(name) + '">' + icon(ico) + esc(t(name)) + '</button>';
+}
+function shell() {
+  const groups = S.user.role === 'admin' ? [['Platform', [['Admin console', 'shield']]]] : navGroups;
+  const side = groups.map(([label, links]) => '<div class="nav-label">' + esc(t(label)) + '</div>' +
+    links.filter(([n]) => S.user.role !== 'employee' || !['Team members', 'Settings', 'Subscription'].includes(n)).map(([n, i]) => navButton(n, i)).join('')).join('');
+  const companyName = S.company?.name || t('Platform administration');
+  return '<div class="shell"><div class="mobile-overlay ' + (S.menu ? 'open' : '') + '" data-action="menu"></div>' +
+    '<aside class="sidebar ' + (S.menu ? 'open' : '') + '">' + brand() + side +
+    '<div class="side-bottom"><div class="side-note"><b>' + esc(companyName) + '</b>' +
+    esc(S.user.role === 'admin' ? t('Platform admin') : t('Company workspace')) +
+    '</div><div class="profile"><div class="avatar">' + esc(initials(S.user.name)) + '</div><div class="profile-text"><b>' + esc(S.user.name) +
+    '</b><small>' + esc(S.user.role === 'owner' ? t('Company owner') : t(S.user.role)) + '</small></div>' +
+    '<button class="side-icon" data-action="logout" title="' + esc(t('Log out')) + '" aria-label="' + esc(t('Log out')) + '">' + icon('logout') + '</button></div></div></aside>' +
+    '<main class="main"><header class="topbar"><button class="icon-btn menu-btn" data-action="menu" aria-label="' + esc(t('Open menu')) + '">' + icon('menu') + '</button>' +
+    '<div class="crumb">' + esc(t('Workspace')) + ' ' + icon('chevron') + '<strong>' + esc(t(S.page)) + '</strong></div>' +
+    '<div class="top-actions">' + langSelect() + '<span class="date-pill">' + icon('calendar') + esc(new Date().toLocaleDateString(getLocale(), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })) +
+    '</span>' + (() => {
+      const nCount = notifBadgeCount();
+      return '<button class="icon-btn bell-btn" data-action="notifications" title="' + esc(t('Notifications')) + '" aria-label="' + esc(t('Notifications')) + '">' + icon('bell') +
+        (nCount ? '<span class="bell-badge">' + nCount + '</span>' : '') + '</button>';
+    })() +
+    '</div></header><div class="content">' + pageContent() + '</div></main></div>';
+}
+function head(title, sub, action = '') {
+  return '<div class="page-head"><div><div class="eyebrow">' + esc(S.user?.role === 'admin' ? t('Platform workspace') : t('Trader workspace')) + '</div><h1>' + esc(title) +
+    '</h1><p class="subtitle">' + esc(sub) + '</p></div>' + action + '</div>';
+}
+function btn(label, action, ico = 'plus', cls = 'primary', extra = '') {
+  return '<button type="button" class="' + cls + '" data-action="' + action + '" ' + extra + '>' + (ico ? icon(ico) : '') + esc(label) + '</button>';
+}
+function startOfPeriod(period) {
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  if (period === 'Week') d.setDate(d.getDate() - (d.getDay() + 6) % 7);
+  if (period === 'Month') d.setDate(1);
+  return d;
+}
+function periodRows() { const from = startOfPeriod(S.period); return S.purchases.filter(p => new Date(p.purchaseAt) >= from && new Date(p.purchaseAt) <= new Date()); }
+function sum(rows, key) { return rows.reduce((a, p) => a + Number(p[key] || 0), 0); }
+function stat(label, value, foot, ico, tone) {
+  return '<div class="stat"><div class="stat-top"><span class="stat-label">' + esc(label) + '</span><span class="stat-icon tone-' + tone + '">' + icon(ico) +
+    '</span></div><div class="stat-value">' + esc(value) + '</div><div class="stat-foot">' + esc(foot) + '</div></div>';
+}
+function chart(rows, days) {
+  const buckets = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(); d.setDate(d.getDate() - i);
+    buckets.push({ key: dayKey(d), label: days === 7 ? d.toLocaleDateString(getLocale(), { weekday: 'short' }) : String(d.getDate()), value: 0 });
+  }
+  const lookup = new Map(buckets.map(b => [b.key, b]));
+  for (const p of rows) { const b = lookup.get(dayKey(p.purchaseAt)); if (b) b.value += p.gross; }
+  const max = Math.max(...buckets.map(b => b.value), 100);
+  const scale = Math.pow(10, Math.floor(Math.log10(max)));
+  const top = Math.ceil(max / scale * 2) / 2 * scale;
+  const left = 68, width = 560, base = 174, height = 144, step = width / days, bw = Math.min(40, step * .64);
+  let out = '<svg class="chart" viewBox="0 0 640 202" preserveAspectRatio="none" role="img" aria-label="' + esc(t('Daily gross purchase value chart')) + '">';
+  for (let i = 0; i <= 4; i++) {
+    const y = base - height * i / 4, v = top * i / 4;
+    out += '<line class="chart-grid" x1="' + left + '" y1="' + y + '" x2="636" y2="' + y + '"/>' +
+      '<text x="60" y="' + (y + 4) + '" text-anchor="end">' + esc(compact(v).replace('.00', '')) + '</text>';
+  }
+  buckets.forEach((b, i) => {
+    const h = b.value / top * height, x = left + i * step + (step - bw) / 2, y = base - h;
+    out += '<rect x="' + x + '" y="' + y + '" width="' + bw + '" height="' + Math.max(h, 1) + '" rx="' + Math.min(5, bw / 3) +
+      '" fill="' + (i === days - 1 ? '#254e37' : '#89a96b') + '"><title>' + esc(b.key + ' · ' + money(b.value)) + '</title></rect>';
+    if (days === 7 || i % 5 === 0 || i === days - 1) out += '<text x="' + (x + bw / 2) + '" y="195" text-anchor="middle">' + esc(b.label) + '</text>';
+  });
+  return out + '</svg>';
+}
+function breakdown(rows) {
+  const paid = sum(rows, 'paid'), due = sum(rows, 'due'), total = paid + due, pct = total ? paid / total * 100 : 0;
+  const col = total ? 'conic-gradient(#416b43 0% ' + pct + '%, #e7b965 ' + pct + '% 100%)' : '#e8ece3';
+  return '<div class="donut-wrap"><div class="donut" style="background:' + col + '"><div class="donut-center"><b>' + Math.round(pct) +
+    '%</b><small>' + esc(t('Paid')) + '</small></div></div><div class="legend"><div class="legend-row"><span class="dot" style="background:#416b43"></span>' + esc(t('Paid')) + ' <b>' +
+    esc(compact(paid)) + '</b></div><div class="legend-row"><span class="dot" style="background:#e7b965"></span>' + esc(t('Outstanding')) + ' <b>' +
+    esc(compact(due)) + '</b></div></div></div>';
+}
+function badge(p) {
+  const cls = p.overdue || p.status === 'Overpaid' ? 'overdue' : p.status === 'Partially Paid' ? 'partial' : p.status === 'Unpaid' ? 'unpaid' : '';
+  return '<span class="badge ' + cls + '">' + esc(t(p.overdue ? 'Overdue' : p.status)) + '</span>';
+}
+function recentTable(rows) {
+  if (!rows.length) return empty(t('No purchases yet'), t('Create a purchase to see it here.'));
+  return '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Purchase value')) + '</th><th>' + esc(t('Status')) + '</th><th></th></tr></thead><tbody>' +
+    rows.slice(0, 5).map(p => '<tr><td><div class="farmer-cell"><span class="initial">' + esc(initials(p.farmer)) +
+      '</span><div><div class="cell-main">' + esc(p.farmer) + '</div><div class="cell-sub">' + esc(p.location) + '</div></div></div></td><td>' +
+      esc(p.variety) + '</td><td>' + esc(t('{n} bags', { n: count(p.bags) })) + '</td><td class="cell-main">' + esc(compact(p.gross)) + '</td><td>' + badge(p) +
+      '</td><td><button class="link-btn" data-action="detail" data-id="' + p.id + '">' + esc(t('View')) + ' ' + icon('chevron') + '</button></td></tr>').join('') +
+    '</tbody></table></div>';
+}
+function overview() {
+  const rows = periodRows(); const label = t({ Day: 'today', Week: 'this week', Month: 'this month' }[S.period]);
+  const segments = '<div class="segments">' + ['Day', 'Week', 'Month'].map((v, i) => '<button data-action="period" data-value="' + v +
+    '" class="' + (S.period === v ? 'selected' : '') + '">' + esc(t(['Today', 'This week', 'This month'][i])) + '</button>').join('') + '</div>';
+  return head(t('Trading overview'), t('Your paddy buying activity at a glance.'), btn(t('New purchase'), 'new')) +
+    '<div class="section-line"><h2>' + esc(t('Business snapshot')) + '</h2>' + segments + '</div><div class="stats">' +
+    stat(t('Purchase value'), compact(sum(rows, 'gross')), t('{n} purchases {period}', { n: rows.length, period: label }), 'coins', 'green') +
+    stat(t('Paddy purchased'), t('{n} qtl', { n: count(sum(rows, 'quintals')) }), t('{n} bags {period}', { n: count(sum(rows, 'bags')), period: label }), 'grain', 'blue') +
+    stat(t('Farmers served'), count(new Set(rows.map(p => p.farmer.toLowerCase() + '|' + p.location.toLowerCase())).size), t('Unique farmers {period}', { period: label }), 'users', 'gold') +
+    stat(t('Outstanding dues'), compact(sum(rows, 'due')), t('{n} pending purchases', { n: rows.filter(p => p.due > 0).length }), 'wallet', 'rose') +
+    '</div><div class="panels"><section class="panel"><div class="panel-head"><div><h2>' + esc(t('Purchase activity')) + '</h2><p>' + esc(t('Daily gross purchase value')) + '</p></div>' +
+    '<select class="compact-select" id="chart-range" aria-label="' + esc(t('Chart range')) + '"><option value="7" ' + (S.chartDays === 7 ? 'selected' : '') +
+    '>' + esc(t('Last 7 days')) + '</option><option value="30" ' + (S.chartDays === 30 ? 'selected' : '') + '>' + esc(t('Last 30 days')) + '</option></select></div>' +
+    '<div class="panel-body">' + chart(S.purchases, S.chartDays) + '</div></section>' +
+    '<section class="panel"><div class="panel-head"><div><h2>' + esc(t('Payment breakdown')) + '</h2><p>' + esc(t('Purchases {period}', { period: label })) + '</p></div></div>' +
+    breakdown(rows) + '</section></div><section class="panel"><div class="panel-head" style="padding-bottom:15px"><div><h2>' + esc(t('Recent purchases')) + '</h2>' +
+    '<p>' + esc(t('Latest entries in your workspace')) + '</p></div><button class="link-btn" data-nav="Purchases">' + esc(t('View all')) + ' ' + icon('arrow') +
+    '</button></div>' + recentTable([...S.purchases].sort((a, b) => Date.parse(b.purchaseAt) - Date.parse(a.purchaseAt))) + '</section>';
+}
+function empty(title, text) { return '<div class="empty"><b>' + esc(title) + '</b>' + esc(text) + '</div>'; }
+function filteredRows() {
+  return S.purchases.filter(p => {
+    const date = dayKey(p.purchaseAt);
+    return (!S.query || [p.farmer, p.location, p.variety, p.employee, String(p.id)].join(' ').toLowerCase().includes(S.query.toLowerCase())) &&
+      (S.status === 'All statuses' || (S.status === 'Overdue' ? p.overdue : p.status === S.status)) &&
+      (!S.farmer || p.farmer === S.farmer) && (!S.employee || p.employee === S.employee) &&
+      (!S.variety || p.variety === S.variety) && (!S.location || p.location === S.location) &&
+      (!S.from || date >= S.from) && (!S.to || date <= S.to);
+  }).sort((a, b) => Date.parse(b.purchaseAt) - Date.parse(a.purchaseAt));
+}
+function commitCountSelect(current = 0) {
+  const opts = ['<option value="0"' + (current === 0 ? ' selected' : '') + '>' + esc(t('None')) + '</option>'];
+  for (let i = 1; i <= 6; i++) {
+    opts.push('<option value="' + i + '"' + (current === i ? ' selected' : '') + '>' + esc(t(i === 1 ? '{n} date' : '{n} dates', { n: i })) + '</option>');
+  }
+  return '<div class="field"><label for="f-commitCount">' + esc(t('Committed dates')) + '</label><select id="f-commitCount" name="commitCount">' + opts.join('') + '</select></div>';
+}
+function renderCommitRows(container, countNum, balancePaise, existing = []) {
+  if (!container) return;
+  const n = Math.max(0, Math.min(10, Number(countNum) || 0));
+  if (!n) { container.innerHTML = ''; return; }
+  const prev = [];
+  for (let i = 1; i <= n; i++) {
+    const dEl = container.querySelector ? container.querySelector('[name="commitDate_' + i + '"]') : null;
+    const aEl = container.querySelector ? container.querySelector('[name="commitAmt_' + i + '"]') : null;
+    const ex = existing[i - 1];
+    prev.push({
+      date: dEl ? dEl.value : (ex?.dueAt ? localInput(ex.dueAt).slice(0, 10) : ''),
+      amt: aEl ? aEl.value : (ex?.amount != null ? String(Math.round(ex.amount) / 100) : '')
+    });
+  }
+  const hasAnyAmt = prev.some(r => r.amt !== '');
+  const bal = Math.max(0, Number(balancePaise) || 0);
+  if (!hasAnyAmt && bal > 0) {
+    const base = Math.floor(bal / n);
+    let rem = bal;
+    for (let i = 0; i < n; i++) {
+      const part = i === n - 1 ? rem : base;
+      rem -= part;
+      prev[i].amt = (part / 100).toFixed(2);
+    }
+  }
+  container.innerHTML = '<div class="commit-grid">' + prev.map((r, i) => {
+    const idx = i + 1;
+    const dLabel = esc(t('Settlement date') + ' ' + idx);
+    const aLabel = esc(t('Amount (₹)') + ' ' + idx);
+    return '<div class="commit-row"><span class="commit-idx">#' + idx + '</span>' +
+      '<input type="date" name="commitDate_' + idx + '" value="' + esc(r.date) + '" aria-label="' + dLabel + '" required>' +
+      '<input type="number" name="commitAmt_' + idx + '" value="' + esc(r.amt) + '" min="0.01" step="0.01" placeholder="' + esc(t('Amount (₹)')) + '" aria-label="' + aLabel + '" required>' +
+      '</div>';
+  }).join('') + '</div>';
+}
+function readCommitmentsFromForm(form) {
+  const n = Math.max(0, Math.min(10, Number(form.elements.commitCount?.value || 0)));
+  const list = [];
+  for (let i = 1; i <= n; i++) {
+    const dVal = form.elements['commitDate_' + i]?.value;
+    const aVal = form.elements['commitAmt_' + i]?.value;
+    if (!dVal) throw Error(t('Settlement date') + ' #' + i);
+    const amt = Number(aVal);
+    if (!Number.isFinite(amt) || amt <= 0) throw Error(t('Amount (₹)') + ' #' + i);
+    list.push({ dueAt: new Date(dVal + 'T23:59:59').toISOString(), amount: amt });
+  }
+  return list;
+}
+function commitChips(p) {
+  const list = Array.isArray(p.commitments) ? p.commitments : [];
+  if (list.length) {
+    let remPaid = Number(p.paid || 0);
+    return '<div class="commit-list">' + list.map((c, i) => {
+      const done = remPaid >= c.amount;
+      if (done) remPaid -= c.amount;
+      const late = !done && Date.parse(c.dueAt) < Date.now();
+      return '<span class="commit-chip ' + (done ? 'done' : late ? 'late' : '') + '" title="' + esc(t('Settlement #{n}', { n: i + 1 })) + '">' +
+        esc(dateText(c.dueAt)) + ' · ' + money(c.amount) + '</span>';
+    }).join('') + '</div>';
+  }
+  if (p.dueAt && p.due > 0) return '<p class="small muted" style="margin-top:8px">' + esc(t('Committed: {time}', { time: timeText(p.dueAt) })) + '</p>';
+  return '';
+}
+function purchaseCalcBalancePaise(f) {
+  const v = formValues(f), enabled = f.elements.feesApplicable.checked;
+  const kg = (+v.bags || 0) * (+v.bagWeight || 0) + (+v.extraKg || 0), gross = Math.round(kg / 100 * (+v.price || 0) * 100);
+  const daduvai = enabled ? Math.round((+v.bags || 0) * (+v.daduvaiRate || 0) * 100) : 0;
+  const labour = enabled ? Math.round((+v.bags || 0) * (+v.labourRate || 0) * 100) : 0;
+  const cash = enabled ? Math.round(gross * (+v.cashPercent || 0) / 100) : 0;
+  const net = gross - daduvai - labour - cash;
+  const paid = f.elements.initialPaid ? Math.round((+v.initialPaid || 0) * 100) : 0;
+  return { kg, gross, daduvai, labour, cash, net, paid, balance: Math.max(0, net - paid) };
+}
+function card(p) {
+  const amountLabel = t(p.overpaid ? 'Overpaid' : 'Outstanding');
+  return '<article class="purchase-card"><div class="card-top"><div><div class="eyebrow">' + esc(t('Purchase #{id}', { id: p.id })) + '</div><h3>' +
+    esc(p.farmer) + '</h3><div class="muted small">' + esc(p.location) + ' · ' + esc(timeText(p.purchaseAt)) + '</div></div>' + badge(p) +
+    '</div><div class="detail-grid"><div><small>' + esc(t('Quantity')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(p.bags), extra: count(p.extraKg) })) + '</b></div>' +
+    '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Price / quintal')) + '</small><b>' + money(p.price * 100) +
+    '</b></div><div><small>' + esc(t('Purchase value')) + '</small><b>' + money(p.gross) + '</b></div><div><small>' + esc(t('Market fees')) + '</small><b>' +
+    money(p.fees) + '</b></div><div><small>' + esc(t('Recorded by')) + '</small><b>' + esc(p.employee) + '</b></div></div>' +
+    '<div class="balance-box"><span class="muted small">' + esc(amountLabel) + '</span><b>' + money(p.overpaid || p.due) + '</b></div>' +
+    (p.due > 0 ? commitChips(p) : '') +
+    '<div class="card-actions">' + btn(t('Update Payment'), 'payment', 'wallet', 'primary', 'data-id="' + p.id + '"') +
+    btn(t('Receipt'), 'receipt', 'printer', 'secondary', 'data-id="' + p.id + '"') +
+    btn(t('Edit Details'), 'edit', 'edit', 'secondary', 'data-id="' + p.id + '"') +
+    btn(t('Edits'), 'audit', 'history', 'ghost', 'data-id="' + p.id + '"') + '</div></article>';
+}
+function cardResults() {
+  const rows = filteredRows().filter(p => S.page !== 'Payments' || S.status !== 'All statuses' || p.due > 0);
+  return rows.length ? '<div class="cards">' + rows.map(card).join('') + '</div>' : '<div class="panel">' + empty(t('No matching purchases'), t('Try changing your filters.')) + '</div>';
+}
+function statusOptions() {
+  return ['All statuses', 'Unpaid', 'Partially Paid', 'Paid', 'Overdue', 'Overpaid'].map(x => '<option value="' + esc(x) + '" ' + (S.status === x ? 'selected' : '') + '>' + esc(t(x)) + '</option>').join('');
+}
+function purchasesPage() {
+  const isPay = S.page === 'Payments';
+  return head(t(isPay ? 'Payment register' : 'Purchase register'), t(isPay ? 'Track farmer payments and committed balances.' : 'Review and manage individual paddy purchases.'),
+    '<div class="head-actions">' + btn(t('Export CSV'), 'export-purchases', 'download', 'secondary') + (isPay ? '' : btn(t('New purchase'), 'new')) + '</div>') +
+    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search farmer, village or employee')) + '" value="' + esc(S.query) +
+    '"><select id="status-filter" aria-label="' + esc(t('Payment status')) + '">' + statusOptions() + '</select>' +
+    '<input type="date" id="filter-from" aria-label="' + esc(t('From date')) + '" value="' + esc(S.from) + '">' +
+    '<input type="date" id="filter-to" aria-label="' + esc(t('To date')) + '" value="' + esc(S.to) + '">' +
+    btn(t('Clear'), 'clear-filters', '', 'ghost') + '</div><div id="card-results">' + cardResults() + '</div>';
+}
+function farmerLedgerRows() {
+  const map = new Map();
+  for (const p of S.purchases) {
+    const key = p.farmer.toLowerCase() + '|' + p.location.toLowerCase();
+    const cur = map.get(key) || { farmer: p.farmer, location: p.location, phone: '', count: 0, bags: 0, quintals: 0, net: 0, paid: 0, due: 0, lastAt: p.purchaseAt };
+    cur.count++; cur.bags += p.bags; cur.quintals += p.quintals; cur.net += p.net; cur.paid += p.paid; cur.due += p.due;
+    if (p.phone && !cur.phone) cur.phone = p.phone;
+    if (Date.parse(p.purchaseAt) > Date.parse(cur.lastAt)) cur.lastAt = p.purchaseAt;
+    map.set(key, cur);
+  }
+  const q = S.query.toLowerCase();
+  return [...map.values()].filter(f => !q || [f.farmer, f.location, f.phone].join(' ').toLowerCase().includes(q))
+    .sort((a, b) => b.due - a.due || b.net - a.net);
+}
+function farmersTable() {
+  const rows = farmerLedgerRows();
+  if (!rows.length) return empty(t('No farmers found'), t('Record a purchase to build your farmer ledger.'));
+  return '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Phone')) + '</th><th>' + esc(t('Purchases')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Net payable')) + '</th><th>' + esc(t('Paid')) + '</th><th>' + esc(t('Outstanding')) + '</th><th></th></tr></thead><tbody>' +
+    rows.map(f => '<tr><td><div class="farmer-cell"><span class="initial">' + esc(initials(f.farmer)) +
+      '</span><div><div class="cell-main">' + esc(f.farmer) + '</div><div class="cell-sub">' + esc(f.location) + '</div></div></div></td><td>' +
+      esc(f.phone || '—') + '</td><td>' + count(f.count) + '</td><td>' + esc(t('{n} qtl', { n: count(f.quintals) })) + '<div class="cell-sub">' + esc(t('{n} bags', { n: count(f.bags) })) + '</div></td>' +
+      '<td class="cell-main">' + money(f.net) + '</td><td>' + money(f.paid) + '</td><td class="cell-main">' +
+      (f.due > 0 ? '<span class="badge partial">' + money(f.due) + '</span>' : '<span class="badge">' + esc(t('Settled')) + '</span>') +
+      '</td><td><button class="link-btn" data-action="view-farmer" data-value="' + esc(f.farmer) + '">' + esc(t('Ledger')) + ' ' + icon('chevron') + '</button></td></tr>').join('') +
+    '</tbody></table></div>';
+}
+function farmersPage() {
+  const rows = farmerLedgerRows();
+  return head(t('Farmer ledger (Khata)'), t('Account balances and purchase history per farmer.'),
+    '<div class="head-actions">' + btn(t('Export CSV'), 'export-farmers', 'download', 'secondary') + btn(t('New purchase'), 'new') + '</div>') +
+    '<div class="stats">' +
+    stat(t('Total farmers'), count(rows.length), t('Active suppliers'), 'users', 'green') +
+    stat(t('With pending dues'), count(rows.filter(f => f.due > 0).length), t('Need settlement'), 'clock', 'rose') +
+    stat(t('Total payable'), compact(sum(rows, 'net')), t('Across all purchases'), 'coins', 'blue') +
+    stat(t('Total outstanding'), compact(sum(rows, 'due')), t('Remaining farmer balance'), 'wallet', 'gold') + '</div>' +
+    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search farmer name, village or phone')) + '" value="' + esc(S.query) + '"></div>' +
+    '<section class="panel" id="farmers-results">' + farmersTable() + '</section>';
+}
+function stockByVariety() {
+  const map = new Map();
+  for (const p of S.purchases) {
+    const cur = map.get(p.variety) || { variety: p.variety, boughtKg: 0, boughtBags: 0, soldKg: 0, soldBags: 0 };
+    cur.boughtKg += p.totalKg; cur.boughtBags += p.bags; map.set(p.variety, cur);
+  }
+  for (const s of S.sales) {
+    const cur = map.get(s.variety) || { variety: s.variety, boughtKg: 0, boughtBags: 0, soldKg: 0, soldBags: 0 };
+    cur.soldKg += s.totalKg; cur.soldBags += s.bags; map.set(s.variety, cur);
+  }
+  return [...map.values()].map(x => ({ ...x, stockKg: x.boughtKg - x.soldKg, stockBags: x.boughtBags - x.soldBags }));
+}
+function saleBadge(s) {
+  const cls = s.status === 'Overpaid' ? 'overdue' : s.status === 'Partially Received' ? 'partial' : s.status === 'Pending' ? 'unpaid' : '';
+  return '<span class="badge ' + cls + '">' + esc(t(s.status)) + '</span>';
+}
+function saleCard(s) {
+  return '<article class="purchase-card"><div class="card-top"><div><div class="eyebrow">' + esc(t('Dispatch #{id}', { id: s.id })) + (s.vehicle ? ' · ' + esc(s.vehicle) : '') + '</div><h3>' +
+    esc(s.buyer) + '</h3><div class="muted small">' + esc(s.location || t('Mill dispatch')) + ' · ' + esc(timeText(s.saleAt)) + '</div></div>' + saleBadge(s) +
+    '</div><div class="detail-grid"><div><small>' + esc(t('Quantity')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(s.bags), extra: count(s.extraKg) })) + '</b></div>' +
+    '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(s.variety) + '</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' + money(s.price * 100) +
+    '</b></div><div><small>' + esc(t('Sale value')) + '</small><b>' + money(s.gross) + '</b></div><div><small>' + esc(t('Transport / expenses')) + '</small><b>' +
+    money(s.expenses) + '</b></div><div><small>' + esc(t('Net receivable')) + '</small><b>' + money(s.net) + '</b></div></div>' +
+    '<div class="balance-box"><span class="muted small">' + esc(t('Pending receivable')) + '</span><b>' + money(s.due) + '</b></div>' +
+    (s.notes ? '<p class="small muted" style="margin-top:8px">' + esc(s.notes) + '</p>' : '') +
+    '<div class="card-actions">' + btn(t('Record Receipt'), 'sale-payment', 'wallet', 'primary', 'data-id="' + s.id + '"') +
+    btn(t('Edit Dispatch'), 'edit-sale', 'edit', 'secondary', 'data-id="' + s.id + '"') + '</div></article>';
+}
+function salesPage() {
+  const stock = stockByVariety();
+  const totalStockKg = stock.reduce((a, x) => a + x.stockKg, 0);
+  const totalSalesNet = sum(S.sales, 'net'), totalReceivable = sum(S.sales, 'due');
+  const avgBuy = sum(S.purchases, 'quintals') ? sum(S.purchases, 'net') / sum(S.purchases, 'quintals') : 0;
+  const estMargin = Math.round(totalSalesNet - sum(S.sales, 'quintals') * avgBuy);
+  const q = S.query.toLowerCase();
+  const rows = S.sales.filter(s => !q || [s.buyer, s.location, s.vehicle, s.variety, s.notes].join(' ').toLowerCase().includes(q))
+    .sort((a, b) => Date.parse(b.saleAt) - Date.parse(a.saleAt));
+  return head(t('Sales & stock'), t('Track rice mill dispatches, inventory on hand and mill receivables.'),
+    '<div class="head-actions">' + btn(t('Export CSV'), 'export-sales', 'download', 'secondary') + btn(t('New dispatch'), 'new-sale', 'truck') + '</div>') +
+    '<div class="stats">' +
+    stat(t('Stock on hand'), t('{n} qtl', { n: count(totalStockKg / 100) }), t('{n} bags in godown', { n: count(stock.reduce((a, x) => a + x.stockBags, 0)) }), 'grain', 'green') +
+    stat(t('Total dispatches'), compact(totalSalesNet), t('{n} mill dispatches', { n: S.sales.length }), 'truck', 'blue') +
+    stat(t('Mill receivables'), compact(totalReceivable), t('{n} pending bills', { n: S.sales.filter(s => s.due > 0).length }), 'wallet', 'rose') +
+    stat(t('Est. trading margin'), compact(estMargin), t('Net sales vs avg buy cost'), 'coins', 'gold') + '</div>' +
+    '<section class="panel" style="margin-bottom:18px"><div class="panel-head" style="padding-bottom:12px"><h2>' + esc(t('Stock by variety')) + '</h2></div>' +
+    '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Purchased')) + '</th><th>' + esc(t('Dispatched')) + '</th><th>' + esc(t('In stock')) + '</th></tr></thead><tbody>' +
+    (stock.map(x => '<tr><td class="cell-main">' + esc(x.variety) + '</td><td>' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.boughtKg / 100), bags: count(x.boughtBags) })) + '</td><td>' +
+      esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.soldKg / 100), bags: count(x.soldBags) })) + '</td><td class="cell-main">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.stockKg / 100), bags: count(x.stockBags) })) + '</td></tr>').join('') ||
+      '<tr><td colspan="4" class="muted">' + esc(t('No stock records yet.')) + '</td></tr>') + '</tbody></table></div></section>' +
+    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search mill, vehicle number or variety')) + '" value="' + esc(S.query) + '"></div>' +
+    '<div id="sales-results">' + (rows.length ? '<div class="cards">' + rows.map(saleCard).join('') + '</div>' :
+      '<div class="panel">' + empty(t('No mill dispatches yet'), t('Record a dispatch to a rice mill to track stock and receivables.')) + '</div>') + '</div>';
+}
+function selectFilter(id, label, values, current) {
+  return '<select id="' + id + '" aria-label="' + esc(label) + '"><option value="">' + esc(label) + '</option>' +
+    [...new Set(values)].sort().map(v => '<option value="' + esc(v) + '" ' + (v === current ? 'selected' : '') + '>' + esc(v) + '</option>').join('') + '</select>';
+}
+function analyticsRows() { return filteredRows(); }
+function analyticsResult() {
+  const rows = analyticsRows(), gross = sum(rows, 'gross'), q = sum(rows, 'quintals');
+  const groups = (key) => {
+    const map = new Map();
+    rows.forEach(p => map.set(p[key], (map.get(p[key]) || 0) + p.gross));
+    return [...map.entries()].sort((a, b) => b[1] - a[1]);
+  };
+  const groupPanel = (title, key) => '<section class="panel"><div class="panel-head"><h2>' + esc(title) + '</h2></div><div class="panel-body">' +
+    (groups(key).map(([n, v]) => '<div class="calc-row"><span>' + esc(n) + '</span><b>' + money(v) + '</b></div>').join('') || empty(t('No data'), t('Adjust the filters.'))) +
+    '</div></section>';
+  return '<div class="stats">' + stat(t('Purchase value'), compact(gross), t('{n} purchases', { n: rows.length }), 'coins', 'green') +
+    stat(t('Paddy purchased'), t('{n} qtl', { n: count(q) }), t('{n} kg', { n: count(sum(rows, 'totalKg')) }), 'grain', 'blue') +
+    stat(t('Average price'), money(q ? Math.round(gross / q) : 0), t('Per quintal, weighted'), 'chart', 'gold') +
+    stat(t('Outstanding'), compact(sum(rows, 'due')), t('{amount} market fees', { amount: money(sum(rows, 'fees')) }), 'wallet', 'rose') + '</div>' +
+    '<div class="panels">' + groupPanel(t('By variety'), 'variety') + groupPanel(t('By employee'), 'employee') + '</div>' +
+    '<section class="panel"><div class="panel-head" style="padding-bottom:15px"><h2>' + esc(t('Purchase summary')) + '</h2></div>' +
+    '<div class="panel-body"><div class="calc-row"><span>' + esc(t('Farmers')) + '</span><b>' + new Set(rows.map(p => p.farmer + '|' + p.location)).size +
+    '</b></div><div class="calc-row"><span>' + esc(t('Bags')) + '</span><b>' + count(sum(rows, 'bags')) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Net payable')) + '</span><b>' + money(sum(rows, 'net')) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Paid')) + '</span><b>' + money(sum(rows, 'paid')) + '</b></div></div></section>';
+}
+function analyticsPage() {
+  return head(t('Analytics'), t('Explore purchase and payment performance across date ranges.')) +
+    '<div class="panel form-panel" style="max-width:none;margin-bottom:16px"><div class="toolbar" style="margin-bottom:10px">' +
+    '<button class="secondary" data-action="range" data-value="today">' + esc(t('Today')) + '</button>' +
+    '<button class="secondary" data-action="range" data-value="week">' + esc(t('This week')) + '</button>' +
+    '<button class="secondary" data-action="range" data-value="month">' + esc(t('This month')) + '</button>' +
+    '<input type="month" id="filter-month" aria-label="' + esc(t('Select month')) + '">' +
+    '<input type="number" id="filter-year" placeholder="' + esc(t('Year')) + '" min="2000" max="2100" style="width:90px" aria-label="' + esc(t('Select year')) + '">' +
+    btn(t('Apply year'), 'apply-year', '', 'ghost') + '</div><div class="toolbar" style="margin:0">' +
+    '<input type="date" id="filter-from" aria-label="' + esc(t('Start date')) + '" value="' + esc(S.from) + '">' +
+    '<input type="date" id="filter-to" aria-label="' + esc(t('End date')) + '" value="' + esc(S.to) + '">' +
+    selectFilter('filter-farmer', t('All farmers'), S.purchases.map(p => p.farmer), S.farmer) +
+    selectFilter('filter-location', t('All locations'), S.purchases.map(p => p.location), S.location) +
+    selectFilter('filter-employee', t('All employees'), S.purchases.map(p => p.employee), S.employee) +
+    selectFilter('filter-variety', t('All varieties'), S.purchases.map(p => p.variety), S.variety) +
+    '<select id="status-filter" aria-label="' + esc(t('Payment status')) + '">' + statusOptions() + '</select>' +
+    btn(t('Clear'), 'clear-filters', '', 'ghost') + '</div></div><div id="analytics-results">' + analyticsResult() + '</div>';
+}
+function field(label, name, value = '', type = 'text', attrs = '') {
+  return '<div class="field"><label for="f-' + name + '">' + esc(label) + '</label><input id="f-' + name + '" name="' + name +
+    '" type="' + type + '" value="' + esc(value) + '" ' + attrs + '></div>';
+}
+function selectField(label, name, values, current, translateOptions = false) {
+  return '<div class="field"><label for="f-' + name + '">' + esc(label) + '</label><select id="f-' + name + '" name="' + name + '">' +
+    values.map(v => '<option value="' + esc(v) + '" ' + (v === current ? 'selected' : '') + '>' + esc(translateOptions ? t(v) : v) + '</option>').join('') + '</select></div>';
+}
+function modal(title, content, wide = false) {
+  if (dialog.classList) dialog.classList.toggle('wide', !!wide);
+  modalContent.innerHTML = '<div class="modal-head"><h2>' + esc(title) + '</h2><button class="icon-btn" data-action="close" aria-label="' + esc(t('Close')) + '">' +
+    icon('close') + '</button></div>' + content;
+  if (!dialog.open) dialog.showModal();
+}
+function formEnd(label) {
+  return '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
+    '<button type="submit" class="primary">' + esc(label) + '</button></div></form>';
+}
+function purchaseForm(p) {
+  const s = S.company.settings, d = p || {
+    farmer: '', location: '', phone: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
+    variety: s.varieties[0], feesApplicable: true, daduvaiRate: s.daduvai, labourRate: s.labour, cashPercent: s.cashPercent, purchaseAt: new Date()
+  };
+  modal(t(p ? 'Edit purchase details' : 'New purchase'),
+    '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
+    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-4">' +
+    field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160"') +
+    field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160"') +
+    field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
+    field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') +
+    '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
+    '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
+    '</datalist></div><div class="form-section"><h3>' + esc(t('Purchase details')) + '</h3><div class="form-grid cols-3">' +
+    field(t('Price / quintal (₹)'), 'price', d.price, 'number', 'required min="0.01" step="0.01"') +
+    selectField(t('Paddy variety'), 'variety', [...new Set([...s.varieties, d.variety])], d.variety) +
+    field(t('Purchase date & time'), 'purchaseAt', localInput(d.purchaseAt), 'datetime-local', 'required') +
+    field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1"') +
+    field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
+    field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'required min="0" step="0.001"') +
+    '</div></div><div class="form-section"><div class="fee-head"><label class="checkline"><input type="checkbox" name="feesApplicable" ' +
+    (d.feesApplicable ? 'checked' : '') + '> ' + esc(t('Market fees applicable')) + '</label><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
+    '<div id="fee-fields" class="form-grid cols-3" style="margin-top:8px">' +
+    field(t('Daduvai / bag (₹)'), 'daduvaiRate', d.daduvaiRate, 'number', 'min="0" step="0.01" required') +
+    field(t('Labour / bag (₹)'), 'labourRate', d.labourRate, 'number', 'min="0" step="0.01" required') +
+    field(t('Cash cutting (%)'), 'cashPercent', d.cashPercent, 'number', 'min="0" max="100" step="0.01" required') +
+    '</div></div>' +
+    (!p ? '<div class="form-section"><h3>' + esc(t('Payment details')) + '</h3><div class="form-grid cols-4">' +
+      field(t('Paid now (₹)'), 'initialPaid', 0, 'number', 'min="0" step="0.01"') +
+      selectField(t('Method'), 'method', ['Cash', 'UPI', 'Bank Transfer', 'Other'], 'Cash', true) +
+      field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local') +
+      commitCountSelect(0) + '</div><div id="commit-rows"></div></div>' : '') +
+    '</div><div class="purchase-side"><div id="live-calc" class="calc"></div>' +
+    '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
+    '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true);
+  updateCalc();
+}
+function formValues(form) { return Object.fromEntries(new FormData(form)); }
+function updateCalc() {
+  const f = document.querySelector('#purchase-form'); if (!f) return;
+  const enabled = f.elements.feesApplicable.checked;
+  document.querySelector('#fee-fields').style.display = enabled ? 'grid' : 'none';
+  for (const n of ['daduvaiRate', 'labourRate', 'cashPercent']) f.elements[n].disabled = !enabled;
+  const { kg, gross, daduvai, labour, cash, net, paid, balance } = purchaseCalcBalancePaise(f);
+  const cCount = Number(f.elements.commitCount?.value || 0);
+  let commitRow = '';
+  if (cCount > 0) {
+    let cSum = 0;
+    for (let i = 1; i <= cCount; i++) cSum += Math.round((+f.elements['commitAmt_' + i]?.value || 0) * 100);
+    const diff = balance - cSum;
+    commitRow = '<div class="calc-row"><span>' + esc(t('Committed total')) + '</span><b>' + money(cSum) + '</b></div>' +
+      (diff !== 0 ? '<div class="calc-row" style="color:' + (diff < 0 ? 'var(--red)' : 'var(--muted)') + '"><span>' +
+        esc(t(diff < 0 ? 'Exceeds balance' : 'Unscheduled')) + '</span><b>' + money(Math.abs(diff)) + '</b></div>' : '');
+  }
+  const paidRow = f.elements.initialPaid ?
+    '<div class="calc-row"><span>' + esc(t('Paid now')) + '</span><b>' + money(paid) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(balance) + '</b></div>' + commitRow : '';
+  document.querySelector('#live-calc').innerHTML = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
+    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' + [['Purchase value', gross], ['Daduvai fees', daduvai], ['Labour charges', labour], ['Cash cutting', cash]]
+      .map(([l, n]) => '<div class="calc-row"><span>' + esc(t(l)) + '</span><b>' + money(n) + '</b></div>').join('') +
+    '<div class="calc-row total"><span>' + esc(t('Net payment to farmer')) + '</span><b>' + money(net) + '</b></div>' + paidRow;
+}
+function paymentForm(p) {
+  const existingCommits = (Array.isArray(p.commitments) && p.commitments.length) ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
+  modal(t('Update payment'),
+    '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + '</p><div class="calc"><div class="calc-row"><span>' + esc(t('Net payable')) + '</span><b>' +
+    money(p.net) + '</b></div><div class="calc-row"><span>' + esc(t('Already paid')) + '</span><b>' + money(p.paid) +
+    '</b></div><div class="calc-row total"><span>' + esc(t('Outstanding')) + '</span><b>' + money(p.due) + '</b></div></div>' +
+    (p.due > 0 ? '<form id="payment-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Record a payment')) + '</h3><div class="form-grid">' +
+      field(t('Amount paid (₹)'), 'amount', '', 'number', 'required min="0.01" max="' + p.due / 100 + '" step="0.01"') +
+      field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local', 'required') +
+      selectField(t('Payment method'), 'method', ['Cash', 'UPI', 'Bank Transfer', 'Other'], 'Cash', true) +
+      field(t('Notes (optional)'), 'notes', '', 'text', 'maxlength="500"') + '</div></div>' + formEnd(t('Record payment')) : '') +
+    '<form id="commit-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Payment commitment')) + '</h3><div class="form-grid">' +
+    commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div></div>' + formEnd(t('Save commitment')) +
+    '<div class="form-section"><h3>' + esc(t('Payment history')) + '</h3>' + (p.payments.length ? p.payments.map(x =>
+      '<div class="history-item"><b>' + money(x.amount) + '</b> · ' + esc(t(x.method)) +
+      '<div class="muted small">' + esc(timeText(x.paid_at)) + ' · ' + esc(x.userName) + '</div></div>').join('') :
+      '<p class="muted small">' + esc(t('No payments recorded.')) + '</p>') + '</div>');
+  renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
+}
+const fieldNames = {
+  farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Notes', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
+  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', daduvaiRate: 'Daduvai rate', labourRate: 'Labour rate',
+  cashPercent: 'Cash cutting %', purchaseAt: 'Purchase date'
+};
+function changeValue(key, v) {
+  if (v === null || v === undefined || v === '') return '—';
+  if (key === 'purchaseAt' || key === 'dueAt') return timeText(v);
+  if (['price', 'daduvaiRate', 'labourRate'].includes(key)) return money(Number(v) * 100);
+  if (typeof v === 'boolean') return t(v ? 'Yes' : 'No');
+  return String(v);
+}
+async function auditForm(p) {
+  const data = await api('purchases/' + p.id + '/audit');
+  modal(t('Edit history · #{id}', { id: p.id }), data.audit.map(a => {
+    const changes = Array.isArray(a.changes) ? a.changes : a.action === 'Updated commitment' ? [{ field: 'dueAt', old: a.changes.old, new: a.changes.new }] : [];
+    return '<div class="history-item"><b>' + esc(t(a.action)) + '</b><div class="muted small">' + esc(a.userName) + ' · ' + esc(timeText(a.at)) + '</div>' +
+      changes.map(c => '<div class="change"><b>' + esc(t(fieldNames[c.field] || (c.field === 'dueAt' ? 'Committed date' : c.field))) + '</b> · ' +
+        esc(changeValue(c.field, c.old)) + ' → ' + esc(changeValue(c.field, c.new)) + '</div>').join('') +
+      (a.action === 'Recorded payment' ? '<div class="change">' + money(a.changes.amount) + ' · ' + esc(t(a.changes.method)) + '</div>' : '') + '</div>';
+  }).join('') || empty(t('No history'), t('No changes have been recorded.')));
+}
+function detailForm(p) {
+  const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
+  [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
+  [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Purchase value'), money(p.gross)],
+  [t('Daduvai'), money(p.daduvai)], [t('Labour'), money(p.labour)], [t('Cash cutting'), money(p.cash)], [t('Net payable'), money(p.net)],
+  [t('Paid'), money(p.paid)], [t('Outstanding'), money(p.due)], [t('Recorded by'), p.employee], ...(p.notes ? [[t('Notes'), p.notes]] : [])];
+  modal(p.farmer + ' · #' + p.id, '<div class="detail-grid">' + entries.map(([k, v]) => '<div><small>' + esc(k) + '</small><b>' + esc(v) +
+    '</b></div>').join('') + '</div>' + badge(p) +
+    (p.commitments?.length ? '<div class="form-section"><h3>' + esc(t('Committed settlements')) + '</h3>' + commitChips(p) + '</div>' : '') +
+    '<div class="card-actions">' +
+    btn(t('Update Payment'), 'payment', 'wallet', 'primary', 'data-id="' + p.id + '"') +
+    btn(t('Receipt'), 'receipt', 'printer', 'secondary', 'data-id="' + p.id + '"') +
+    btn(t('Edit Details'), 'edit', 'edit', 'secondary', 'data-id="' + p.id + '"') +
+    btn(t('Edits'), 'audit', 'history', 'ghost', 'data-id="' + p.id + '"') + '</div>');
+}
+function receiptForm(p) {
+  modal(t('Purchase slip · #{id}', { id: p.id }),
+    '<div class="receipt-sheet"><div class="receipt-head"><div><h3>' + esc(S.company.name) + '</h3><div class="small muted">' + esc(t('Paddy Purchase Slip #{id}', { id: p.id })) +
+    '</div></div><div class="small muted" style="text-align:right">' + esc(timeText(p.purchaseAt)) + '</div></div>' +
+    '<div class="detail-grid"><div><small>' + esc(t('Farmer')) + '</small><b>' + esc(p.farmer) + '</b></div><div><small>' + esc(t('Village / Location')) + '</small><b>' + esc(p.location) +
+    '</b></div>' + (p.phone ? '<div><small>' + esc(t('Phone')) + '</small><b>' + esc(p.phone) + '</b></div>' : '') +
+    '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Weight')) + '</small><b>' + count(p.bags) + ' × ' + esc(t('{n} kg', { n: count(p.bagWeight) })) +
+    ' + ' + esc(t('{n} kg', { n: count(p.extraKg) })) + ' = ' + esc(t('{n} kg', { n: count(p.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(p.quintals) })) + ')</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' +
+    money(p.price * 100) + '</b></div></div><div class="calc"><div class="calc-row"><span>' + esc(t('Gross purchase value')) + '</span><b>' + money(p.gross) +
+    '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Daduvai')) + ' (' + money(p.daduvaiRate * 100) + ')</span><b>− ' + money(p.daduvai) +
+      '</b></div><div class="calc-row"><span>' + esc(t('Labour')) + ' (' + money(p.labourRate * 100) + ')</span><b>− ' + money(p.labour) +
+      '</b></div><div class="calc-row"><span>' + esc(t('Cash cutting')) + ' (' + count(p.cashPercent) + '%)</span><b>− ' + money(p.cash) + '</b></div>' : '') +
+    '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Amount paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(p.due) + '</b></div></div>' +
+    (p.notes ? '<p class="small muted" style="margin-top:8px">' + esc(t('Notes: {notes}', { notes: p.notes })) + '</p>' : '') +
+    '<div class="receipt-foot small muted"><span>' + esc(t('Recorded by: {name}', { name: p.employee })) + '</span><span>' + esc(t('Farmer signature: _______________')) + '</span></div></div>' +
+    '<div class="form-actions no-print"><button type="button" class="ghost" data-action="close">' + esc(t('Close')) + '</button>' +
+    btn(t('Print / Save PDF'), 'print-receipt', 'printer', 'primary') + '</div>');
+}
+function saleForm(s) {
+  const cfg = S.company.settings, d = s || {
+    buyer: '', location: '', phone: '', vehicle: '', notes: '', price: '', bags: '', bagWeight: cfg.bagWeight, extraKg: 0,
+    variety: cfg.varieties[0], transport: 0, saleAt: new Date()
+  };
+  modal(t(s ? 'Edit mill dispatch' : 'New mill dispatch'),
+    '<form id="sale-form" data-id="' + (s?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
+    '<div class="form-section"><h3>' + esc(t('Mill / buyer details')) + '</h3><div class="form-grid cols-4">' +
+    field(t('Mill / buyer name'), 'buyer', d.buyer, 'text', 'required list="buyer-list" maxlength="160"') +
+    field(t('Location'), 'location', d.location || '', 'text', 'maxlength="160"') +
+    field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
+    field(t('Vehicle / lorry no.'), 'vehicle', d.vehicle || '', 'text', 'maxlength="40"') +
+    '</div><datalist id="buyer-list">' + [...new Set(S.sales.map(x => x.buyer))].map(v => '<option value="' + esc(v) + '">').join('') +
+    '</datalist></div><div class="form-section"><h3>' + esc(t('Dispatch details')) + '</h3><div class="form-grid cols-4">' +
+    field(t('Selling price / qtl (₹)'), 'price', d.price, 'number', 'required min="0.01" step="0.01"') +
+    selectField(t('Paddy variety'), 'variety', [...new Set([...cfg.varieties, d.variety])], d.variety) +
+    field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1"') +
+    field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
+    field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'required min="0" step="0.001"') +
+    field(t('Transport / expenses (₹)'), 'transport', d.transport ?? 0, 'number', 'required min="0" step="0.01"') +
+    field(t('Dispatch date & time'), 'saleAt', localInput(d.saleAt), 'datetime-local', 'required') +
+    field(t('Notes (optional)'), 'notes', d.notes || '', 'text', 'maxlength="500"') + '</div></div>' +
+    (!s ? '<div class="form-section"><h3>' + esc(t('Initial receipt (optional)')) + '</h3><div class="form-grid cols-3">' +
+      field(t('Amount received now (₹)'), 'initialReceived', 0, 'number', 'min="0" step="0.01"') +
+      field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local') +
+      selectField(t('Payment method'), 'method', ['Bank Transfer', 'UPI', 'Cash', 'Cheque', 'Other'], 'Bank Transfer', true) + '</div></div>' : '') +
+    '</div><div class="purchase-side"><div id="live-sale-calc" class="calc"></div>' +
+    '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
+    '<button type="submit" class="primary">' + esc(t('Save dispatch')) + '</button></div></div></div></form>', true);
+  updateSaleCalc();
+}
+function updateSaleCalc() {
+  const f = document.querySelector('#sale-form'); if (!f) return;
+  const v = formValues(f), kg = (+v.bags || 0) * (+v.bagWeight || 0) + (+v.extraKg || 0);
+  const gross = Math.round(kg / 100 * (+v.price || 0) * 100), exp = Math.round((+v.transport || 0) * 100);
+  document.querySelector('#live-sale-calc').innerHTML = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
+    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div><div class="calc-row"><span>' + esc(t('Gross sale value')) + '</span><b>' + money(gross) +
+    '</b></div><div class="calc-row"><span>' + esc(t('Transport / expenses')) + '</span><b>' + money(exp) +
+    '</b></div><div class="calc-row total"><span>' + esc(t('Net receivable')) + '</span><b>' + money(gross - exp) + '</b></div>';
+}
+function salePaymentForm(s) {
+  modal(t('Record mill receipt'),
+    '<p class="muted">' + esc(t('Dispatch #{id}', { id: s.id })) + ' · ' + esc(s.buyer) + '</p><div class="calc"><div class="calc-row"><span>' + esc(t('Net receivable')) + '</span><b>' +
+    money(s.net) + '</b></div><div class="calc-row"><span>' + esc(t('Received')) + '</span><b>' + money(s.received) +
+    '</b></div><div class="calc-row total"><span>' + esc(t('Pending')) + '</span><b>' + money(s.due) + '</b></div></div>' +
+    (s.due > 0 ? '<form id="sale-payment-form" data-id="' + s.id + '"><div class="form-section"><h3>' + esc(t('Record payment received')) + '</h3><div class="form-grid">' +
+      field(t('Amount received (₹)'), 'amount', '', 'number', 'required min="0.01" max="' + s.due / 100 + '" step="0.01"') +
+      field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local', 'required') +
+      selectField(t('Payment method'), 'method', ['Bank Transfer', 'UPI', 'Cash', 'Cheque', 'Other'], 'Bank Transfer', true) +
+      field(t('Notes (optional)'), 'notes', '', 'text', 'maxlength="500"') + '</div></div>' + formEnd(t('Record receipt')) : '') +
+    '<div class="form-section"><h3>' + esc(t('Receipt history')) + '</h3>' + (s.payments.length ? s.payments.map(x =>
+      '<div class="history-item"><b>' + money(x.amount) + '</b> · ' + esc(t(x.method)) +
+      '<div class="muted small">' + esc(timeText(x.paid_at)) + ' · ' + esc(x.userName) + '</div></div>').join('') :
+      '<p class="muted small">' + esc(t('No receipts recorded yet.')) + '</p>') + '</div>');
+}
+function exportCsv(filename, headers, rows) {
+  const cell = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const csv = [headers.map(cell).join(','), ...rows.map(r => r.map(cell).join(','))].join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function teamPage() {
+  return head(t('Team members'), t('Manage the people buying on behalf of your company.'), btn(t('Add employee'), 'add-team', 'plus')) +
+    '<section class="panel"><div class="table-wrap"><table><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
+    S.team.map(u => '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc(t(u.role)) +
+      '</td><td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
+      (u.role === 'employee' ? '<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) +
+        '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
+      '</td></tr>').join('') + '</tbody></table></div></section>';
+}
+function settingsPage() {
+  const s = S.company.settings;
+  return head(t('Company settings'), t('Set defaults for your purchase entries and market fees.')) +
+    '<form id="settings-form" class="panel form-panel"><div class="form-section"><h3>' + esc(t('Company details')) + '</h3><div class="form-grid">' +
+    field(t('Company name'), 'name', S.company.name, 'text', 'required maxlength="160"') +
+    field(t('Default weight per bag (kg)'), 'bagWeight', s.bagWeight, 'number', 'required min="0.01" step="0.01"') +
+    '</div></div><div class="form-section"><h3>' + esc(t('Market fee defaults')) + '</h3><div class="form-grid">' +
+    field(t('Daduvai per bag (₹)'), 'daduvai', s.daduvai, 'number', 'required min="0" step="0.01"') +
+    field(t('Labour per bag (₹)'), 'labour', s.labour, 'number', 'required min="0" step="0.01"') +
+    field(t('Cash cutting (%)'), 'cashPercent', s.cashPercent, 'number', 'required min="0" max="100" step="0.01"') +
+    '</div></div><div class="form-section"><h3>' + esc(t('Paddy varieties')) + '</h3><div class="field"><label for="varieties">' + esc(t('One variety per line')) + '</label>' +
+    '<textarea name="varieties" id="varieties" required>' + esc(s.varieties.join('\n')) + '</textarea></div></div>' +
+    '<div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">' + esc(t('Save settings')) + '</button></div></form>';
+}
+function subscriptionPage() {
+  return head(t('Subscription'), t('Manage your company’s plan and renewal requests.')) +
+    '<section class="panel form-panel"><div class="eyebrow">' + esc(t('Current plan')) + '</div><h2>' + esc(S.company.plan) + '</h2>' +
+    '<p class="muted">' + esc(t('Access until {date}', { date: dateText(S.company.expires) })) + '</p><div class="form-section"><h3>' + esc(t('Available plans')) + '</h3>' +
+    S.plans.map(p => '<div class="balance-box" style="margin:8px 0"><div><b>' + esc(p.name) + '</b><div class="small muted">' +
+      esc(t('{months} month(s) · {price}', { months: p.months, price: p.price ? money(p.price) : t('Price set by administrator') })) + '</div></div>' +
+      btn(t('Request plan'), 'request-plan', '', 'secondary', 'data-value="' + esc(p.name) + '"') + '</div>').join('') +
+    '<p class="small muted">' + esc(t('Plan requests are reviewed by the platform administrator. Payments are recorded manually.')) + '</p></div>' +
+    '<div class="form-section"><h3>' + esc(t('Request history')) + '</h3>' + ((S.requests || []).map(r => '<div class="history-item"><b>' + esc(r.plan) +
+      '</b> · ' + esc(t(r.resolved ? 'Resolved' : 'Pending')) + '<div class="muted small">' + esc(timeText(r.created_at)) + '</div></div>').join('') ||
+      '<p class="muted small">' + esc(t('No requests yet.')) + '</p>') + '</div></section>';
+}
+function adminPage() {
+  const a = S.admin;
+  return head(t('Admin console'), t('Manage trader subscriptions and platform access.'),
+    '<div class="head-actions">' + btn(t('Send notice'), 'admin-notify', 'bell', 'primary') + btn(t('Set plan pricing'), 'plan', 'edit', 'secondary') + '</div>') +
+    '<div class="stats">' + stat(t('Companies'), count(a.companies.length), t('Registered traders'), 'users', 'green') +
+    stat(t('Active accounts'), count(a.companies.filter(c => c.active && Date.parse(c.expires) > Date.now()).length), t('Current access'), 'shield', 'blue') +
+    stat(t('Recorded revenue'), compact(a.revenue), t('Subscription payments'), 'coins', 'gold') +
+    stat(t('Pending requests'), count(a.requests.filter(r => !r.resolved).length), t('Awaiting review'), 'card', 'rose') + '</div>' +
+    '<section class="panel"><div class="panel-head" style="padding-bottom:15px"><h2>' + esc(t('Trading companies')) + '</h2></div><div class="table-wrap"><table>' +
+    '<thead><tr><th>' + esc(t('Company')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Expiry')) + '</th><th>' + esc(t('Access')) + '</th><th></th></tr></thead><tbody>' +
+    a.companies.map(c => '<tr><td class="cell-main">' + esc(c.name) + '</td><td>' + esc(c.plan) + '</td><td>' + esc(dateText(c.expires)) +
+      '</td><td>' + esc(t(c.active ? 'Active' : 'Suspended')) + '</td><td><button class="link-btn" data-action="admin-company" data-id="' + c.id +
+      '">' + esc(t('Manage')) + '</button></td></tr>').join('') + '</tbody></table></div></section>' +
+    '<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>' + esc(t('Subscription requests')) + '</h2></div><div class="panel-body">' +
+    (a.requests.map(r => '<div class="history-item"><b>' + esc(r.companyName) + '</b> · ' + esc(r.plan) + ' · ' +
+      esc(t(r.resolved ? 'Resolved' : 'Pending')) + '<div class="muted small">' + esc(timeText(r.created_at)) + '</div></div>').join('') ||
+      '<p class="muted">' + esc(t('No requests yet.')) + '</p>') + '</div></section>' +
+    '<section class="panel" style="margin-top:16px"><div class="panel-head"><h2>' + esc(t('Subscription payment history')) + '</h2></div><div class="panel-body">' +
+    ((a.payments || []).map(p => '<div class="history-item"><b>' + esc(p.companyName) + '</b> · ' + money(p.amount) +
+      '<div class="muted small">' + esc(p.plan) + ' · ' + esc(timeText(p.at)) + '</div></div>').join('') ||
+      '<p class="muted">' + esc(t('No payments recorded.')) + '</p>') + '</div></section>';
+}
+function pageContent() {
+  switch (S.page) {
+    case 'Overview': return overview();
+    case 'Purchases': case 'Payments': return purchasesPage();
+    case 'Farmers': return farmersPage();
+    case 'Sales & Stock': return salesPage();
+    case 'Analytics': return analyticsPage();
+    case 'Team members': return teamPage();
+    case 'Settings': return settingsPage();
+    case 'Subscription': return subscriptionPage();
+    case 'Admin console': return adminPage();
+    default: return overview();
+  }
+}
+function authPage() {
+  const adminMode = isAdminPortal;
+  const setupAdmin = adminMode && !S.hasAdmin;
+  const mode = setupAdmin ? 'admin-setup' : S.auth;
+  const signup = mode === 'signup', recover = mode === 'recover';
+  const title = t(setupAdmin ? 'Create admin account' : adminMode ? (recover ? 'Recover admin account' : 'Platform admin sign in')
+    : signup ? 'Create your account' : recover ? 'Recover your account' : 'Welcome back');
+  const sub = t(setupAdmin ? 'Set up the first platform administrator account for PaddyLedger.'
+    : adminMode ? (recover ? 'Enter your admin email address to set a new password.' : 'Sign in to manage trader companies, plans and subscriptions.')
+      : signup ? 'Set up your trading company workspace.'
+        : recover ? 'Enter your account email address to set a new password.'
+          : 'Sign in to your trading workspace.');
+  app.innerHTML = '<div class="auth-page"><section class="auth-art">' + brand() +
+    '<h1>' + esc(t(adminMode ? 'Platform administration.' : 'Every purchase, accounted for.')) + '</h1>' +
+    '<p>' + esc(t(adminMode ? 'Manage trader companies, subscription plans, renewals and platform access.' : 'Manage paddy buying, farmer payments, mill dispatches and your trading team in one workspace.')) + '</p></section>' +
+    '<section class="auth-form"><div class="auth-inner">' +
+    '<div class="auth-top"><div class="eyebrow">' + esc(t(adminMode ? 'Admin portal' : 'Trader access')) + '</div>' + langSelect() + '</div><h1>' + esc(title) + '</h1>' +
+    '<p class="subtitle">' + esc(sub) + '</p>' +
+    '<form id="auth-form">' +
+    (setupAdmin ? field(t('Admin name'), 'name', '', 'text', 'required maxlength="160"') : '') +
+    (signup ? field(t('Your name'), 'name', '', 'text', 'required maxlength="160"') + field(t('Company name'), 'company', '', 'text', 'required maxlength="160"') : '') +
+    field(t('Email address'), 'email', '', 'email', 'required autocomplete="email"') +
+    field(t(recover ? 'New password' : 'Password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="' + (signup || recover || setupAdmin ? 'new-password' : 'current-password') + '"') +
+    (signup || recover || setupAdmin ? field(t('Confirm password'), 'confirmPassword', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') : '') +
+    '<div class="form-error" role="alert"></div><button type="submit" class="primary">' +
+    esc(t(setupAdmin ? 'Create admin account' : signup ? 'Create account' : recover ? 'Reset password' : 'Sign in')) + '</button></form>' +
+    '<div class="auth-switch">' +
+    (setupAdmin ? '' : mode === 'login'
+      ? (adminMode ? '' : '<button class="link-btn" data-action="auth" data-value="signup">' + esc(t('Create an account')) + '</button> · ') +
+      '<button class="link-btn" data-action="auth" data-value="recover">' + esc(t('Forgot password?')) + '</button>'
+      : '<button class="link-btn" data-action="auth" data-value="login">' + esc(t('Back to sign in')) + '</button>') +
+    '</div><div class="auth-switch" style="margin-top:20px;padding-top:14px;border-top:1px solid var(--line)">' +
+    (adminMode ? '<a class="link-btn" href="/">' + esc(t('← Go to Trader Portal')) + '</a>' : '<a class="link-btn" href="/admin">' + esc(t('Platform Admin Portal →')) + '</a>') +
+    '</div></div></section></div>';
+}
+function render() {
+  if (!S.user) { authPage(); return; }
+  if (isAdminPortal && S.user.role !== 'admin') {
+    app.innerHTML = '<div class="auth-page"><section class="auth-art">' + brand() + '<h1>' + esc(t('Admin Portal')) + '</h1><p>' + esc(t('This link is reserved for platform administrators.')) + '</p></section>' +
+      '<section class="auth-form"><div class="auth-inner"><div class="auth-top"><div class="eyebrow">' + esc(t('Access notice')) + '</div>' + langSelect() + '</div><h1>' + esc(t('Signed in as trader')) + '</h1>' +
+      '<p class="subtitle">' + esc(t('You are currently signed in as {email}.', { email: S.user.email })) + '</p>' +
+      '<div class="form-actions" style="justify-content:flex-start;margin-top:20px"><a class="primary" href="/" style="text-decoration:none">' + esc(t('Open Trader Portal')) + '</a>' +
+      btn(t('Log out'), 'logout', 'logout', 'secondary') + '</div></div></section></div>';
+    return;
+  }
+  app.innerHTML = shell();
+}
+function resetFilters() {
+  Object.assign(S, { query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '' });
+}
+function nav(page) {
+  S.page = page; S.menu = false; resetFilters(); render(); window.scrollTo(0, 0);
+}
+function resultsOnly() {
+  const cards = document.querySelector('#card-results'), analytics = document.querySelector('#analytics-results');
+  const farmers = document.querySelector('#farmers-results'), sales = document.querySelector('#sales-results');
+  if (cards) cards.innerHTML = cardResults();
+  if (analytics) analytics.innerHTML = analyticsResult();
+  if (farmers) farmers.innerHTML = farmersTable();
+  if (sales) {
+    const q = S.query.toLowerCase();
+    const rows = S.sales.filter(s => !q || [s.buyer, s.location, s.vehicle, s.variety, s.notes].join(' ').toLowerCase().includes(q))
+      .sort((a, b) => Date.parse(b.saleAt) - Date.parse(a.saleAt));
+    sales.innerHTML = rows.length ? '<div class="cards">' + rows.map(saleCard).join('') + '</div>' :
+      '<div class="panel">' + empty(t('No matching dispatches'), t('Try another search.')) + '</div>';
+  }
+}
+function teamForm() {
+  modal(t('Add employee'), '<form id="team-form"><div class="form-grid">' +
+    field(t('Employee name'), 'name', '', 'text', 'required maxlength="160"') + field(t('Email address'), 'email', '', 'email', 'required') +
+    field(t('Initial password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') +
+    '</div><p class="small muted" style="margin-top:10px">' + esc(t('Share the login securely with the employee.')) + '</p>' + formEnd(t('Create employee')));
+}
+function resetTeam(id) {
+  const u = S.team.find(x => x.id === id);
+  modal(t('Reset employee password'), '<p class="muted">' + esc(u.name) + '</p><form id="reset-team-form" data-id="' + id + '"><div class="form-grid">' +
+    field(t('New password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') + '</div>' + formEnd(t('Reset password')));
+}
+function adminCompany(id) {
+  const c = S.admin.companies.find(x => x.id === id);
+  modal(t('Manage subscription'), '<p class="muted">' + esc(c.name) + '</p><form id="admin-company-form" data-id="' + id + '"><div class="form-grid">' +
+    selectField(t('Plan'), 'plan', S.admin.plans.map(p => p.name), c.plan) +
+    field(t('Access expiry'), 'expires', localInput(c.expires), 'datetime-local', 'required') +
+    field(t('Payment received (₹, optional)'), 'amount', 0, 'number', 'min="0" step="0.01"') +
+    field(t('Notification message (optional)'), 'note', '', 'text', 'maxlength="300"') +
+    '</div><label class="checkline" style="margin-top:12px"><input name="active" type="checkbox" ' + (c.active ? 'checked' : '') +
+    '> ' + esc(t('Account active')) + '</label>' + formEnd(t('Save subscription')));
+}
+function adminNotifyForm() {
+  const opts = '<option value="all">' + esc(t('All active companies')) + '</option>' +
+    S.admin.companies.map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
+  modal(t('Send notification'), '<form id="admin-notify-form"><div class="form-grid">' +
+    '<div class="field full"><label for="f-companyId">' + esc(t('Target company')) + '</label><select id="f-companyId" name="companyId">' + opts + '</select></div>' +
+    '<div class="field full"><label for="f-notif-title">' + esc(t('Title')) + '</label><input id="f-notif-title" name="title" type="text" required maxlength="120"></div>' +
+    '<div class="field full"><label for="f-notif-body">' + esc(t('Message')) + '</label><textarea id="f-notif-body" name="body" required maxlength="500"></textarea></div>' +
+    '</div>' + formEnd(t('Send notification')));
+}
+function planForm() {
+  const p = S.admin.plans[0];
+  modal(t('Set plan pricing'), '<form id="plan-form"><div class="form-grid">' +
+    field(t('Plan name'), 'name', p.name, 'text', 'required maxlength="40" list="plan-names"') +
+    '<datalist id="plan-names">' + S.admin.plans.map(x => '<option value="' + esc(x.name) + '">').join('') + '</datalist>' +
+    field(t('Price (₹)'), 'price', p.price / 100, 'number', 'required min="0" step="0.01"') +
+    field(t('Duration (months)'), 'months', p.months, 'number', 'required min="1" max="120" step="1"') +
+    '</div>' + formEnd(t('Save plan')));
+}
+document.addEventListener('click', async e => {
+  const navEl = e.target.closest('[data-nav]');
+  if (navEl) { nav(navEl.dataset.nav); return; }
+  const el = e.target.closest('[data-action]'); if (!el) return;
+  const a = el.dataset.action, id = Number(el.dataset.id), p = S.purchases.find(x => x.id === id);
+  try {
+    switch (a) {
+      case 'menu': S.menu = !S.menu; render(); break;
+      case 'close': dialog.close(); break;
+      case 'period': S.period = el.dataset.value; render(); break;
+      case 'new': purchaseForm(); break;
+      case 'edit': if (p) purchaseForm(p); break;
+      case 'payment': if (p) paymentForm(p); break;
+      case 'receipt': if (p) receiptForm(p); break;
+      case 'print-receipt': window.print(); break;
+      case 'audit': if (p) await auditForm(p); break;
+      case 'detail': if (p) detailForm(p); break;
+      case 'view-farmer': S.page = 'Purchases'; resetFilters(); S.query = el.dataset.value; render(); break;
+      case 'new-sale': saleForm(); break;
+      case 'edit-sale': { const s = S.sales.find(x => x.id === id); if (s) saleForm(s); break; }
+      case 'sale-payment': { const s = S.sales.find(x => x.id === id); if (s) salePaymentForm(s); break; }
+      case 'export-purchases':
+        exportCsv('paddy-purchases.csv', ['ID', 'Date', 'Farmer', 'Location', 'Phone', 'Variety', 'Bags', 'Bag kg', 'Extra kg', 'Total kg', 'Price/qtl', 'Gross', 'Fees', 'Net', 'Paid', 'Due', 'Status', 'Employee', 'Notes'],
+          filteredRows().map(x => [x.id, timeText(x.purchaseAt), x.farmer, x.location, x.phone || '', x.variety, x.bags, x.bagWeight, x.extraKg, x.totalKg, x.price, x.gross / 100, x.fees / 100, x.net / 100, x.paid / 100, x.due / 100, x.status, x.employee, x.notes || '']));
+        toast(t('Purchases exported to CSV.')); break;
+      case 'export-farmers':
+        exportCsv('farmer-ledger.csv', ['Farmer', 'Location', 'Phone', 'Purchases', 'Bags', 'Quintals', 'Net Payable', 'Paid', 'Outstanding'],
+          farmerLedgerRows().map(f => [f.farmer, f.location, f.phone, f.count, f.bags, f.quintals, f.net / 100, f.paid / 100, f.due / 100]));
+        toast(t('Farmer ledger exported to CSV.')); break;
+      case 'export-sales':
+        exportCsv('mill-dispatches.csv', ['ID', 'Date', 'Mill / Buyer', 'Location', 'Phone', 'Vehicle', 'Variety', 'Bags', 'Total kg', 'Rate/qtl', 'Gross', 'Expenses', 'Net Receivable', 'Received', 'Pending', 'Status', 'Notes'],
+          S.sales.map(x => [x.id, timeText(x.saleAt), x.buyer, x.location, x.phone || '', x.vehicle || '', x.variety, x.bags, x.totalKg, x.price, x.gross / 100, x.expenses / 100, x.net / 100, x.received / 100, x.due / 100, x.status, x.notes || '']));
+        toast(t('Mill dispatches exported to CSV.')); break;
+      case 'clear-filters': resetFilters(); render(); break;
+      case 'range': {
+        const v = el.dataset.value, d = startOfPeriod(v === 'today' ? 'Day' : v === 'week' ? 'Week' : 'Month');
+        S.from = dayKey(d); S.to = dayKey(new Date()); render(); break;
+      }
+      case 'apply-year': {
+        const y = Number(document.querySelector('#filter-year').value);
+        if (!Number.isInteger(y) || y < 2000 || y > 2100) { toast(t('Enter a year from 2000 to 2100.')); break; }
+        S.from = y + '-01-01'; S.to = y + '-12-31'; render(); break;
+      }
+      case 'add-team': teamForm(); break;
+      case 'reset-team': resetTeam(id); break;
+      case 'toggle-team': {
+        const u = S.team.find(x => x.id === id);
+        await api('team/' + id, 'PATCH', { active: !u.active }); await refresh(); render(); toast(t('Employee access updated.')); break;
+      }
+      case 'request-plan':
+        await api('subscription/request', 'POST', { plan: el.dataset.value }); await refresh(); render(); toast(t('Plan request sent.')); break;
+      case 'admin-company': adminCompany(id); break;
+      case 'admin-notify': adminNotifyForm(); break;
+      case 'notifications': notificationsModal(); break;
+      case 'notif-tab': S.notifTab = el.dataset.value; notificationsModal(); break;
+      case 'mark-all-read':
+        await api('notifications/read', 'POST', {}); await refresh(); render(); notificationsModal(); toast(t('Notifications marked as read.')); break;
+      case 'notif-purchase':
+        if (p) paymentForm(p); else dialog.close(); break;
+      case 'nav-sub':
+        dialog.close(); nav('Subscription'); break;
+      case 'notif-open': {
+        const refType = el.dataset.refType, refId = Number(el.dataset.refId);
+        if (el.dataset.read !== '1') { await api('notifications/read', 'POST', { id }); await refresh(); }
+        dialog.close();
+        if (refType === 'purchase') { const pr = S.purchases.find(x => x.id === refId); render(); if (pr) paymentForm(pr); }
+        else if (refType === 'sale') nav('Sales & Stock');
+        else if (refType === 'subscription') nav('Subscription');
+        else if (refType === 'company' && S.user?.role === 'admin') { render(); if (S.admin.companies.some(c => c.id === refId)) adminCompany(refId); }
+        else render();
+        break;
+      }
+      case 'plan': planForm(); break;
+      case 'auth': S.auth = el.dataset.value; render(); break;
+      case 'logout':
+        await api('logout', 'POST'); S.user = null; S.company = null; S.purchases = []; S.sales = []; S.auth = 'login'; S.menu = false;
+        render(); break;
+    }
+  } catch (err) { toast(err.message); }
+});
+const filterMap = {
+  'search': 'query', 'status-filter': 'status', 'filter-from': 'from', 'filter-to': 'to',
+  'filter-farmer': 'farmer', 'filter-location': 'location', 'filter-employee': 'employee', 'filter-variety': 'variety'
+};
+document.addEventListener('input', e => {
+  if (e.target.closest('#purchase-form')) updateCalc();
+  if (e.target.closest('#sale-form')) updateSaleCalc();
+  if (e.target.id === 'search') { S.query = e.target.value; resultsOnly(); }
+});
+document.addEventListener('change', e => {
+  const id = e.target.id;
+  if (id === 'lang-select') { S.lang = setLang(e.target.value); render(); return; }
+  if (id === 'f-commitCount') {
+    const pf = e.target.closest('#purchase-form'), cf = e.target.closest('#commit-form');
+    const container = document.querySelector('#commit-rows');
+    if (pf) { renderCommitRows(container, e.target.value, purchaseCalcBalancePaise(pf).balance); updateCalc(); }
+    else if (cf) {
+      const pr = S.purchases.find(x => x.id === Number(cf.dataset.id));
+      renderCommitRows(container, e.target.value, pr ? pr.due : 0, pr?.commitments || []);
+    }
+    return;
+  }
+  if (id === 'f-farmer') {
+    const match = S.purchases.find(p => p.farmer.toLowerCase() === e.target.value.trim().toLowerCase());
+    const location = document.querySelector('#f-location'), phone = document.querySelector('#f-phone');
+    if (match && location && !location.value) location.value = match.location;
+    if (match && phone && !phone.value && match.phone) phone.value = match.phone;
+  }
+  if (id === 'chart-range') { S.chartDays = Number(e.target.value); render(); }
+  if (e.target.name === 'name' && e.target.closest('#plan-form')) {
+    const p = S.admin.plans.find(x => x.name === e.target.value), f = e.target.form;
+    if (p) { f.elements.price.value = p.price / 100; f.elements.months.value = p.months; }
+  }
+  if (id === 'filter-month' && e.target.value) {
+    const [y, m] = e.target.value.split('-').map(Number);
+    S.from = e.target.value + '-01'; S.to = y + '-' + String(m).padStart(2, '0') + '-' + String(new Date(y, m, 0).getDate()).padStart(2, '0'); render();
+  }
+  if (filterMap[id]) { S[filterMap[id]] = e.target.value; resultsOnly(); }
+  if (e.target.closest('#purchase-form')) updateCalc();
+});
+document.addEventListener('submit', async e => {
+  const f = e.target; if (!(f instanceof HTMLFormElement)) return;
+  e.preventDefault();
+  const submit = f.querySelector('[type=submit]'), error = f.querySelector('.form-error');
+  if (submit.disabled) return;
+  submit.disabled = true; if (error) error.innerHTML = '';
+  const v = formValues(f);
+  try {
+    switch (f.id) {
+      case 'auth-form': {
+        const setupAdmin = isAdminPortal && !S.hasAdmin;
+        if ((setupAdmin || S.auth === 'signup' || S.auth === 'recover') && v.password !== v.confirmPassword) {
+          throw Error(t('Passwords do not match.'));
+        }
+        if (setupAdmin) {
+          const r = await api('admin/setup', 'POST', v);
+          S.hasAdmin = true; S.user = r.user; S.page = 'Admin console'; resetFilters();
+          await refresh(); render(); break;
+        }
+        if (S.auth === 'recover') {
+          if (isAdminPortal) v.portal = 'admin';
+          await api('recover', 'POST', v);
+          S.auth = 'login'; render();
+          toast(t('Password reset. Sign in with your new password.'));
+          break;
+        }
+        if (isAdminPortal && S.auth === 'login') v.portal = 'admin';
+        const r = await api(S.auth === 'signup' ? 'signup' : 'login', 'POST', v);
+        S.user = r.user; S.page = r.user.role === 'admin' ? 'Admin console' : 'Overview'; resetFilters();
+        await refresh(); render(); break;
+      }
+      case 'purchase-form': {
+        const id = f.dataset.id;
+        v.feesApplicable = f.elements.feesApplicable.checked;
+        const original = S.purchases.find(p => p.id === Number(id));
+        if (original) v.revision = original.revision;
+        v.purchaseAt = original && localInput(original.purchaseAt) === v.purchaseAt ? original.purchaseAt : iso(v.purchaseAt);
+        if (v.paidAt) v.paidAt = iso(v.paidAt);
+        if (!id) {
+          v.commitments = readCommitmentsFromForm(f);
+          for (const k of Object.keys(v)) { if (k === 'commitCount' || k.startsWith('commitDate_') || k.startsWith('commitAmt_')) delete v[k]; }
+          f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;
+        }
+        await api('purchases' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', v);
+        dialog.close(); await refresh(); render(); toast(t(id ? 'Purchase updated.' : 'Purchase saved.')); break;
+      }
+      case 'payment-form':
+        v.paidAt = iso(v.paidAt); f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;
+        await api('purchases/' + f.dataset.id + '/payments', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Payment recorded.')); break;
+      case 'commit-form':
+        await api('purchases/' + f.dataset.id + '/commitment', 'PATCH', { commitments: readCommitmentsFromForm(f) });
+        dialog.close(); await refresh(); render(); toast(t('Payment commitment updated.')); break;
+      case 'sale-form': {
+        const id = f.dataset.id;
+        const original = S.sales.find(s => s.id === Number(id));
+        if (original) v.revision = original.revision;
+        v.saleAt = original && localInput(original.saleAt) === v.saleAt ? original.saleAt : iso(v.saleAt);
+        if (v.paidAt) v.paidAt = iso(v.paidAt);
+        if (!id) { f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key; }
+        await api('sales' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', v);
+        dialog.close(); await refresh(); render(); toast(t(id ? 'Dispatch updated.' : 'Dispatch saved.')); break;
+      }
+      case 'sale-payment-form':
+        v.paidAt = iso(v.paidAt); f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;
+        await api('sales/' + f.dataset.id + '/payments', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Receipt recorded.')); break;
+      case 'team-form':
+        await api('team', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Employee added.')); break;
+      case 'reset-team-form':
+        await api('team/' + f.dataset.id, 'PATCH', v); dialog.close(); toast(t('Password reset.')); break;
+      case 'settings-form':
+        v.varieties = v.varieties.split('\n').map(x => x.trim()).filter(Boolean);
+        await api('settings', 'PUT', v); await refresh(); render(); toast(t('Settings saved.')); break;
+      case 'admin-company-form':
+        v.expires = iso(v.expires); v.active = f.elements.active.checked;
+        await api('admin/companies/' + f.dataset.id, 'PATCH', v); dialog.close(); await refresh(); render(); toast(t('Subscription updated.')); break;
+      case 'admin-notify-form':
+        await api('admin/notifications', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Notification sent.')); break;
+      case 'plan-form':
+        await api('admin/plans', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Plan saved.')); break;
+    }
+  } catch (err) {
+    if (err.status === 409 && f.id === 'purchase-form' && f.dataset.id) {
+      await refresh(); dialog.close(); render(); toast(err.message); return;
+    }
+    if (error) error.innerHTML = '<div class="error">' + esc(err.message) + '</div>';
+    else toast(err.message);
+  } finally { submit.disabled = false; }
+});
+document.querySelector('#modal').addEventListener('click', e => {
+  if (e.target === dialog) {
+    const r = dialog.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dialog.close();
+  }
+});
+async function init() {
+  try {
+    try { S.hasAdmin = (await api('meta')).hasAdmin; } catch { }
+    try { S.user = (await api('me')).user; }
+    catch (e) { if (e.status !== 401) throw e; }
+    if (S.user) {
+      if (S.user.role === 'admin') S.page = 'Admin console';
+      if (!isAdminPortal || S.user.role === 'admin') await refresh();
+    }
+    render();
+  } catch (e) {
+    app.innerHTML = '<div class="loading"><b>' + esc(t('Unable to open workspace.')) + '</b><p>' + esc(e.message) + '</p></div>';
+  }
+}
+window.addEventListener('focus', async () => {
+  if (S.user && !dialog.open && S.page === 'Overview') {
+    try { await refresh(); render(); } catch (e) { toast(e.message); }
+  }
+});
+init();

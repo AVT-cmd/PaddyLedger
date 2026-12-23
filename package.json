@@ -1,0 +1,12 @@
+{
+  "name": "paddy-ledger",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Paddy purchasing and payment management",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test test.js"
+  },
+  "engines": { "node": ">=24" }
+}
