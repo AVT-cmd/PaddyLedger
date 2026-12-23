@@ -599,8 +599,11 @@ function selectField(label, name, values, current, translateOptions = false) {
   return '<div class="field"><label for="f-' + name + '">' + esc(label) + '</label><select id="f-' + name + '" name="' + name + '">' +
     values.map(v => '<option value="' + esc(v) + '" ' + (v === current ? 'selected' : '') + '>' + esc(translateOptions ? t(v) : v) + '</option>').join('') + '</select></div>';
 }
-function modal(title, content, wide = false) {
-  if (dialog.classList) dialog.classList.toggle('wide', !!wide);
+function modal(title, content, wide = false, extraClass = '') {
+  if (dialog.classList) {
+    dialog.classList.toggle('wide', !!wide);
+    dialog.classList.toggle('purchase-modal', extraClass === 'purchase-modal');
+  }
   modalContent.innerHTML = '<div class="modal-head"><h2>' + esc(title) + '</h2><button class="icon-btn" data-action="close" aria-label="' + esc(t('Close')) + '">' +
     icon('close') + '</button></div>' + content;
   if (!dialog.open) dialog.showModal();
@@ -616,12 +619,12 @@ function purchaseForm(p) {
   };
   modal(t(p ? 'Edit purchase details' : 'New purchase'),
     '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
-    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-5">' +
+    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-3">' +
     field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160"') +
     field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160"') +
     field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
     field(t('Customer email (optional)'), 'farmerEmail', d.farmerEmail || '', 'email', 'maxlength="254"') +
-    field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') +
+    '<div class="span-2">' + field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') + '</div>' +
     '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist></div><div class="form-section"><h3>' + esc(t('Purchase details')) + '</h3><div class="form-grid cols-3">' +
@@ -645,7 +648,7 @@ function purchaseForm(p) {
       commitCountSelect(0) + '</div><div id="commit-rows"></div></div>' : '') +
     '</div><div class="purchase-side"><div id="live-calc" class="calc"></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
-    '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true);
+    '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true, 'purchase-modal');
   updateCalc();
 }
 function formValues(form) { return Object.fromEntries(new FormData(form)); }
