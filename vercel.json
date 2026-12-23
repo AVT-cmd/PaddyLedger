@@ -1,8 +1,20 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.js?__path=/api/$1" },
+    { "source": "/api/((?!schedules/).*)", "destination": "/api/index.js?__path=/api/$1" },
     { "source": "/email/(.*)", "destination": "/api/index.js?__path=/email/$1" },
     { "source": "/admin", "destination": "/index.html" }
-  ]
+  ],
+  "functions": {
+    "api/schedules/daily-automation.mjs": {
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "daily-automation": {
+      "schedule": "0 8 * * *",
+      "timezone": "Asia/Kolkata",
+      "function": "api/schedules/daily-automation"
+    }
+  }
 }

@@ -1,10 +1,12 @@
 const http = require('node:http');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { DatabaseSync, backup } = require('node:sqlite');
+const db = require('./db');
 const mailer = require('./mailer');
+
+let waitUntil;
+try { ({ waitUntil } = require('@vercel/functions')); } catch {}
 
 const isVercel = Boolean(process.env.VERCEL);
 
@@ -28,120 +30,25 @@ let actualServerPort = Number(process.env.PORT || 3000);
 
 const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 3000);
-const dataDir = isVercel ? path.join(os.tmpdir(), 'paddyledger') : path.join(__dirname, 'data');
-fs.mkdirSync(dataDir, { recursive: true });
-const db = new DatabaseSync(process.env.DB_PATH || path.join(dataDir, 'app.sqlite'));
-db.exec(`
-  PRAGMA journal_mode=WAL;
-  PRAGMA foreign_keys=ON;
-  CREATE TABLE IF NOT EXISTS companies (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL, settings TEXT NOT NULL,
-    plan TEXT NOT NULL DEFAULT 'Trial', expires TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
-  );
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY, company_id INTEGER REFERENCES companies(id),
-    name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1
-  );
-  CREATE TABLE IF NOT EXISTS sessions (
-    token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS purchases (
-    id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id),
-    created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL,
-    details TEXT NOT NULL, due_at TEXT, commitments TEXT NOT NULL DEFAULT '[]', revision INTEGER NOT NULL DEFAULT 1
-  );
-  CREATE TABLE IF NOT EXISTS payments (
-    id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id),
-    user_id INTEGER NOT NULL REFERENCES users(id), amount INTEGER NOT NULL,
-    paid_at TEXT NOT NULL, method TEXT NOT NULL, notes TEXT NOT NULL, request_key TEXT NOT NULL,
-    UNIQUE(purchase_id, request_key)
-  );
-  CREATE TABLE IF NOT EXISTS purchase_requests (
-    company_id INTEGER NOT NULL REFERENCES companies(id), request_key TEXT NOT NULL,
-    purchase_id INTEGER NOT NULL REFERENCES purchases(id), PRIMARY KEY(company_id,request_key)
-  );
-  CREATE TABLE IF NOT EXISTS audit (
-    id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id),
-    user_id INTEGER NOT NULL REFERENCES users(id), at TEXT NOT NULL, action TEXT NOT NULL, changes TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS plans (name TEXT PRIMARY KEY, price INTEGER NOT NULL, months INTEGER NOT NULL);
-  DROP TABLE IF EXISTS recovery;
-  CREATE TABLE IF NOT EXISTS subscription_requests (
-    id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), plan TEXT NOT NULL,
-    created_at TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE TABLE IF NOT EXISTS subscription_payments (
-    id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id), plan TEXT NOT NULL,
-    amount INTEGER NOT NULL, at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS sales (
-    id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id),
-    created_by INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL,
-    details TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
-  );
-  CREATE TABLE IF NOT EXISTS sale_payments (
-    id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id),
-    user_id INTEGER NOT NULL REFERENCES users(id), amount INTEGER NOT NULL,
-    paid_at TEXT NOT NULL, method TEXT NOT NULL, notes TEXT NOT NULL, request_key TEXT NOT NULL,
-    UNIQUE(sale_id, request_key)
-  );
-  CREATE TABLE IF NOT EXISTS sale_requests (
-    company_id INTEGER NOT NULL REFERENCES companies(id), request_key TEXT NOT NULL,
-    sale_id INTEGER NOT NULL REFERENCES sales(id), PRIMARY KEY(company_id,request_key)
-  );
-  CREATE TABLE IF NOT EXISTS notifications (
-    id INTEGER PRIMARY KEY,
-    company_id INTEGER REFERENCES companies(id),
-    category TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL,
-    ref_type TEXT NOT NULL DEFAULT '',
-    ref_id INTEGER,
-    created_at TEXT NOT NULL,
-    is_read INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE TABLE IF NOT EXISTS platform_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS email_logs (
-    id INTEGER PRIMARY KEY,
-    company_id INTEGER REFERENCES companies(id),
-    view_token TEXT NOT NULL UNIQUE,
-    event_type TEXT NOT NULL,
-    recipients TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    html TEXT NOT NULL,
-    status TEXT NOT NULL,
-    error TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    sent_at TEXT
-  );
-  CREATE TABLE IF NOT EXISTS automated_runs (
-    run_key TEXT PRIMARY KEY,
-    ran_at TEXT NOT NULL
-  );
-  INSERT OR IGNORE INTO plans VALUES ('Monthly', 0, 1), ('Yearly', 0, 12);
-  CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id);
-  CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id);
-  CREATE INDEX IF NOT EXISTS audit_purchase ON audit(purchase_id);
-  CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id);
-  CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id);
-  CREATE INDEX IF NOT EXISTS notifications_company ON notifications(company_id, id DESC);
-  CREATE INDEX IF NOT EXISTS email_logs_company ON email_logs(company_id, id DESC);
-`);
-if (!db.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'revision'))
-  db.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
-if (!db.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'commitments'))
-  db.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
+const dataDir = db.dataDir;
 const now = () => new Date().toISOString();
 const defaults = () => ({ bagWeight: 65, daduvai: 5, labour: 8, cashPercent: 1, varieties: ['Common', 'Grade A', 'Basmati'] });
 function fail(status, message) { const e = Error(message); e.status = status; throw e; }
-function transaction(fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try { const result = fn(); db.exec('COMMIT'); return result; }
-  catch (e) { db.exec('ROLLBACK'); throw e; }
+const transaction = fn => db.tx(fn);
+let initReady = null;
+async function ensureInit() {
+  if (!initReady) {
+    initReady = (async () => {
+      await db.init();
+      if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
+        const mail = email(process.env.ADMIN_EMAIL);
+        if (!await db.get('SELECT id FROM users WHERE email=?', [mail])) {
+          await makeUser(null, 'Platform Admin', mail, password(process.env.ADMIN_PASSWORD), 'admin');
+        }
+      }
+    })().catch(err => { initReady = null; throw err; });
+  }
+  return initReady;
 }
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -181,14 +88,14 @@ function password(v) {
   if (typeof v !== 'string' || v.length < 8 || v.length > 200) fail(400, 'Password must be 8–200 characters.');
   return v;
 }
-function makeUser(companyId, name, mail, pass, role) {
-  if (db.prepare('SELECT id FROM users WHERE email=?').get(mail)) fail(409, 'This email is already registered.');
-  return Number(db.prepare('INSERT INTO users(company_id,name,email,password,role) VALUES(?,?,?,?,?)')
-    .run(companyId, name, mail, hashPassword(pass), role).lastInsertRowid);
+async function makeUser(companyId, name, mail, pass, role) {
+  if (await db.get('SELECT id FROM users WHERE email=?', [mail])) fail(409, 'This email is already registered.');
+  return db.insert('INSERT INTO users(company_id,name,email,password,role) VALUES(?,?,?,?,?)',
+    [companyId, name, mail, hashPassword(pass), role]);
 }
 function publicUser(u) { return { id: u.id, companyId: u.company_id, name: u.name, email: u.email, role: u.role }; }
-function company(id) {
-  const c = db.prepare('SELECT * FROM companies WHERE id=?').get(id);
+async function company(id) {
+  const c = await db.get('SELECT * FROM companies WHERE id=?', [id]);
   return c ? { ...c, settings: JSON.parse(c.settings), active: !!c.active } : null;
 }
 function optStr(v, max = 160) {
@@ -253,18 +160,21 @@ function calculateSale(body, settings) {
   if (d.net < 0) fail(400, 'Expenses exceed the sale value.');
   return d;
 }
-function audit(id, uid, action, changes) {
-  db.prepare('INSERT INTO audit(purchase_id,user_id,at,action,changes) VALUES(?,?,?,?,?)')
-    .run(id, uid, now(), action, JSON.stringify(changes));
+async function audit(id, uid, action, changes) {
+  await db.run('INSERT INTO audit(purchase_id,user_id,at,action,changes) VALUES(?,?,?,?,?)',
+    [id, uid, now(), action, JSON.stringify(changes)]);
 }
 const inr = paise => '₹' + (Number(paise || 0) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-function notify(companyId, category, title, body, refType = '', refId = null) {
-  db.prepare('INSERT INTO notifications(company_id,category,title,body,ref_type,ref_id,created_at,is_read) VALUES(?,?,?,?,?,?,?,0)')
-    .run(companyId ?? null, category, String(title).slice(0, 120), String(body).slice(0, 500), refType, refId ?? null, now());
+async function notify(companyId, category, title, body, refType = '', refId = null) {
+  await db.run('INSERT INTO notifications(company_id,category,title,body,ref_type,ref_id,created_at,is_read) VALUES(?,?,?,?,?,?,?,0)',
+    [companyId ?? null, category, String(title).slice(0, 120), String(body).slice(0, 500), refType, refId ?? null, now()]);
 }
-function paid(id) { return db.prepare('SELECT COALESCE(SUM(amount),0) AS n FROM payments WHERE purchase_id=?').get(id).n; }
-function getPurchase(id, cid) {
-  const p = db.prepare('SELECT * FROM purchases WHERE id=? AND company_id=?').get(id, cid);
+async function paid(id) {
+  const row = await db.get('SELECT COALESCE(SUM(amount),0) AS n FROM payments WHERE purchase_id=?', [id]);
+  return Number(row?.n || 0);
+}
+async function getPurchase(id, cid) {
+  const p = await db.get('SELECT * FROM purchases WHERE id=? AND company_id=?', [id, cid]);
   if (!p) fail(404, 'Purchase not found.');
   return p;
 }
@@ -281,9 +191,10 @@ function parseCommitments(body, maxPaise) {
   }
   return { commitments: [], dueAt: body.dueAt ? timestamp(body.dueAt, 'Committed date') : null };
 }
-function serializePurchase(p) {
-  const payments = db.prepare(`SELECT p.*, u.name AS userName FROM payments p JOIN users u ON u.id=p.user_id
-    WHERE purchase_id=? ORDER BY paid_at, p.id`).all(p.id);
+async function serializePurchase(p) {
+  const rawPayments = await db.all(`SELECT p.*, u.name AS "userName" FROM payments p JOIN users u ON u.id=p.user_id
+    WHERE purchase_id=? ORDER BY paid_at, p.id`, [p.id]);
+  const payments = rawPayments.map(x => ({ ...x, amount: Number(x.amount || 0) }));
   const d = JSON.parse(p.details);
   const totalPaid = payments.reduce((s, x) => s + x.amount, 0);
   const due = Math.max(0, d.net - totalPaid), overpaid = Math.max(0, totalPaid - d.net);
@@ -302,16 +213,17 @@ function serializePurchase(p) {
       overdue = !!p.due_at && Date.parse(p.due_at) < Date.now();
     }
   }
-  return { id: p.id, revision: p.revision, createdAt: p.created_at, createdBy: p.created_by,
-    employee: db.prepare('SELECT name FROM users WHERE id=?').get(p.created_by).name,
+  const creator = await db.get('SELECT name FROM users WHERE id=?', [p.created_by]);
+  return { id: p.id, revision: Number(p.revision), createdAt: p.created_at, createdBy: p.created_by,
+    employee: creator ? creator.name : '—',
     ...d, dueAt: p.due_at, commitments, payments, paid: totalPaid, due, overpaid,
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Paid' : totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
     overdue };
 }
-function getEmailSettings() {
+async function getEmailSettings() {
   let saved = {};
   try {
-    const row = db.prepare("SELECT value FROM platform_settings WHERE key='email'").get();
+    const row = await db.get("SELECT value FROM platform_settings WHERE key='email'");
     if (row) saved = JSON.parse(row.value);
   } catch {}
   return {
@@ -325,31 +237,31 @@ function getEmailSettings() {
     publicUrl: saved.publicUrl || process.env.PUBLIC_URL || ''
   };
 }
-function publicEmailSettings() {
-  const cfg = getEmailSettings();
+async function publicEmailSettings() {
+  const cfg = await getEmailSettings();
   return {
     companyEmail: cfg.companyEmail, smtpHost: cfg.smtpHost, smtpPort: cfg.smtpPort, smtpUser: cfg.smtpUser,
     hasSmtpPass: Boolean(cfg.smtpPass), autoPaymentAlerts: cfg.autoPaymentAlerts,
     autoFestivalGreetings: cfg.autoFestivalGreetings, publicUrl: cfg.publicUrl
   };
 }
-function adminEmails() {
-  const cfg = getEmailSettings();
-  const rows = db.prepare("SELECT email FROM users WHERE role='admin' AND active=1").all().map(r => r.email);
+async function adminEmails() {
+  const cfg = await getEmailSettings();
+  const rows = (await db.all("SELECT email FROM users WHERE role='admin' AND active=1")).map(r => r.email);
   return [...new Set([cfg.companyEmail, ...rows].filter(Boolean))];
 }
-function companyEmails(cid) {
-  return db.prepare('SELECT email FROM users WHERE company_id=? AND active=1').all(cid).map(r => r.email);
+async function companyEmails(cid) {
+  return (await db.all('SELECT email FROM users WHERE company_id=? AND active=1', [cid])).map(r => r.email);
 }
-function purchaseRecipients(cid, farmerEmail, actorId) {
-  const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(cid).map(r => r.email);
-  const actor = actorId ? db.prepare('SELECT email FROM users WHERE id=?').get(actorId)?.email : '';
-  return [...new Set([farmerEmail, ...owners, actor, ...adminEmails()].filter(Boolean).map(x => String(x).toLowerCase()))];
+async function purchaseRecipients(cid, farmerEmail, actorId) {
+  const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [cid])).map(r => r.email);
+  const actor = actorId ? (await db.get('SELECT email FROM users WHERE id=?', [actorId]))?.email : '';
+  return [...new Set([farmerEmail, ...owners, actor, ...(await adminEmails())].filter(Boolean).map(x => String(x).toLowerCase()))];
 }
-function dispatchEmail({ companyId, eventType, recipients, build }) {
+async function dispatchEmail({ companyId, eventType, recipients, build }) {
   const to = [...new Set((recipients || []).filter(Boolean).map(x => String(x).trim().toLowerCase()))];
   if (!to.length) return null;
-  const cfg = getEmailSettings();
+  const cfg = await getEmailSettings();
   const token = crypto.randomBytes(12).toString('hex');
   const baseUrl = (cfg.publicUrl ||
     (process.env.VERCEL_PROJECT_PRODUCTION_URL ? 'https://' + process.env.VERCEL_PROJECT_PRODUCTION_URL :
@@ -359,158 +271,168 @@ function dispatchEmail({ companyId, eventType, recipients, build }) {
   const { subject, html } = build(viewUrl, cfg.companyEmail);
   const canSend = Boolean(cfg.smtpPass) && process.env.DISABLE_SMTP !== '1';
   const status = canSend ? 'sending' : 'queued';
-  const logId = Number(db.prepare(
-    'INSERT INTO email_logs(company_id,view_token,event_type,recipients,subject,html,status,error,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
-  ).run(companyId ?? null, token, eventType, to.join(', '), String(subject).slice(0, 300), html, status, '', now()).lastInsertRowid);
+  const logId = await db.insert(
+    'INSERT INTO email_logs(company_id,view_token,event_type,recipients,subject,html,status,error,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+    [companyId ?? null, token, eventType, to.join(', '), String(subject).slice(0, 300), html, status, '', now()]
+  );
+  let delivery = Promise.resolve();
   if (canSend) {
-    mailer.sendSmtpEmail(cfg, { to, subject, html }).then(() => {
-      db.prepare("UPDATE email_logs SET status='sent', sent_at=?, error='' WHERE id=?").run(now(), logId);
-    }).catch(err => {
-      db.prepare("UPDATE email_logs SET status='failed', error=? WHERE id=?").run(String(err.message || err).slice(0, 300), logId);
+    delivery = mailer.sendSmtpEmail(cfg, { to, subject, html }).then(async () => {
+      await db.run("UPDATE email_logs SET status='sent', sent_at=?, error='' WHERE id=?", [now(), logId]);
+    }).catch(async err => {
+      await db.run("UPDATE email_logs SET status='failed', error=? WHERE id=?", [String(err.message || err).slice(0, 300), logId]);
     });
+    if (isVercel && typeof waitUntil === 'function') {
+      try { waitUntil(delivery); } catch {}
+    }
   }
-  return { id: logId, viewToken: token, status };
+  return { id: logId, viewToken: token, status, delivery };
 }
-function addPurchase(cid, uid, body) {
+async function addPurchase(cid, uid, body) {
   let result;
-  const id = transaction(() => {
+  const id = await transaction(async () => {
     const key = body.requestKey ? str(body.requestKey, 'Purchase reference', 100) : null;
-    const existing = key && db.prepare('SELECT purchase_id FROM purchase_requests WHERE company_id=? AND request_key=?').get(cid, key);
+    const existing = key && await db.get('SELECT purchase_id FROM purchase_requests WHERE company_id=? AND request_key=?', [cid, key]);
     if (existing) return existing.purchase_id;
-    const c = company(cid);
+    const c = await company(cid);
     const d = calculate(body, c.settings);
     const initialPaise = Number(body.initialPaid) > 0 ? cents(num(body.initialPaid, 'Payment amount', 0.01, 1e8)) : 0;
     const remainingDue = Math.max(0, d.net - initialPaise);
     const { commitments, dueAt } = parseCommitments(body, remainingDue);
-    const newId = Number(db.prepare('INSERT INTO purchases(company_id,created_by,created_at,details,due_at,commitments) VALUES(?,?,?,?,?,?)')
-      .run(cid, uid, now(), JSON.stringify(d), dueAt, JSON.stringify(commitments)).lastInsertRowid);
-    audit(newId, uid, 'Created purchase', {});
-    if (key) db.prepare('INSERT INTO purchase_requests VALUES(?,?,?)').run(cid, key, newId);
-    if (initialPaise > 0) writePayment(newId, uid, {
+    const newId = await db.insert('INSERT INTO purchases(company_id,created_by,created_at,details,due_at,commitments) VALUES(?,?,?,?,?,?)',
+      [cid, uid, now(), JSON.stringify(d), dueAt, JSON.stringify(commitments)]);
+    await audit(newId, uid, 'Created purchase', {});
+    if (key) await db.run('INSERT INTO purchase_requests(company_id,request_key,purchase_id) VALUES(?,?,?)', [cid, key, newId]);
+    if (initialPaise > 0) await writePayment(newId, uid, {
       amount: body.initialPaid, paidAt: body.paidAt, method: body.method, requestKey: 'initial'
     }, { skipEmail: true });
-    result = { c, p: serializePurchase(getPurchase(newId, cid)) };
+    result = { c, p: await serializePurchase(await getPurchase(newId, cid)) };
     return newId;
   });
   if (result) {
-    dispatchEmail({
+    await dispatchEmail({
       companyId: cid, eventType: 'purchase_created',
-      recipients: purchaseRecipients(cid, result.p.farmerEmail, uid),
+      recipients: await purchaseRecipients(cid, result.p.farmerEmail, uid),
       build: (viewUrl, sender) => mailer.purchaseCreatedEmail(result.p, result.c.name, viewUrl, sender)
     });
   }
   return id;
 }
-function getSale(id, cid) {
-  const s = db.prepare('SELECT * FROM sales WHERE id=? AND company_id=?').get(id, cid);
+async function getSale(id, cid) {
+  const s = await db.get('SELECT * FROM sales WHERE id=? AND company_id=?', [id, cid]);
   if (!s) fail(404, 'Sale not found.');
   return s;
 }
-function saleReceived(id) { return db.prepare('SELECT COALESCE(SUM(amount),0) AS n FROM sale_payments WHERE sale_id=?').get(id).n; }
-function serializeSale(s) {
-  const payments = db.prepare(`SELECT p.*, u.name AS userName FROM sale_payments p JOIN users u ON u.id=p.user_id
-    WHERE sale_id=? ORDER BY paid_at, p.id`).all(s.id);
+async function saleReceived(id) {
+  const row = await db.get('SELECT COALESCE(SUM(amount),0) AS n FROM sale_payments WHERE sale_id=?', [id]);
+  return Number(row?.n || 0);
+}
+async function serializeSale(s) {
+  const rawPayments = await db.all(`SELECT p.*, u.name AS "userName" FROM sale_payments p JOIN users u ON u.id=p.user_id
+    WHERE sale_id=? ORDER BY paid_at, p.id`, [s.id]);
+  const payments = rawPayments.map(x => ({ ...x, amount: Number(x.amount || 0) }));
   const d = JSON.parse(s.details);
   const received = payments.reduce((sum, x) => sum + x.amount, 0);
   const due = Math.max(0, d.net - received), overpaid = Math.max(0, received - d.net);
-  return { id: s.id, revision: s.revision, createdAt: s.created_at, createdBy: s.created_by,
-    employee: db.prepare('SELECT name FROM users WHERE id=?').get(s.created_by).name,
+  const creator = await db.get('SELECT name FROM users WHERE id=?', [s.created_by]);
+  return { id: s.id, revision: Number(s.revision), createdAt: s.created_at, createdBy: s.created_by,
+    employee: creator ? creator.name : '—',
     ...d, payments, received, due, overpaid,
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Received' : received > 0 ? 'Partially Received' : 'Pending' };
 }
-function writeSalePayment(id, uid, body, opts = {}) {
+async function writeSalePayment(id, uid, body, opts = {}) {
   const key = str(body.requestKey, 'Payment reference', 100);
-  const existing = db.prepare('SELECT id FROM sale_payments WHERE sale_id=? AND request_key=?').get(id, key);
+  const existing = await db.get('SELECT id FROM sale_payments WHERE sale_id=? AND request_key=?', [id, key]);
   if (existing) return existing.id;
-  const s = db.prepare('SELECT * FROM sales WHERE id=?').get(id);
+  const s = await db.get('SELECT * FROM sales WHERE id=?', [id]);
   const amount = cents(num(body.amount, 'Payment amount', 0.01, 1e8));
-  if (amount > JSON.parse(s.details).net - saleReceived(id)) fail(400, 'Receipt exceeds the outstanding receivable.');
+  if (amount > JSON.parse(s.details).net - (await saleReceived(id))) fail(400, 'Receipt exceeds the outstanding receivable.');
   const method = str(body.method || 'Bank Transfer', 'Payment method', 40);
   const at = timestamp(body.paidAt || now(), 'Payment date');
   const notes = typeof body.notes === 'string' ? body.notes.slice(0, 500) : '';
-  const paymentId = Number(db.prepare('INSERT INTO sale_payments(sale_id,user_id,amount,paid_at,method,notes,request_key) VALUES(?,?,?,?,?,?,?)')
-    .run(id, uid, amount, at, method, notes, key).lastInsertRowid);
-  const actor = db.prepare('SELECT name FROM users WHERE id=?').get(uid).name;
+  const paymentId = await db.insert('INSERT INTO sale_payments(sale_id,user_id,amount,paid_at,method,notes,request_key) VALUES(?,?,?,?,?,?,?)',
+    [id, uid, amount, at, method, notes, key]);
+  const actor = (await db.get('SELECT name FROM users WHERE id=?', [uid])).name;
   const buyer = JSON.parse(s.details).buyer;
-  notify(s.company_id, 'payment', 'Mill receipt recorded', inr(amount) + ' received from ' + buyer + ' (' + method + ') by ' + actor + (notes ? ' · ' + notes : ''), 'sale', id);
+  await notify(s.company_id, 'payment', 'Mill receipt recorded', inr(amount) + ' received from ' + buyer + ' (' + method + ') by ' + actor + (notes ? ' · ' + notes : ''), 'sale', id);
   if (!opts.skipEmail) {
-    const c = company(s.company_id);
-    const full = serializeSale(s);
-    dispatchEmail({
+    const c = await company(s.company_id);
+    const full = await serializeSale(s);
+    await dispatchEmail({
       companyId: s.company_id, eventType: 'sale_payment',
-      recipients: purchaseRecipients(s.company_id, full.buyerEmail, uid),
+      recipients: await purchaseRecipients(s.company_id, full.buyerEmail, uid),
       build: (viewUrl, sender) => mailer.saleUpdateEmail(full, { amount, method }, actor, c.name, viewUrl, sender)
     });
   }
   return paymentId;
 }
-function addSale(cid, uid, body) {
+async function addSale(cid, uid, body) {
   let created;
-  const id = transaction(() => {
+  const id = await transaction(async () => {
     const key = body.requestKey ? str(body.requestKey, 'Sale reference', 100) : null;
-    const existing = key && db.prepare('SELECT sale_id FROM sale_requests WHERE company_id=? AND request_key=?').get(cid, key);
+    const existing = key && await db.get('SELECT sale_id FROM sale_requests WHERE company_id=? AND request_key=?', [cid, key]);
     if (existing) return existing.sale_id;
-    const c = company(cid);
+    const c = await company(cid);
     const d = calculateSale(body, c.settings);
-    const newId = Number(db.prepare('INSERT INTO sales(company_id,created_by,created_at,details) VALUES(?,?,?,?)')
-      .run(cid, uid, now(), JSON.stringify(d)).lastInsertRowid);
-    if (key) db.prepare('INSERT INTO sale_requests VALUES(?,?,?)').run(cid, key, newId);
-    if (Number(body.initialReceived) > 0) writeSalePayment(newId, uid, {
+    const newId = await db.insert('INSERT INTO sales(company_id,created_by,created_at,details) VALUES(?,?,?,?)',
+      [cid, uid, now(), JSON.stringify(d)]);
+    if (key) await db.run('INSERT INTO sale_requests(company_id,request_key,sale_id) VALUES(?,?,?)', [cid, key, newId]);
+    if (Number(body.initialReceived) > 0) await writeSalePayment(newId, uid, {
       amount: body.initialReceived, paidAt: body.paidAt, method: body.method, requestKey: 'initial'
     }, { skipEmail: true });
-    created = { c, sale: serializeSale(getSale(newId, cid)), actor: db.prepare('SELECT name FROM users WHERE id=?').get(uid).name };
+    created = { c, sale: await serializeSale(await getSale(newId, cid)), actor: (await db.get('SELECT name FROM users WHERE id=?', [uid])).name };
     return newId;
   });
   if (created) {
-    dispatchEmail({
+    await dispatchEmail({
       companyId: cid, eventType: 'sale_recorded',
-      recipients: purchaseRecipients(cid, created.sale.buyerEmail, uid),
+      recipients: await purchaseRecipients(cid, created.sale.buyerEmail, uid),
       build: (viewUrl, sender) => mailer.saleUpdateEmail(created.sale, null, created.actor, created.c.name, viewUrl, sender)
     });
   }
   return id;
 }
-function addPayment(id, uid, body) {
-  return transaction(() => writePayment(id, uid, body));
+async function addPayment(id, uid, body) {
+  return transaction(async () => writePayment(id, uid, body));
 }
-function writePayment(id, uid, body, opts = {}) {
+async function writePayment(id, uid, body, opts = {}) {
     const key = str(body.requestKey, 'Payment reference', 100);
-    const existing = db.prepare('SELECT id FROM payments WHERE purchase_id=? AND request_key=?').get(id, key);
+    const existing = await db.get('SELECT id FROM payments WHERE purchase_id=? AND request_key=?', [id, key]);
     if (existing) return existing.id;
-    const p = db.prepare('SELECT * FROM purchases WHERE id=?').get(id);
+    const p = await db.get('SELECT * FROM purchases WHERE id=?', [id]);
     const amount = cents(num(body.amount, 'Payment amount', 0.01, 1e8));
-    if (amount > JSON.parse(p.details).net - paid(id)) fail(400, 'Payment exceeds the outstanding balance.');
+    if (amount > JSON.parse(p.details).net - (await paid(id))) fail(400, 'Payment exceeds the outstanding balance.');
     const method = str(body.method || 'Cash', 'Payment method', 40);
     const at = timestamp(body.paidAt || now(), 'Payment date');
     const notes = typeof body.notes === 'string' ? body.notes.slice(0, 500) : '';
-    const paymentId = Number(db.prepare('INSERT INTO payments(purchase_id,user_id,amount,paid_at,method,notes,request_key) VALUES(?,?,?,?,?,?,?)')
-      .run(id, uid, amount, at, method, notes, key).lastInsertRowid);
-    audit(id, uid, 'Recorded payment', { amount, paidAt: at, method });
-    const actor = db.prepare('SELECT name FROM users WHERE id=?').get(uid).name;
+    const paymentId = await db.insert('INSERT INTO payments(purchase_id,user_id,amount,paid_at,method,notes,request_key) VALUES(?,?,?,?,?,?,?)',
+      [id, uid, amount, at, method, notes, key]);
+    await audit(id, uid, 'Recorded payment', { amount, paidAt: at, method });
+    const actor = (await db.get('SELECT name FROM users WHERE id=?', [uid])).name;
     const farmer = JSON.parse(p.details).farmer;
-    notify(p.company_id, 'payment', 'Payment recorded', inr(amount) + ' paid to ' + farmer + ' (' + method + ') by ' + actor + (notes ? ' · ' + notes : ''), 'purchase', id);
+    await notify(p.company_id, 'payment', 'Payment recorded', inr(amount) + ' paid to ' + farmer + ' (' + method + ') by ' + actor + (notes ? ' · ' + notes : ''), 'purchase', id);
     if (!opts.skipEmail) {
-      const c = company(p.company_id);
-      const full = serializePurchase(p);
-      dispatchEmail({
+      const c = await company(p.company_id);
+      const full = await serializePurchase(p);
+      await dispatchEmail({
         companyId: p.company_id, eventType: 'payment_recorded',
-        recipients: purchaseRecipients(p.company_id, full.farmerEmail, uid),
+        recipients: await purchaseRecipients(p.company_id, full.farmerEmail, uid),
         build: (viewUrl, sender) => mailer.paymentRecordedEmail(full, { amount, method }, actor, c.name, viewUrl, sender)
       });
     }
     return paymentId;
 }
-function session(res, uid) {
+async function session(res, uid) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
-  db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(crypto.createHash('sha256').update(token).digest('hex'), uid, Date.now() + 7 * 86400000);
+  await db.run('DELETE FROM sessions WHERE expires < ?', [Date.now()]);
+  await db.run('INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)', [crypto.createHash('sha256').update(token).digest('hex'), uid, Date.now() + 7 * 86400000]);
   res.setHeader('Set-Cookie', 'paddy_session=' + token + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
 }
-function sessionUser(req) {
+async function sessionUser(req) {
   const token = /(?:^|;\s*)paddy_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
   if (!token) return null;
-  return db.prepare(`SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
-    WHERE s.token=? AND s.expires>? AND u.active=1`).get(crypto.createHash('sha256').update(token).digest('hex'), Date.now());
+  return db.get(`SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
+    WHERE s.token=? AND s.expires>? AND u.active=1`, [crypto.createHash('sha256').update(token).digest('hex'), Date.now()]);
 }
 function readBody(req) {
   if (req.body !== undefined) {
@@ -561,35 +483,35 @@ async function api(req, res, url) {
     if (!req.headers['content-type']?.startsWith('application/json')) fail(415, 'JSON required.');
   }
   if (route === '/api/meta' && method === 'GET') {
-    const hasAdmin = !!db.prepare("SELECT id FROM users WHERE role='admin'").get();
-    return json(res, 200, { ok: true, hasAdmin });
+    const hasAdmin = !!await db.get("SELECT id FROM users WHERE role='admin'");
+    return json(res, 200, { ok: true, hasAdmin, storage: db.engine, persistent: db.isPersistent });
   }
   if (route === '/api/admin/setup' && method === 'POST') {
     throttle(req);
-    if (db.prepare("SELECT id FROM users WHERE role='admin'").get()) fail(409, 'Platform admin already exists. Please sign in.');
+    if (await db.get("SELECT id FROM users WHERE role='admin'")) fail(409, 'Platform admin already exists. Please sign in.');
     const b = await readBody(req), name = str(b.name, 'Name'), mail = email(b.email), pass = password(b.password);
-    const uid = transaction(() => makeUser(null, name, mail, pass, 'admin'));
-    const u = db.prepare('SELECT * FROM users WHERE id=?').get(uid);
-    session(res, uid);
+    const uid = await transaction(async () => makeUser(null, name, mail, pass, 'admin'));
+    const u = await db.get('SELECT * FROM users WHERE id=?', [uid]);
+    await session(res, uid);
     return json(res, 201, { user: publicUser(u) });
   }
   if (route === '/api/login' && method === 'POST') {
     throttle(req);
     const b = await readBody(req), mail = email(b.email);
-    const u = db.prepare('SELECT * FROM users WHERE email=? AND active=1').get(mail);
+    const u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
     if (typeof b.password !== 'string' || b.password.length > 200 || !u || !verifyPassword(b.password, u.password)) fail(401, 'Incorrect email or password.');
     if (b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
-    session(res, u.id); return json(res, 200, { user: publicUser(u) });
+    await session(res, u.id); return json(res, 200, { user: publicUser(u) });
   }
   if (route === '/api/recover' && method === 'POST') {
     throttle(req);
     const b = await readBody(req), mail = email(b.email), pass = password(b.password);
-    const u = db.prepare('SELECT id, role FROM users WHERE email=? AND active=1').get(mail);
+    const u = await db.get('SELECT id, role FROM users WHERE email=? AND active=1', [mail]);
     if (!u) fail(404, 'No active account found with this email.');
     if (b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
-    transaction(() => {
-      db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(pass), u.id);
-      db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);
+    await transaction(async () => {
+      await db.run('UPDATE users SET password=? WHERE id=?', [hashPassword(pass), u.id]);
+      await db.run('DELETE FROM sessions WHERE user_id=?', [u.id]);
     });
     return json(res, 200, { ok: true });
   }
@@ -597,25 +519,25 @@ async function api(req, res, url) {
     throttle(req);
     const b = await readBody(req), name = str(b.name, 'Name'), business = str(b.company, 'Company name');
     const mail = email(b.email), pass = password(b.password);
-    const uid = transaction(() => {
+    const uid = await transaction(async () => {
       const expiry = new Date(Date.now() + 14 * 86400000).toISOString();
-      const cid = Number(db.prepare('INSERT INTO companies(name,settings,expires) VALUES(?,?,?)').run(business, JSON.stringify(defaults()), expiry).lastInsertRowid);
-      notify(null, 'admin', 'New company registered', business + ' signed up (' + name + ')', 'company', cid);
+      const cid = await db.insert('INSERT INTO companies(name,settings,expires) VALUES(?,?,?)', [business, JSON.stringify(defaults()), expiry]);
+      await notify(null, 'admin', 'New company registered', business + ' signed up (' + name + ')', 'company', cid);
       return makeUser(cid, name, mail, pass, 'owner');
     });
-    const u = db.prepare('SELECT * FROM users WHERE id=?').get(uid);
-    dispatchEmail({
+    const u = await db.get('SELECT * FROM users WHERE id=?', [uid]);
+    await dispatchEmail({
       companyId: u.company_id, eventType: 'welcome',
-      recipients: [mail, ...adminEmails()],
+      recipients: [mail, ...(await adminEmails())],
       build: (viewUrl, sender) => mailer.welcomeEmail(business, name, mail, viewUrl, sender)
     });
-    session(res, uid); return json(res, 201, { user: publicUser(u) });
+    await session(res, uid); return json(res, 201, { user: publicUser(u) });
   }
-  const u = sessionUser(req);
+  const u = await sessionUser(req);
   if (!u) fail(401, 'Please log in.');
   if (route === '/api/logout' && method === 'POST') {
-    const token = /paddy_session=([a-f0-9]{64})/.exec(req.headers.cookie || '')[1];
-    db.prepare('DELETE FROM sessions WHERE token=?').run(crypto.createHash('sha256').update(token).digest('hex'));
+    const token = /(?:^|;\s*)paddy_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
+    if (token) await db.run('DELETE FROM sessions WHERE token=?', [crypto.createHash('sha256').update(token).digest('hex')]);
     res.setHeader('Set-Cookie', 'paddy_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
     return json(res, 200, { ok: true });
   }
@@ -624,29 +546,32 @@ async function api(req, res, url) {
   if (emailMatch && method === 'GET') {
     const eid = Number(emailMatch[1]);
     const row = u.role === 'admin'
-      ? db.prepare('SELECT * FROM email_logs WHERE id=?').get(eid)
-      : db.prepare('SELECT * FROM email_logs WHERE id=? AND company_id=?').get(eid, u.company_id);
+      ? await db.get('SELECT * FROM email_logs WHERE id=?', [eid])
+      : await db.get('SELECT * FROM email_logs WHERE id=? AND company_id=?', [eid, u.company_id]);
     if (!row) fail(404, 'Email not found.');
     return json(res, 200, { email: row });
   }
   if (route === '/api/notifications/read' && method === 'POST') {
     const b = await readBody(req);
     if (u.role === 'admin') {
-      if (b.id) db.prepare('UPDATE notifications SET is_read=1 WHERE id=? AND company_id IS NULL').run(Number(b.id));
-      else db.prepare('UPDATE notifications SET is_read=1 WHERE company_id IS NULL').run();
+      if (b.id) await db.run('UPDATE notifications SET is_read=1 WHERE id=? AND company_id IS NULL', [Number(b.id)]);
+      else await db.run('UPDATE notifications SET is_read=1 WHERE company_id IS NULL');
     } else {
-      if (b.id) db.prepare('UPDATE notifications SET is_read=1 WHERE id=? AND company_id=?').run(Number(b.id), u.company_id);
-      else db.prepare('UPDATE notifications SET is_read=1 WHERE company_id=?').run(u.company_id);
+      if (b.id) await db.run('UPDATE notifications SET is_read=1 WHERE id=? AND company_id=?', [Number(b.id), u.company_id]);
+      else await db.run('UPDATE notifications SET is_read=1 WHERE company_id=?', [u.company_id]);
     }
     return json(res, 200, { ok: true });
   }
   if (u.role === 'admin') {
-    const summarizeCompany = cRow => {
-      const ownerRow = db.prepare("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1").get(cRow.id);
-      const teamCounts = db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id=?').get(cRow.id);
-      const pRows = db.prepare('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC').all(cRow.id).map(serializePurchase);
-      const sRows = db.prepare('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC').all(cRow.id).map(serializeSale);
-      const pendingRequests = db.prepare('SELECT COUNT(*) AS n FROM subscription_requests WHERE company_id=? AND resolved=0').get(cRow.id).n;
+    const summarizeCompany = async cRow => {
+      const ownerRow = await db.get("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", [cRow.id]);
+      const teamCounts = await db.get('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id=?', [cRow.id]);
+      const pRowsRaw = await db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [cRow.id]);
+      const pRows = await Promise.all(pRowsRaw.map(serializePurchase));
+      const sRowsRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [cRow.id]);
+      const sRows = await Promise.all(sRowsRaw.map(serializeSale));
+      const pendingRequestsRow = await db.get('SELECT COUNT(*) AS n FROM subscription_requests WHERE company_id=? AND resolved=0', [cRow.id]);
+      const pendingRequests = Number(pendingRequestsRow?.n || 0);
       const boughtQtl = pRows.reduce((s, p) => s + Number(p.quintals || 0), 0);
       const soldQtl = sRows.reduce((s, x) => s + Number(x.quintals || 0), 0);
       const lastDates = [...pRows.map(p => p.createdAt), ...sRows.map(x => x.createdAt)].filter(Boolean).sort();
@@ -673,8 +598,9 @@ async function api(req, res, url) {
       };
     };
     if (route === '/api/admin' && method === 'GET') {
-      const companies = db.prepare('SELECT id,name,plan,expires,active FROM companies ORDER BY id DESC').all().map(summarizeCompany);
-      const emailCounts = db.prepare("SELECT SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed FROM email_logs").get();
+      const companyRows = await db.all('SELECT id,name,plan,expires,active FROM companies ORDER BY id DESC');
+      const companies = await Promise.all(companyRows.map(summarizeCompany));
+      const emailCounts = await db.get("SELECT SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed FROM email_logs");
       const platformStats = {
         totalCompanies: companies.length,
         activeCompanies: companies.filter(c => c.status === 'Active' || c.status === 'Expiring soon').length,
@@ -692,31 +618,36 @@ async function api(req, res, url) {
         emailsSent: Number(emailCounts?.sent || 0),
         emailsFailed: Number(emailCounts?.failed || 0)
       };
+      const plans = (await db.all('SELECT * FROM plans')).map(p => ({ ...p, price: Number(p.price || 0), months: Number(p.months || 0) }));
+      const requests = await db.all('SELECT r.*,c.name AS "companyName" FROM subscription_requests r JOIN companies c ON c.id=r.company_id ORDER BY r.id DESC');
+      const payments = (await db.all('SELECT p.*,c.name AS "companyName" FROM subscription_payments p JOIN companies c ON c.id=p.company_id ORDER BY p.id DESC LIMIT 100')).map(p => ({ ...p, amount: Number(p.amount || 0) }));
+      const revenueRow = await db.get('SELECT COALESCE(SUM(amount),0) AS total FROM subscription_payments');
+      const notifications = await db.all('SELECT * FROM notifications WHERE company_id IS NULL ORDER BY id DESC LIMIT 50');
+      const emails = await db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs ORDER BY id DESC LIMIT 50');
       return json(res, 200, {
-        companies, platformStats,
-        plans: db.prepare('SELECT * FROM plans').all(),
-        requests: db.prepare('SELECT r.*,c.name AS companyName FROM subscription_requests r JOIN companies c ON c.id=r.company_id ORDER BY r.id DESC').all(),
-        payments: db.prepare('SELECT p.*,c.name AS companyName FROM subscription_payments p JOIN companies c ON c.id=p.company_id ORDER BY p.id DESC LIMIT 100').all(),
-        revenue: db.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM subscription_payments').get().total,
-        notifications: db.prepare('SELECT * FROM notifications WHERE company_id IS NULL ORDER BY id DESC LIMIT 50').all(),
-        emails: db.prepare('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs ORDER BY id DESC LIMIT 50').all(),
-        emailSettings: publicEmailSettings(),
+        companies, platformStats, plans, requests, payments,
+        revenue: Number(revenueRow?.total || 0),
+        notifications, emails,
+        storage: { engine: db.engine, persistent: db.isPersistent },
+        emailSettings: await publicEmailSettings(),
         festivals: mailer.FESTIVALS.map(f => ({ id: f.id, en: f.en, te: f.te, hi: f.hi }))
       });
     }
     const detailMatch = /^\/api\/admin\/companies\/(\d+)$/.exec(route);
     if (detailMatch && method === 'GET') {
       const cid = Number(detailMatch[1]);
-      const cRow = db.prepare('SELECT id,name,plan,expires,active FROM companies WHERE id=?').get(cid);
+      const cRow = await db.get('SELECT id,name,plan,expires,active FROM companies WHERE id=?', [cid]);
       if (!cRow) fail(404, 'Company not found.');
+      const recentPurchasesRaw = await db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC LIMIT 15', [cid]);
+      const recentSalesRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC LIMIT 10', [cid]);
       return json(res, 200, {
-        company: summarizeCompany(cRow),
-        team: db.prepare('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id').all(cid),
-        recentPurchases: db.prepare('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC LIMIT 15').all(cid).map(serializePurchase),
-        recentSales: db.prepare('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC LIMIT 10').all(cid).map(serializeSale),
-        payments: db.prepare('SELECT * FROM subscription_payments WHERE company_id=? ORDER BY id DESC LIMIT 30').all(cid),
-        requests: db.prepare('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC LIMIT 20').all(cid),
-        emails: db.prepare('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 15').all(cid)
+        company: await summarizeCompany(cRow),
+        team: await db.all('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id', [cid]),
+        recentPurchases: await Promise.all(recentPurchasesRaw.map(serializePurchase)),
+        recentSales: await Promise.all(recentSalesRaw.map(serializeSale)),
+        payments: (await db.all('SELECT * FROM subscription_payments WHERE company_id=? ORDER BY id DESC LIMIT 30', [cid])).map(p => ({ ...p, amount: Number(p.amount || 0) })),
+        requests: await db.all('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC LIMIT 20', [cid]),
+        emails: await db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 15', [cid])
       });
     }
     const resetOwnerMatch = /^\/api\/admin\/companies\/(\d+)\/reset-owner-password$/.exec(route);
@@ -724,18 +655,18 @@ async function api(req, res, url) {
       const cid = Number(resetOwnerMatch[1]);
       const b = await readBody(req);
       const newPass = password(b.password);
-      const ownerRow = db.prepare("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1").get(cid);
+      const ownerRow = await db.get("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", [cid]);
       if (!ownerRow) fail(404, 'Company owner not found.');
-      transaction(() => {
-        db.prepare('UPDATE users SET password=? WHERE id=?').run(hashPassword(newPass), ownerRow.id);
-        db.prepare('DELETE FROM sessions WHERE user_id=?').run(ownerRow.id);
-        notify(cid, 'admin', 'Owner password reset', 'Your owner password was reset by the platform administrator.', 'subscription', cid);
+      await transaction(async () => {
+        await db.run('UPDATE users SET password=? WHERE id=?', [hashPassword(newPass), ownerRow.id]);
+        await db.run('DELETE FROM sessions WHERE user_id=?', [ownerRow.id]);
+        await notify(cid, 'admin', 'Owner password reset', 'Your owner password was reset by the platform administrator.', 'subscription', cid);
       });
       return json(res, 200, { ok: true });
     }
     if (route === '/api/admin/email-settings' && method === 'PUT') {
       const b = await readBody(req);
-      const prev = getEmailSettings();
+      const prev = await getEmailSettings();
       const next = {
         companyEmail: email(b.companyEmail || prev.companyEmail),
         smtpHost: str(b.smtpHost || prev.smtpHost, 'SMTP host', 160),
@@ -746,35 +677,36 @@ async function api(req, res, url) {
         autoFestivalGreetings: Boolean(b.autoFestivalGreetings),
         publicUrl: optStr(b.publicUrl, 250)
       };
-      db.prepare("INSERT OR REPLACE INTO platform_settings(key,value) VALUES('email',?)").run(JSON.stringify(next));
-      return json(res, 200, { ok: true, emailSettings: publicEmailSettings() });
+      await db.run("INSERT INTO platform_settings(key,value) VALUES('email',?) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", [JSON.stringify(next)]);
+      return json(res, 200, { ok: true, emailSettings: await publicEmailSettings() });
     }
     if (route === '/api/admin/email-test' && method === 'POST') {
       const b = await readBody(req);
-      const cfg = getEmailSettings();
+      const cfg = await getEmailSettings();
       const target = optEmail(b.to) || cfg.companyEmail;
-      const logged = dispatchEmail({
+      const logged = await dispatchEmail({
         companyId: null, eventType: 'test',
         recipients: [target],
         build: (viewUrl, sender) => mailer.adminNoticeEmail('PaddyLedger', 'Automated Email Test', 'Your 3-language automated email service (English, Telugu, Hindi) is configured and ready.', viewUrl, sender)
       });
-      return json(res, 201, { ok: true, email: logged });
+      const emailInfo = logged ? { id: logged.id, viewToken: logged.viewToken, status: logged.status } : null;
+      return json(res, 201, { ok: true, email: emailInfo });
     }
     if (route === '/api/admin/festivals/send' && method === 'POST') {
       const b = await readBody(req);
-      const result = runAutomatedFestivals(str(b.festivalId, 'Festival', 60));
+      const result = await runAutomatedFestivals(str(b.festivalId, 'Festival', 60));
       return json(res, 201, { ok: true, ...result });
     }
     if (route === '/api/admin/reminders/run' && method === 'POST') {
-      const result = runAutomatedReminders(true);
+      const result = await runAutomatedReminders(true);
       return json(res, 200, { ok: true, ...result });
     }
     if (route === '/api/admin/plans' && method === 'POST') {
       const b = await readBody(req), name = str(b.name, 'Plan name', 40);
       const pricePaise = cents(num(b.price, 'Plan price', 0, 1e7));
       const months = num(b.months, 'Months', 1, 120, true);
-      db.prepare('INSERT OR REPLACE INTO plans VALUES(?,?,?)').run(name, pricePaise, months);
-      notify(null, 'admin', 'Plan pricing updated', name + ' set to ' + inr(pricePaise) + ' / ' + months + ' mo', 'plan', null);
+      await db.run('INSERT INTO plans(name,price,months) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET price=EXCLUDED.price, months=EXCLUDED.months', [name, pricePaise, months]);
+      await notify(null, 'admin', 'Plan pricing updated', name + ' set to ' + inr(pricePaise) + ' / ' + months + ' mo', 'plan', null);
       return json(res, 200, { ok: true });
     }
     if (route === '/api/admin/notifications' && method === 'POST') {
@@ -782,25 +714,25 @@ async function api(req, res, url) {
       const title = str(b.title, 'Title', 120);
       const msg = str(b.body, 'Message', 500);
       const targets = [];
-      transaction(() => {
+      await transaction(async () => {
         if (b.companyId === 'all') {
-          for (const row of db.prepare('SELECT id,name FROM companies WHERE active=1').all()) {
-            notify(row.id, 'admin', title, msg, 'subscription', row.id);
+          for (const row of await db.all('SELECT id,name FROM companies WHERE active=1')) {
+            await notify(row.id, 'admin', title, msg, 'subscription', row.id);
             targets.push(row);
           }
         } else {
           const cid = num(b.companyId, 'Company', 1, 1e9, true);
-          const row = db.prepare('SELECT id,name FROM companies WHERE id=?').get(cid);
+          const row = await db.get('SELECT id,name FROM companies WHERE id=?', [cid]);
           if (!row) fail(404, 'Company not found.');
-          notify(cid, 'admin', title, msg, 'subscription', cid);
+          await notify(cid, 'admin', title, msg, 'subscription', cid);
           targets.push(row);
         }
       });
       for (const row of targets) {
-        const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(row.id).map(r => r.email);
-        dispatchEmail({
+        const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [row.id])).map(r => r.email);
+        await dispatchEmail({
           companyId: row.id, eventType: 'admin_notice',
-          recipients: [...owners, ...adminEmails()],
+          recipients: [...owners, ...(await adminEmails())],
           build: (viewUrl, sender) => mailer.adminNoticeEmail(row.name, title, msg, viewUrl, sender)
         });
       }
@@ -810,51 +742,54 @@ async function api(req, res, url) {
     if (m && method === 'PATCH') {
       const b = await readBody(req);
       const plan = str(b.plan, 'Plan');
-      if (!db.prepare('SELECT name FROM plans WHERE name=?').get(plan)) fail(400, 'Unknown plan.');
+      if (!await db.get('SELECT name FROM plans WHERE name=?', [plan])) fail(400, 'Unknown plan.');
       const cid = Number(m[1]), expires = timestamp(b.expires, 'Expiry');
       const amount = cents(num(b.amount ?? 0, 'Subscription payment', 0, 1e7));
       const note = optStr(b.note, 300);
       let compName = '';
-      transaction(() => {
-        const existingComp = db.prepare('SELECT name FROM companies WHERE id=?').get(cid);
+      await transaction(async () => {
+        const existingComp = await db.get('SELECT name FROM companies WHERE id=?', [cid]);
         if (!existingComp) fail(404, 'Company not found.');
         compName = existingComp.name;
-        db.prepare('UPDATE companies SET plan=?, expires=?, active=? WHERE id=?').run(plan, expires, b.active ? 1 : 0, cid);
-        if (amount) db.prepare('INSERT INTO subscription_payments(company_id,plan,amount,at) VALUES(?,?,?,?)').run(cid, plan, amount, now());
-        db.prepare('UPDATE subscription_requests SET resolved=1 WHERE company_id=? AND plan=?').run(cid, plan);
+        await db.run('UPDATE companies SET plan=?, expires=?, active=? WHERE id=?', [plan, expires, b.active ? 1 : 0, cid]);
+        if (amount) await db.run('INSERT INTO subscription_payments(company_id,plan,amount,at) VALUES(?,?,?,?)', [cid, plan, amount, now()]);
+        await db.run('UPDATE subscription_requests SET resolved=1 WHERE company_id=? AND plan=?', [cid, plan]);
         const summary = 'Plan: ' + plan + ' · Valid until ' + expires.slice(0, 10) +
           (amount ? ' · Payment ' + inr(amount) + ' recorded' : '') +
           (!b.active ? ' · Account suspended' : '') +
           (note ? ' · ' + note : '');
-        notify(cid, 'admin', 'Subscription updated by Admin', summary, 'subscription', cid);
+        await notify(cid, 'admin', 'Subscription updated by Admin', summary, 'subscription', cid);
       });
-      const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(cid).map(r => r.email);
-      dispatchEmail({
+      const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [cid])).map(r => r.email);
+      await dispatchEmail({
         companyId: cid, eventType: 'subscription_update',
-        recipients: [...owners, ...adminEmails()],
+        recipients: [...owners, ...(await adminEmails())],
         build: (viewUrl, sender) => mailer.subscriptionUpdateEmail(compName, plan, expires, amount, Boolean(b.active), note, viewUrl, sender)
       });
       return json(res, 200, { ok: true });
     }
     fail(403, 'Company access required.');
   }
-  const c = company(u.company_id);
+  const c = await company(u.company_id);
   if (!c || !c.active) fail(403, 'Company account is suspended.');
   if (route === '/api/data' && method === 'GET') {
-    const purchases = db.prepare('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC').all(c.id).map(serializePurchase);
-    const sales = db.prepare('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC').all(c.id).map(serializeSale);
-    const team = db.prepare('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id').all(c.id);
-    const requests = db.prepare('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC').all(c.id);
-    const notifications = db.prepare('SELECT * FROM notifications WHERE company_id=? ORDER BY id DESC LIMIT 50').all(c.id);
-    const emails = db.prepare('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30').all(c.id);
-    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans: db.prepare('SELECT * FROM plans').all() });
+    const purchasesRaw = await db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [c.id]);
+    const purchases = await Promise.all(purchasesRaw.map(serializePurchase));
+    const salesRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id]);
+    const sales = await Promise.all(salesRaw.map(serializeSale));
+    const team = await db.all('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id', [c.id]);
+    const requests = await db.all('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC', [c.id]);
+    const notifications = await db.all('SELECT * FROM notifications WHERE company_id=? ORDER BY id DESC LIMIT 50', [c.id]);
+    const emails = await db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30', [c.id]);
+    const plans = (await db.all('SELECT * FROM plans')).map(p => ({ ...p, price: Number(p.price || 0), months: Number(p.months || 0) }));
+    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans });
   }
   if (route === '/api/subscription/request' && method === 'POST') {
     owner(u); const b = await readBody(req), plan = str(b.plan, 'Plan');
-    if (!db.prepare('SELECT name FROM plans WHERE name=?').get(plan)) fail(400, 'Unknown plan.');
-    if (!db.prepare('SELECT id FROM subscription_requests WHERE company_id=? AND plan=? AND resolved=0').get(c.id, plan)) {
-      db.prepare('INSERT INTO subscription_requests(company_id,plan,created_at) VALUES(?,?,?)').run(c.id, plan, now());
-      notify(null, 'admin', 'Subscription request', c.name + ' requested ' + plan + ' plan', 'company', c.id);
+    if (!await db.get('SELECT name FROM plans WHERE name=?', [plan])) fail(400, 'Unknown plan.');
+    if (!await db.get('SELECT id FROM subscription_requests WHERE company_id=? AND plan=? AND resolved=0', [c.id, plan])) {
+      await db.run('INSERT INTO subscription_requests(company_id,plan,created_at) VALUES(?,?,?)', [c.id, plan, now()]);
+      await notify(null, 'admin', 'Subscription request', c.name + ' requested ' + plan + ' plan', 'company', c.id);
     }
     return json(res, 201, { ok: true });
   }
@@ -865,58 +800,58 @@ async function api(req, res, url) {
     const settings = { bagWeight: num(b.bagWeight, 'Weight per bag', .01, 1000), daduvai: num(b.daduvai, 'Daduvai rate', 0, 1e5),
       labour: num(b.labour, 'Labour rate', 0, 1e5), cashPercent: num(b.cashPercent, 'Cash cutting', 0, 100),
       varieties: [...new Set(b.varieties.map(x => str(x, 'Variety', 80)))] };
-    db.prepare('UPDATE companies SET name=?,settings=? WHERE id=?').run(str(b.name, 'Company name'), JSON.stringify(settings), c.id);
+    await db.run('UPDATE companies SET name=?,settings=? WHERE id=?', [str(b.name, 'Company name'), JSON.stringify(settings), c.id]);
     return json(res, 200, { ok: true });
   }
   if (route === '/api/team' && method === 'POST') {
     owner(u);
     const b = await readBody(req);
-    makeUser(c.id, str(b.name, 'Employee name'), email(b.email), password(b.password), 'employee');
+    await makeUser(c.id, str(b.name, 'Employee name'), email(b.email), password(b.password), 'employee');
     return json(res, 201, { ok: true });
   }
   const teamMatch = /^\/api\/team\/(\d+)$/.exec(route);
   if (teamMatch && method === 'PATCH') {
     owner(u); const b = await readBody(req);
     if (b.password) {
-      const r = db.prepare("UPDATE users SET password=? WHERE id=? AND company_id=? AND role='employee'")
-        .run(hashPassword(password(b.password)), Number(teamMatch[1]), c.id);
+      const r = await db.run("UPDATE users SET password=? WHERE id=? AND company_id=? AND role='employee'",
+        [hashPassword(password(b.password)), Number(teamMatch[1]), c.id]);
       if (!r.changes) fail(404, 'Employee not found.');
-      db.prepare('DELETE FROM sessions WHERE user_id=?').run(Number(teamMatch[1]));
+      await db.run('DELETE FROM sessions WHERE user_id=?', [Number(teamMatch[1])]);
       return json(res, 200, { ok: true });
     }
-    const r = db.prepare("UPDATE users SET active=? WHERE id=? AND company_id=? AND role='employee'").run(b.active ? 1 : 0, Number(teamMatch[1]), c.id);
+    const r = await db.run("UPDATE users SET active=? WHERE id=? AND company_id=? AND role='employee'", [b.active ? 1 : 0, Number(teamMatch[1]), c.id]);
     if (!r.changes) fail(404, 'Employee not found.');
     return json(res, 200, { ok: true });
   }
   if (route === '/api/purchases' && method === 'POST') {
     if (Date.parse(c.expires) < Date.now()) fail(403, 'Subscription expired. Contact the platform administrator.');
-    const id = addPurchase(c.id, u.id, await readBody(req));
+    const id = await addPurchase(c.id, u.id, await readBody(req));
     return json(res, 201, { id });
   }
   const m = /^\/api\/purchases\/(\d+)(?:\/(payments|audit|commitment))?$/.exec(route);
   if (m) {
-    const id = Number(m[1]), p = getPurchase(id, c.id), sub = m[2];
+    const id = Number(m[1]), p = await getPurchase(id, c.id), sub = m[2];
     if (sub === 'audit' && method === 'GET') {
-      const rows = db.prepare('SELECT a.*, u.name AS userName FROM audit a JOIN users u ON u.id=a.user_id WHERE purchase_id=? ORDER BY a.id DESC').all(id);
+      const rows = await db.all('SELECT a.*, u.name AS "userName" FROM audit a JOIN users u ON u.id=a.user_id WHERE purchase_id=? ORDER BY a.id DESC', [id]);
       return json(res, 200, { audit: rows.map(x => ({ ...x, changes: JSON.parse(x.changes) })) });
     }
     if (sub === 'payments' && method === 'POST') {
-      addPayment(id, u.id, await readBody(req)); return json(res, 201, { ok: true });
+      await addPayment(id, u.id, await readBody(req)); return json(res, 201, { ok: true });
     }
     if (sub === 'commitment' && method === 'PATCH') {
       const b = await readBody(req);
-      const remainingDue = Math.max(0, JSON.parse(p.details).net - paid(id));
+      const remainingDue = Math.max(0, JSON.parse(p.details).net - (await paid(id)));
       const { commitments, dueAt } = parseCommitments(b, remainingDue);
-      transaction(() => {
-        db.prepare('UPDATE purchases SET due_at=?, commitments=? WHERE id=?').run(dueAt, JSON.stringify(commitments), id);
-        audit(id, u.id, 'Updated commitment', { old: p.due_at, new: dueAt, count: commitments.length });
+      await transaction(async () => {
+        await db.run('UPDATE purchases SET due_at=?, commitments=? WHERE id=?', [dueAt, JSON.stringify(commitments), id]);
+        await audit(id, u.id, 'Updated commitment', { old: p.due_at, new: dueAt, count: commitments.length });
         const farmer = JSON.parse(p.details).farmer;
-        notify(c.id, 'reminder', 'Commitment updated', farmer + ' · ' + (commitments.length ? commitments.length + ' settlement(s) scheduled' : 'Commitment cleared') + ' by ' + u.name, 'purchase', id);
+        await notify(c.id, 'reminder', 'Commitment updated', farmer + ' · ' + (commitments.length ? commitments.length + ' settlement(s) scheduled' : 'Commitment cleared') + ' by ' + u.name, 'purchase', id);
       });
-      const fullCommit = serializePurchase(getPurchase(id, c.id));
-      dispatchEmail({
+      const fullCommit = await serializePurchase(await getPurchase(id, c.id));
+      await dispatchEmail({
         companyId: c.id, eventType: 'commitment_updated',
-        recipients: purchaseRecipients(c.id, fullCommit.farmerEmail, u.id),
+        recipients: await purchaseRecipients(c.id, fullCommit.farmerEmail, u.id),
         build: (viewUrl, sender) => mailer.commitmentUpdatedEmail(fullCommit, u.name, c.name, viewUrl, sender)
       });
       return json(res, 200, { ok: true });
@@ -924,22 +859,22 @@ async function api(req, res, url) {
     if (!sub && method === 'PATCH') {
       const b = await readBody(req);
       let changedList = [];
-      transaction(() => {
-        const current = getPurchase(id, c.id);
-        if (b.revision !== undefined && Number(b.revision) !== current.revision) fail(409, 'This purchase changed. Reopen it before editing.');
+      await transaction(async () => {
+        const current = await getPurchase(id, c.id);
+        if (b.revision !== undefined && Number(b.revision) !== Number(current.revision)) fail(409, 'This purchase changed. Reopen it before editing.');
         const old = JSON.parse(current.details);
         const settings = { ...c.settings, varieties: [...new Set([...c.settings.varieties, old.variety])] };
         const updated = calculate(b, settings);
         const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','daduvaiRate','labourRate','cashPercent','purchaseAt'];
         changedList = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
-        db.prepare('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?').run(JSON.stringify(updated), id);
-        if (changedList.length) audit(id, u.id, 'Edited purchase', changedList);
+        await db.run('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
+        if (changedList.length) await audit(id, u.id, 'Edited purchase', changedList);
       });
       if (changedList.length) {
-        const fullUpdated = serializePurchase(getPurchase(id, c.id));
-        dispatchEmail({
+        const fullUpdated = await serializePurchase(await getPurchase(id, c.id));
+        await dispatchEmail({
           companyId: c.id, eventType: 'purchase_updated',
-          recipients: purchaseRecipients(c.id, fullUpdated.farmerEmail, u.id),
+          recipients: await purchaseRecipients(c.id, fullUpdated.farmerEmail, u.id),
           build: (viewUrl, sender) => mailer.purchaseUpdatedEmail(fullUpdated, changedList, u.name, c.name, viewUrl, sender)
         });
       }
@@ -948,26 +883,28 @@ async function api(req, res, url) {
   }
   if (route === '/api/sales' && method === 'POST') {
     if (Date.parse(c.expires) < Date.now()) fail(403, 'Subscription expired. Contact the platform administrator.');
-    const id = addSale(c.id, u.id, await readBody(req));
+    const id = await addSale(c.id, u.id, await readBody(req));
     return json(res, 201, { id });
   }
   const sm = /^\/api\/sales\/(\d+)(?:\/(payments))?$/.exec(route);
   if (sm) {
-    const id = Number(sm[1]), s = getSale(id, c.id), sub = sm[2];
+    const id = Number(sm[1]);
+    await getSale(id, c.id);
+    const sub = sm[2];
     if (sub === 'payments' && method === 'POST') {
       const b = await readBody(req);
-      transaction(() => writeSalePayment(id, u.id, b));
+      await transaction(async () => writeSalePayment(id, u.id, b));
       return json(res, 201, { ok: true });
     }
     if (!sub && method === 'PATCH') {
       const b = await readBody(req);
-      transaction(() => {
-        const current = getSale(id, c.id);
-        if (b.revision !== undefined && Number(b.revision) !== current.revision) fail(409, 'This dispatch changed. Reopen it before editing.');
+      await transaction(async () => {
+        const current = await getSale(id, c.id);
+        if (b.revision !== undefined && Number(b.revision) !== Number(current.revision)) fail(409, 'This dispatch changed. Reopen it before editing.');
         const old = JSON.parse(current.details);
         const settings = { ...c.settings, varieties: [...new Set([...c.settings.varieties, old.variety])] };
         const updated = calculateSale(b, settings);
-        db.prepare('UPDATE sales SET details=?, revision=revision+1 WHERE id=?').run(JSON.stringify(updated), id);
+        await db.run('UPDATE sales SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
       });
       return json(res, 200, { ok: true });
     }
@@ -975,34 +912,26 @@ async function api(req, res, url) {
   fail(404, 'Endpoint not found.');
 }
 
-if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
-  const mail = email(process.env.ADMIN_EMAIL);
-  if (!db.prepare('SELECT id FROM users WHERE email=?').get(mail)) {
-    makeUser(null, 'Platform Admin', mail, password(process.env.ADMIN_PASSWORD), 'admin');
-  }
-}
 const backupDir = process.env.BACKUP_DIR || path.join(dataDir, 'backups');
 async function dailyBackup() {
-  if (process.env.DISABLE_BACKUP === '1') return;
+  if (isVercel || db.engine !== 'sqlite' || process.env.DISABLE_BACKUP === '1') return;
   try {
-    fs.mkdirSync(backupDir, { recursive:true });
-    const target = path.join(backupDir, 'paddy-' + now().slice(0,10) + '.sqlite');
-    if (!fs.existsSync(target)) await backup(db, target);
+    fs.mkdirSync(backupDir, { recursive: true });
+    const target = path.join(backupDir, 'paddy-' + now().slice(0, 10) + '.sqlite');
+    if (!fs.existsSync(target)) await db.backup(target);
   } catch (e) { console.error('Daily backup failed:', e.message); }
 }
-if (!isVercel && process.env.DISABLE_BACKUP !== '1') {
-  dailyBackup();
-  setInterval(dailyBackup, 60 * 60 * 1000).unref();
-}
-function runAutomatedReminders(force = false) {
-  const cfg = getEmailSettings();
+async function runAutomatedReminders(force = false, opts = {}) {
+  const cfg = await getEmailSettings();
   if (!force && !cfg.autoPaymentAlerts) return { remindersSent: 0 };
   const { ymd } = mailer.istDateParts();
   const nowMs = Date.now();
   const soonMs = nowMs + 2 * 86400000;
   let remindersSent = 0;
-  for (const cRow of db.prepare('SELECT * FROM companies WHERE active=1').all()) {
-    const purchases = db.prepare('SELECT * FROM purchases WHERE company_id=?').all(cRow.id).map(serializePurchase);
+  const deliveries = [];
+  for (const cRow of await db.all('SELECT * FROM companies WHERE active=1')) {
+    const pRows = await db.all('SELECT * FROM purchases WHERE company_id=?', [cRow.id]);
+    const purchases = await Promise.all(pRows.map(serializePurchase));
     for (const p of purchases) {
       if (!(p.due > 0)) continue;
       const list = p.commitments.length ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
@@ -1013,37 +942,40 @@ function runAutomatedReminders(force = false) {
         if (dueMs > soonMs) continue;
         const overdue = dueMs < nowMs;
         const runKey = 'rem:' + p.id + ':' + s.dueAt.slice(0, 10) + ':' + ymd;
-        if (!force && db.prepare('SELECT run_key FROM automated_runs WHERE run_key=?').get(runKey)) continue;
-        db.prepare('INSERT OR REPLACE INTO automated_runs(run_key,ran_at) VALUES(?,?)').run(runKey, now());
-        notify(cRow.id, 'reminder', overdue ? 'Overdue settlement' : 'Upcoming reminder',
+        if (!force && await db.get('SELECT run_key FROM automated_runs WHERE run_key=?', [runKey])) continue;
+        await db.run('INSERT INTO automated_runs(run_key,ran_at) VALUES(?,?) ON CONFLICT(run_key) DO UPDATE SET ran_at=EXCLUDED.ran_at', [runKey, now()]);
+        await notify(cRow.id, 'reminder', overdue ? 'Overdue settlement' : 'Upcoming reminder',
           p.farmer + ' · Purchase #' + p.id + ' · ' + inr(s.amount) + ' (' + s.dueAt.slice(0, 10) + ')', 'purchase', p.id);
-        dispatchEmail({
+        const res = await dispatchEmail({
           companyId: cRow.id, eventType: overdue ? 'payment_overdue' : 'payment_reminder',
-          recipients: purchaseRecipients(cRow.id, p.farmerEmail, p.createdBy),
+          recipients: await purchaseRecipients(cRow.id, p.farmerEmail, p.createdBy),
           build: (viewUrl, sender) => mailer.paymentReminderEmail(p, s, overdue, cRow.name, viewUrl, sender)
         });
+        if (res?.delivery) deliveries.push(res.delivery);
         remindersSent++;
       }
     }
     const expMs = Date.parse(cRow.expires);
     if (expMs <= nowMs + 5 * 86400000) {
       const subKey = 'sub:' + cRow.id + ':' + ymd;
-      if (force || !db.prepare('SELECT run_key FROM automated_runs WHERE run_key=?').get(subKey)) {
-        db.prepare('INSERT OR REPLACE INTO automated_runs(run_key,ran_at) VALUES(?,?)').run(subKey, now());
-        const owners = db.prepare("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1").all(cRow.id).map(r => r.email);
-        dispatchEmail({
+      if (force || !await db.get('SELECT run_key FROM automated_runs WHERE run_key=?', [subKey])) {
+        await db.run('INSERT INTO automated_runs(run_key,ran_at) VALUES(?,?) ON CONFLICT(run_key) DO UPDATE SET ran_at=EXCLUDED.ran_at', [subKey, now()]);
+        const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [cRow.id])).map(r => r.email);
+        const res = await dispatchEmail({
           companyId: cRow.id, eventType: 'subscription_reminder',
-          recipients: [...owners, ...adminEmails()],
+          recipients: [...owners, ...(await adminEmails())],
           build: (viewUrl, sender) => mailer.subscriptionUpdateEmail(cRow.name, cRow.plan, cRow.expires, 0, Boolean(cRow.active), expMs < nowMs ? 'Your subscription has expired. Please renew.' : 'Your subscription is expiring soon.', viewUrl, sender)
         });
+        if (res?.delivery) deliveries.push(res.delivery);
         remindersSent++;
       }
     }
   }
+  if (opts.awaitDelivery && deliveries.length) await Promise.allSettled(deliveries);
   return { remindersSent };
 }
-function runAutomatedFestivals(forceFestivalId = null) {
-  const cfg = getEmailSettings();
+async function runAutomatedFestivals(forceFestivalId = null, opts = {}) {
+  const cfg = await getEmailSettings();
   if (!forceFestivalId && !cfg.autoFestivalGreetings) return { festival: null, count: 0 };
   const { year } = mailer.istDateParts();
   const festival = forceFestivalId
@@ -1051,41 +983,52 @@ function runAutomatedFestivals(forceFestivalId = null) {
     : mailer.getTodayFestival();
   if (!festival) return { festival: null, count: 0 };
   const runKey = 'fest:' + festival.id + ':' + year;
-  if (!forceFestivalId && db.prepare('SELECT run_key FROM automated_runs WHERE run_key=?').get(runKey)) {
+  if (!forceFestivalId && await db.get('SELECT run_key FROM automated_runs WHERE run_key=?', [runKey])) {
     return { festival: festival.id, count: 0 };
   }
-  if (!forceFestivalId) db.prepare('INSERT OR REPLACE INTO automated_runs(run_key,ran_at) VALUES(?,?)').run(runKey, now());
+  if (!forceFestivalId) await db.run('INSERT INTO automated_runs(run_key,ran_at) VALUES(?,?) ON CONFLICT(run_key) DO UPDATE SET ran_at=EXCLUDED.ran_at', [runKey, now()]);
   let count = 0;
-  for (const cRow of db.prepare('SELECT id,name FROM companies WHERE active=1').all()) {
-    const farmerMails = db.prepare('SELECT details FROM purchases WHERE company_id=?').all(cRow.id)
+  const deliveries = [];
+  for (const cRow of await db.all('SELECT id,name FROM companies WHERE active=1')) {
+    const farmerMails = (await db.all('SELECT details FROM purchases WHERE company_id=?', [cRow.id]))
       .map(r => { try { return JSON.parse(r.details).farmerEmail; } catch { return ''; } }).filter(Boolean);
-    const recipients = [...new Set([...companyEmails(cRow.id), ...farmerMails, ...adminEmails()])];
+    const recipients = [...new Set([...(await companyEmails(cRow.id)), ...farmerMails, ...(await adminEmails())])];
     if (recipients.length) {
-      dispatchEmail({
+      const res = await dispatchEmail({
         companyId: cRow.id, eventType: 'festival_' + festival.id,
         recipients,
         build: (viewUrl, sender) => mailer.festivalEmail(festival, cRow.name, viewUrl, sender)
       });
+      if (res?.delivery) deliveries.push(res.delivery);
       count += recipients.length;
     }
   }
   if (!count) {
-    dispatchEmail({
+    const admins = await adminEmails();
+    const res = await dispatchEmail({
       companyId: null, eventType: 'festival_' + festival.id,
-      recipients: adminEmails(),
+      recipients: admins,
       build: (viewUrl, sender) => mailer.festivalEmail(festival, 'PaddyLedger', viewUrl, sender)
     });
-    count = adminEmails().length;
+    if (res?.delivery) deliveries.push(res.delivery);
+    count = admins.length;
   }
+  if (opts.awaitDelivery && deliveries.length) await Promise.allSettled(deliveries);
   return { festival: festival.en, count };
 }
-if (!isVercel && process.env.DISABLE_AUTOMATION !== '1') {
-  setTimeout(() => {
-    try { runAutomatedReminders(); runAutomatedFestivals(); } catch (e) { console.error('Automation error:', e.message); }
-  }, 5000).unref();
-  setInterval(() => {
-    try { runAutomatedReminders(); runAutomatedFestivals(); } catch (e) { console.error('Automation error:', e.message); }
-  }, 60 * 60 * 1000).unref();
+async function runDailyAutomation(metadata = {}) {
+  await ensureInit();
+  const executionId = metadata?.executionId ? String(metadata.executionId) : null;
+  if (executionId) {
+    const execKey = 'exec:' + executionId;
+    if (await db.get('SELECT run_key FROM automated_runs WHERE run_key=?', [execKey])) {
+      return { ok: true, skipped: true, executionId };
+    }
+    await db.run('INSERT INTO automated_runs(run_key,ran_at) VALUES(?,?) ON CONFLICT(run_key) DO UPDATE SET ran_at=EXCLUDED.ran_at', [execKey, now()]);
+  }
+  const reminders = await runAutomatedReminders(false, { awaitDelivery: true });
+  const festivals = await runAutomatedFestivals(null, { awaitDelivery: true });
+  return { ok: true, executionId, reminders, festivals };
 }
 const staticFiles = { '/': ['index.html','text/html'], '/admin': ['index.html','text/html'], '/i18n.js': ['i18n.js','text/javascript'],
   '/email-view.js': ['email-view.js','text/javascript'], '/app.js': ['app.js','text/javascript'],
@@ -1096,6 +1039,7 @@ async function handleRequest(req, res) {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   try {
+    await ensureInit();
     const url = new URL(req.url, 'http://localhost');
     const rewritten = url.searchParams.get('__path');
     if (rewritten && (url.pathname === '/api/index.js' || url.pathname === '/api/index')) {
@@ -1105,7 +1049,7 @@ async function handleRequest(req, res) {
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     const ev = /^\/email\/([a-f0-9]{24})$/.exec(url.pathname);
     if (ev && req.method === 'GET') {
-      const row = db.prepare('SELECT subject, html FROM email_logs WHERE view_token=?').get(ev[1]);
+      const row = await db.get('SELECT subject, html FROM email_logs WHERE view_token=?', [ev[1]]);
       if (!row) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Email not found</h1>'); }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PaddyLedger Email</title><script src="/email-view.js" defer></script></head><body style="margin:0;background:#f4f5f0">' + row.html + '</body></html>');
@@ -1126,12 +1070,34 @@ async function handleRequest(req, res) {
     if (!res.headersSent) json(res, e.status || 500, { error: e.status ? e.message : 'Something went wrong. Please try again.' });
   }
 }
+handleRequest.runDailyAutomation = runDailyAutomation;
+handleRequest.db = db;
 module.exports = handleRequest;
 if (require.main === module) {
-  const server = http.createServer(handleRequest);
-  server.listen(port, host, () => {
-    actualServerPort = server.address().port;
-    console.log('PaddyLedger Trader Portal: http://localhost:' + actualServerPort);
-    console.log('PaddyLedger Admin Portal:  http://localhost:' + actualServerPort + '/admin');
+  ensureInit().then(() => {
+    if (!isVercel && db.engine === 'sqlite' && process.env.DISABLE_BACKUP !== '1') {
+      dailyBackup();
+      setInterval(dailyBackup, 60 * 60 * 1000).unref();
+    }
+    if (!isVercel && process.env.DISABLE_AUTOMATION !== '1') {
+      setTimeout(() => {
+        runAutomatedReminders().catch(e => console.error('Automation error:', e.message));
+        runAutomatedFestivals().catch(e => console.error('Automation error:', e.message));
+      }, 5000).unref();
+      setInterval(() => {
+        runAutomatedReminders().catch(e => console.error('Automation error:', e.message));
+        runAutomatedFestivals().catch(e => console.error('Automation error:', e.message));
+      }, 60 * 60 * 1000).unref();
+    }
+    const server = http.createServer(handleRequest);
+    server.listen(port, host, () => {
+      actualServerPort = server.address().port;
+      console.log('PaddyLedger Trader Portal: http://localhost:' + actualServerPort);
+      console.log('PaddyLedger Admin Portal:  http://localhost:' + actualServerPort + '/admin');
+      console.log('PaddyLedger Database:      ' + db.engine + (db.isPersistent ? ' (persistent)' : ' (ephemeral)'));
+    });
+  }).catch(err => {
+    console.error('Failed to initialize PaddyLedger:', err);
+    process.exit(1);
   });
 }

@@ -8,5 +8,12 @@
     "dev": "node --watch server.js",
     "test": "node --test test.js"
   },
-  "engines": { "node": ">=24" }
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
+    "@vercel/functions": "^4.0.7",
+    "@vercel/schedules": "^0.1.0"
+  }
 }

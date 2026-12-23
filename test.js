@@ -266,6 +266,8 @@ test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', asy
       assert.equal(meta.status, 200);
       assert.equal(meta.body.ok, true);
       assert.equal(meta.body.hasAdmin, false);
+      assert.equal(meta.body.storage, 'sqlite');
+      assert.equal(meta.body.persistent, false);
       const signup = await invoke({
         method: 'POST', url: '/api/index.js?__path=/api/signup',
         headers: { host: 'example.vercel.app', origin: 'https://example.vercel.app', 'x-forwarded-host': 'example.vercel.app, internal.vercel.app', 'content-type': 'application/json', 'x-forwarded-for': '1.2.3.4' },
@@ -301,6 +303,15 @@ test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', asy
       });
       assert.equal(adminSetup.status, 201);
       assert.equal(adminSetup.body.user.role, 'admin');
+      const auto1 = await handler.runDailyAutomation({ executionId: 'test-exec-1' });
+      assert.equal(auto1.ok, true);
+      assert.equal(auto1.executionId, 'test-exec-1');
+      assert.equal(auto1.skipped, undefined);
+      const auto2 = await handler.runDailyAutomation({ executionId: 'test-exec-1' });
+      assert.equal(auto2.ok, true);
+      assert.equal(auto2.skipped, true);
+      const schedMod = await import('./api/schedules/daily-automation.mjs');
+      assert.equal(typeof schedMod.POST, 'function');
       console.log('VERCEL_TEST_OK');
     })().catch(err => { console.error(err); process.exit(1); });
   `;
@@ -312,4 +323,57 @@ test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', asy
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(res.status, 0, res.stderr + res.stdout);
   assert.ok(res.stdout.includes('VERCEL_TEST_OK'));
+});
+
+test('Postgres adapter translates SQL, appends RETURNING id, and manages transactions', async () => {
+  const { toPgSql, createPostgresAdapter } = require('./db');
+  assert.equal(
+    toPgSql("SELECT * FROM users WHERE note='why?' AND email=? AND name=? AND quote='it''s ?'"),
+    "SELECT * FROM users WHERE note='why?' AND email=$1 AND name=$2 AND quote='it''s ?'"
+  );
+  const log = [];
+  const makeClient = () => ({
+    async query(sql, params) {
+      log.push({ scoped: true, sql, params });
+      if (/RETURNING id/i.test(sql)) return { rows: [{ id: '42' }], rowCount: 1 };
+      return { rows: [], rowCount: 3 };
+    },
+    release() { log.push({ released: true }); }
+  });
+  const pool = {
+    async connect() { return makeClient(); },
+    async query(sql, params) {
+      log.push({ scoped: false, sql, params });
+      if (/RETURNING id/i.test(sql)) return { rows: [{ id: '99' }], rowCount: 1 };
+      return { rows: [{ id: 1, name: 'Demo' }], rowCount: 2 };
+    },
+    async end() {}
+  };
+  const pg = createPostgresAdapter(pool);
+  assert.equal(await pg.insert('INSERT INTO companies(name) VALUES(?)', ['Sri Mill']), 99);
+  assert.match(log[0].sql, /VALUES\(\$1\) RETURNING id$/);
+  const upd = await pg.run('UPDATE companies SET name=? WHERE id=?', ['New', 99]);
+  assert.equal(upd.changes, 2);
+  log.length = 0;
+  const id = await pg.tx(async () => {
+    return pg.tx(async () => pg.insert('INSERT INTO users(name) VALUES(?)', ['Alice']));
+  });
+  assert.equal(id, 42);
+  assert.deepEqual(log.map(x => x.released ? 'RELEASE' : x.sql), [
+    'BEGIN',
+    'INSERT INTO users(name) VALUES($1) RETURNING id',
+    'COMMIT',
+    'RELEASE'
+  ]);
+  log.length = 0;
+  await assert.rejects(() => pg.tx(async () => {
+    await pg.run('DELETE FROM users WHERE id=?', [42]);
+    throw new Error('boom');
+  }), /boom/);
+  assert.deepEqual(log.map(x => x.released ? 'RELEASE' : x.sql), [
+    'BEGIN',
+    'DELETE FROM users WHERE id=$1',
+    'ROLLBACK',
+    'RELEASE'
+  ]);
 });
