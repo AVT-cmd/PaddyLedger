@@ -310,14 +310,30 @@ test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', asy
       const auto2 = await handler.runDailyAutomation({ executionId: 'test-exec-1' });
       assert.equal(auto2.ok, true);
       assert.equal(auto2.skipped, true);
-      const schedMod = await import('./api/schedules/daily-automation.mjs');
-      assert.equal(typeof schedMod.POST, 'function');
+      const cronUnauth = await invoke({
+        method: 'GET', url: '/api/index.js?__path=/api/cron/daily-automation',
+        headers: { host: 'example.vercel.app' }, socket: {}
+      });
+      assert.equal(cronUnauth.status, 401);
+      const cronWrong = await invoke({
+        method: 'GET', url: '/api/index.js?__path=/api/cron/daily-automation',
+        headers: { host: 'example.vercel.app', authorization: 'Bearer wrong-secret' }, socket: {}
+      });
+      assert.equal(cronWrong.status, 401);
+      const cronOk = await invoke({
+        method: 'GET', url: '/api/index.js?__path=/api/cron/daily-automation',
+        headers: { host: 'example.vercel.app', authorization: 'Bearer test-cron-secret-123456', 'x-vercel-id': 'cron-run-1' }, socket: {}
+      });
+      assert.equal(cronOk.status, 200);
+      assert.equal(cronOk.body.ok, true);
+      assert.ok(cronOk.body.reminders);
+      assert.ok(cronOk.body.festivals);
       console.log('VERCEL_TEST_OK');
     })().catch(err => { console.error(err); process.exit(1); });
   `;
   const res = require('node:child_process').spawnSync(process.execPath, ['-e', script], {
     cwd: __dirname,
-    env: { ...process.env, VERCEL: '1', DISABLE_SMTP: '1', DB_PATH: path.join(dir, 'v.sqlite') },
+    env: { ...process.env, VERCEL: '1', DISABLE_SMTP: '1', CRON_SECRET: 'test-cron-secret-123456', DB_PATH: path.join(dir, 'v.sqlite') },
     encoding: 'utf8'
   });
   fs.rmSync(dir, { recursive: true, force: true });

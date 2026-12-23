@@ -486,6 +486,14 @@ async function api(req, res, url) {
     const hasAdmin = !!await db.get("SELECT id FROM users WHERE role='admin'");
     return json(res, 200, { ok: true, hasAdmin, storage: db.engine, persistent: db.isPersistent });
   }
+  if (route === '/api/cron/daily-automation' && method === 'GET') {
+    const cronSecret = process.env.CRON_SECRET;
+    if (!cronSecret || req.headers.authorization !== 'Bearer ' + cronSecret) {
+      fail(401, 'Unauthorized.');
+    }
+    const result = await runDailyAutomation({ executionId: req.headers['x-vercel-id'] || null });
+    return json(res, 200, result);
+  }
   if (route === '/api/admin/setup' && method === 'POST') {
     throttle(req);
     if (await db.get("SELECT id FROM users WHERE role='admin'")) fail(409, 'Platform admin already exists. Please sign in.');
