@@ -147,13 +147,14 @@ dialog.wide .field input,dialog.wide .field select{min-height:35px;padding:6px 9
 dialog.wide .form-section{margin:10px 0 0;padding-top:10px}
 dialog.wide .form-section:first-child{margin-top:0;padding-top:0}
 dialog.wide .form-section h3{font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:#526856;margin-bottom:7px}
-dialog.purchase-modal{width:90vw;max-width:90vw;height:90vh;max-height:90vh;border-radius:20px}
-dialog.purchase-modal #modal-content{height:100%;display:flex;flex-direction:column;padding:26px 32px;overflow:hidden}
-dialog.purchase-modal .modal-head{padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:20px;flex:none}
+dialog.purchase-modal{width:90vw;max-width:90vw;height:90vh;max-height:90vh;border-radius:20px;overflow:hidden}
+dialog.purchase-modal[open]{display:flex;flex-direction:column}
+dialog.purchase-modal #modal-content{flex:1;min-height:0;height:100%;display:flex;flex-direction:column;padding:22px 28px;overflow:hidden}
+dialog.purchase-modal .modal-head{padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:16px;flex:none}
 dialog.purchase-modal .modal-head h2{font-size:24px}
-dialog.purchase-modal #purchase-form{flex:1;min-height:0;display:flex;flex-direction:column}
-dialog.purchase-modal .purchase-layout{flex:1;min-height:0;grid-template-columns:minmax(0,2.05fr) minmax(300px,.9fr);gap:28px;align-items:stretch}
-dialog.purchase-modal .purchase-main{overflow-y:auto;padding-right:6px;display:flex;flex-direction:column;gap:18px}
+dialog.purchase-modal #purchase-form{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+dialog.purchase-modal .purchase-layout{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,2.05fr) minmax(300px,.9fr);grid-template-rows:minmax(0,1fr);gap:24px;overflow:hidden;align-items:stretch}
+dialog.purchase-modal .purchase-main{min-height:0;height:100%;overflow-y:auto;padding-right:10px;padding-bottom:24px;display:flex;flex-direction:column;gap:16px}
 dialog.purchase-modal .form-section{margin:0;padding-top:16px}
 dialog.purchase-modal .form-section:first-child{padding-top:0}
 dialog.purchase-modal .form-section h3{font-size:13.5px;letter-spacing:.8px;margin-bottom:12px;color:#3f5845}
@@ -169,12 +170,14 @@ dialog.purchase-modal .commit-grid{gap:10px;margin-top:12px}
 dialog.purchase-modal .commit-row{padding:8px 10px;gap:8px}
 dialog.purchase-modal .commit-idx{font-size:13px}
 dialog.purchase-modal .commit-row input{min-height:38px;padding:6px 10px;font-size:14px}
-dialog.purchase-modal .purchase-side{background:#f8faf5;border:1px solid var(--line);border-radius:16px;padding:20px;display:flex;flex-direction:column;justify-content:space-between;gap:16px}
+dialog.purchase-modal .purchase-side{min-height:0;height:100%;overflow-y:auto;background:#f8faf5;border:1px solid var(--line);border-radius:16px;padding:18px;display:flex;flex-direction:column;justify-content:space-between;gap:14px}
 dialog.purchase-modal .purchase-side .calc{padding:18px 20px;border-radius:14px;background:#eef4e2}
 dialog.purchase-modal .purchase-side .calc-row{font-size:14.5px;padding:6px 0}
 dialog.purchase-modal .purchase-side .calc-row.total{font-size:18px;margin-top:10px;padding-top:12px}
-dialog.purchase-modal .purchase-side .form-actions{margin-top:auto;gap:10px}
+dialog.purchase-modal .purchase-side .form-actions{margin-top:auto;gap:10px;flex:none}
 dialog.purchase-modal .purchase-side .form-actions button{min-height:46px;font-size:15px;padding:10px 16px;border-radius:11px}
+.fee-boxes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:10px}
+.fee-box{background:#f8faf5;border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
 .purchase-layout{display:grid;grid-template-columns:minmax(0,1.95fr) minmax(250px,.85fr);gap:18px;align-items:start}
 .purchase-side{display:flex;flex-direction:column;gap:10px}
 .purchase-side .calc{margin-top:0;padding:12px 14px}
@@ -254,6 +257,6 @@ dialog:not(.wide) .commit-grid{grid-template-columns:1fr}
 }
 @media(min-width:1500px){.content{padding:36px 46px}.topbar{padding:0 46px}}
 @media(max-width:1100px){.shell{grid-template-columns:208px minmax(0,1fr)}.sidebar{padding-left:12px;padding-right:12px}.content{padding:24px 22px}.topbar{padding:0 22px}.stats{gap:9px}.stat{padding:13px 11px}.stat-icon{width:31px;height:31px}.panels{grid-template-columns:minmax(0,1.5fr) minmax(210px,.85fr)}}
-@media(max-width:960px){.purchase-layout{grid-template-columns:1fr}.form-grid.cols-5,.form-grid.cols-4,.form-grid.cols-3{grid-template-columns:repeat(2,minmax(0,1fr))}.commit-grid{grid-template-columns:1fr}dialog.purchase-modal .purchase-layout{grid-template-columns:1fr;overflow-y:auto;gap:18px}dialog.purchase-modal .purchase-main{overflow-y:visible;padding-right:0}dialog.purchase-modal .purchase-side{margin-top:4px}}
+@media(max-width:960px){.purchase-layout{grid-template-columns:1fr}.form-grid.cols-5,.form-grid.cols-4,.form-grid.cols-3{grid-template-columns:repeat(2,minmax(0,1fr))}.commit-grid{grid-template-columns:1fr}dialog.purchase-modal .purchase-layout{grid-template-columns:1fr;grid-template-rows:auto;overflow-y:auto;gap:18px}dialog.purchase-modal .purchase-main{height:auto;overflow-y:visible;padding-right:0;padding-bottom:0}dialog.purchase-modal .purchase-side{height:auto;overflow-y:visible;margin-top:4px}}
 @media(max-width:850px){.shell{grid-template-columns:1fr}.sidebar{position:fixed;left:-260px;top:0;width:246px;transition:left .2s;box-shadow:none}.sidebar.open{left:0;box-shadow:8px 0 30px #172b2340}.mobile-overlay.open{display:block;position:fixed;inset:0;background:#182b2380;z-index:2}.menu-btn{display:grid}.topbar{height:58px}.crumb{flex:1}.stat-value{font-size:clamp(21px,3vw,30px)}}
-@media(max-width:620px){.content{padding:21px 14px 35px}.topbar{padding:0 14px}.date-pill{display:none}.page-head{align-items:flex-start;gap:10px;margin-bottom:20px}.page-head .primary{padding:10px;font-size:12px}.page-head .subtitle{font-size:12px}.section-line{align-items:flex-start;flex-wrap:wrap}.stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.stat{padding:13px}.panels,.cards{grid-template-columns:1fr}.panel-head{padding:16px 15px 0}.panel-body{padding:12px 15px}.form-grid,.form-grid.cols-5,.form-grid.cols-4,.form-grid.cols-3{grid-template-columns:1fr}.full,dialog.purchase-modal .span-2{grid-column:auto}dialog.purchase-modal #modal-content{padding:18px 16px}dialog.purchase-modal .modal-head h2{font-size:20px}.auth-page{grid-template-columns:1fr}.auth-art{padding:22px}.auth-art .brand{padding:0}.auth-art h1,.auth-art p{display:none}.auth-form{padding:30px 20px}.donut-wrap{flex-direction:row;justify-content:center}.legend{max-width:220px}.date-pill{display:none}}
+@media(max-width:620px){.content{padding:21px 14px 35px}.topbar{padding:0 14px}.date-pill{display:none}.page-head{align-items:flex-start;gap:10px;margin-bottom:20px}.page-head .primary{padding:10px;font-size:12px}.page-head .subtitle{font-size:12px}.section-line{align-items:flex-start;flex-wrap:wrap}.stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.stat{padding:13px}.panels,.cards{grid-template-columns:1fr}.panel-head{padding:16px 15px 0}.panel-body{padding:12px 15px}.form-grid,.form-grid.cols-5,.form-grid.cols-4,.form-grid.cols-3,.fee-boxes{grid-template-columns:1fr}.full,dialog.purchase-modal .span-2{grid-column:auto}dialog.purchase-modal #modal-content{padding:18px 16px}dialog.purchase-modal .modal-head h2{font-size:20px}.auth-page{grid-template-columns:1fr}.auth-art{padding:22px}.auth-art .brand{padding:0}.auth-art h1,.auth-art p{display:none}.auth-form{padding:30px 20px}.donut-wrap{flex-direction:row;justify-content:center}.legend{max-width:220px}.date-pill{display:none}}

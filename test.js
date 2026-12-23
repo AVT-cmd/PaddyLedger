@@ -35,11 +35,11 @@ test('Company purchase, payments, edits and isolation', async () => {
     const employee = await call('login','POST',{email:'buyer@example.com',password:'password123'});
     assert.equal(employee.status,200);
     const entry = {farmer:'Ramesh',location:'Kothapeta',phone:'9848011223',farmerEmail:'farmer@example.com',notes:'14% moisture',price:2200,bags:40,bagWeight:65,extraKg:30,
-      variety:'Common',feesApplicable:true,daduvaiRate:5,labourRate:8,cashPercent:1,requestKey:'purchase-one',
+      variety:'Common',feesApplicable:true,marketFeeRate:23,cashApplicable:true,cashPercent:1,requestKey:'purchase-one',
       initialPaid:40000,paidAt:new Date().toISOString(),method:'Cash',
       commitments:[
         {dueAt:new Date(Date.now()+10*86400000).toISOString(),amount:10000},
-        {dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:6761.4}
+        {dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:6361.4}
       ]};
     const created = await call('purchases','POST',entry,employee.cookie);
     assert.equal(created.status,201);
@@ -48,20 +48,32 @@ test('Company purchase, payments, edits and isolation', async () => {
     const rows=(await call('data','GET',null,a.cookie)).data.purchases;
     assert.equal(rows.length,1);
     const p=rows[0];
-    assert.equal(p.totalKg,2630); assert.equal(p.gross,5786000); assert.equal(p.fees,109860);
-    assert.equal(p.net,5676140); assert.equal(p.due,1676140); assert.equal(p.employee,'Buyer');
+    assert.equal(p.totalKg,2630); assert.equal(p.gross,5786000); assert.equal(p.marketFee,92000);
+    assert.equal(p.cash,57860); assert.equal(p.fees,149860);
+    assert.equal(p.net,5636140); assert.equal(p.due,1636140); assert.equal(p.employee,'Buyer');
     assert.equal(p.phone,'9848011223'); assert.equal(p.notes,'14% moisture');
     assert.equal(p.commitments.length,2);
-    assert.equal(p.commitments[0].amount,676140);
+    assert.equal(p.commitments[0].amount,636140);
     assert.equal(p.commitments[1].amount,1000000);
     assert.equal(p.dueAt,p.commitments[0].dueAt);
     assert.equal((await call('purchases/'+id+'/commitment','PATCH',{commitments:[{dueAt:new Date(Date.now()+86400000).toISOString(),amount:999999}]},employee.cookie)).status,400);
     assert.equal((await call('purchases/'+id+'/commitment','PATCH',{commitments:[
       {dueAt:new Date(Date.now()+3*86400000).toISOString(),amount:5000},
       {dueAt:new Date(Date.now()+7*86400000).toISOString(),amount:5000},
-      {dueAt:new Date(Date.now()+14*86400000).toISOString(),amount:6761.4}
+      {dueAt:new Date(Date.now()+14*86400000).toISOString(),amount:6361.4}
     ]},employee.cookie)).status,200);
     assert.equal((await call('data','GET',null,a.cookie)).data.purchases[0].commitments.length,3);
+    // Independent Market fee (MF) and Cash cutting checkboxes + settings default update
+    const mfOnly = await call('purchases','POST',{farmer:'Suresh',location:'Bhimavaram',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:true,cashApplicable:false},employee.cookie);
+    assert.equal(mfOnly.status,201);
+    const mfOnlyRow = (await call('data','GET',null,a.cookie)).data.purchases.find(x=>x.id===mfOnly.data.id);
+    assert.equal(mfOnlyRow.marketFee,23000); assert.equal(mfOnlyRow.cash,0); assert.equal(mfOnlyRow.fees,23000);
+    const cashOnly = await call('purchases','POST',{farmer:'Naresh',location:'Eluru',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:false,cashApplicable:true,cashPercent:1},employee.cookie);
+    assert.equal(cashOnly.status,201);
+    const cashOnlyRow = (await call('data','GET',null,a.cookie)).data.purchases.find(x=>x.id===cashOnly.data.id);
+    assert.equal(cashOnlyRow.marketFee,0); assert.equal(cashOnlyRow.cash,13000); assert.equal(cashOnlyRow.fees,13000);
+    assert.equal((await call('settings','PUT',{name:'Farm A',bagWeight:65,marketFee:25,cashPercent:1,varieties:['Common','Grade A']},a.cookie)).status,200);
+    assert.equal((await call('data','GET',null,a.cookie)).data.company.settings.marketFee,25);
     const sale = await call('sales','POST',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
       variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2350,transport:500,requestKey:'sale-one',
       initialReceived:15000,method:'Bank Transfer'},employee.cookie);
@@ -82,7 +94,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('purchases/'+id+'/payments','POST',{amount:100000,requestKey:'too-much'},employee.cookie)).status,400);
     assert.equal((await call('purchases/'+id,'PATCH',{...entry,price:2250},employee.cookie)).status,200);
     assert.equal((await call('purchases/'+id,'PATCH',{...entry,revision:1},employee.cookie)).status,409);
-    const updated=(await call('data','GET',null,a.cookie)).data.purchases[0];
+    const updated=(await call('data','GET',null,a.cookie)).data.purchases.find(x=>x.id===id);
     assert.equal(updated.revision,2);
     assert.equal(updated.paid,5000000);
     const history=(await call('purchases/'+id+'/audit','GET',null,a.cookie)).data.audit;
@@ -129,7 +141,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok((await call('admin','GET',null,adminLogin.cookie)).data.notifications.every(n => n.is_read === 1));
     // Automated 3-language email verification
     const emailList = (await call('data','GET',null,a2.cookie)).data.emails;
-    const purchaseMail = emailList.find(e => e.event_type === 'purchase_created');
+    const purchaseMail = emailList.find(e => e.event_type === 'purchase_created' && e.recipients.includes('farmer@example.com'));
     assert.ok(purchaseMail);
     assert.ok(purchaseMail.recipients.includes('farmer@example.com'));
     assert.ok(purchaseMail.recipients.includes('a@example.com'));
@@ -169,9 +181,9 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok(adminOverview.platformStats.totalPurchases >= 1);
     const enrichedA = adminOverview.companies.find(c => c.id === compA.id);
     assert.equal(enrichedA.ownerEmail, 'a@example.com');
-    assert.equal(enrichedA.purchaseCount, 1);
+    assert.equal(enrichedA.purchaseCount, 3);
     const compDetail = (await call('admin/companies/'+compA.id,'GET',null,adminLogin.cookie)).data;
-    assert.equal(compDetail.recentPurchases.length, 1);
+    assert.equal(compDetail.recentPurchases.length, 3);
     assert.equal(compDetail.team.length, 2);
     assert.equal((await call('admin/companies/'+compA.id+'/reset-owner-password','POST',{password:'ownerreset123'},adminLogin.cookie)).status, 200);
     assert.equal((await call('login','POST',{email:'a@example.com',password:'ownerreset123'})).status, 200);
@@ -199,12 +211,12 @@ test('Workspace screens render with sample records', () => {
   vm.runInContext(`
     S.user={id:1,companyId:1,name:'Owner',role:'owner'};
     S.company={name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),
-      settings:{bagWeight:65,daduvai:5,labour:8,cashPercent:1,varieties:['Common']}};
+      settings:{bagWeight:65,marketFee:23,cashPercent:1,varieties:['Common']}};
     S.purchases=[{id:1,revision:1,farmer:'Ramesh',location:'Village',price:2200,bags:40,bagWeight:65,
-      extraKg:30,variety:'Common',feesApplicable:true,daduvaiRate:5,labourRate:8,cashPercent:1,
-      purchaseAt:new Date().toISOString(),gross:5786000,fees:109860,net:5676140,paid:4000000,
-      due:1676140,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
-      commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:676140},{dueAt:new Date(Date.now()+10*86400000).toISOString(),amount:1000000}]}];
+      extraKg:30,variety:'Common',feesApplicable:true,marketFeeRate:23,marketFee:92000,cashApplicable:true,cash:57860,cashPercent:1,
+      purchaseAt:new Date().toISOString(),gross:5786000,fees:149860,net:5636140,paid:4000000,
+      due:1636140,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
+      commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:636140},{dueAt:new Date(Date.now()+10*86400000).toISOString(),amount:1000000}]}];
     S.sales=[{id:1,revision:1,buyer:'Sri Mill',location:'Eluru',phone:'9848011223',vehicle:'AP 37 TC 1234',
       price:2350,bags:20,bagWeight:65,extraKg:0,variety:'Common',transport:500,saleAt:new Date().toISOString(),
       gross:3055000,expenses:50000,net:3005000,received:2000000,due:1005000,overpaid:0,totalKg:1300,quintals:13,

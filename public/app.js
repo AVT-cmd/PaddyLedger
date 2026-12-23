@@ -415,14 +415,15 @@ function commitChips(p) {
   return '';
 }
 function purchaseCalcBalancePaise(f) {
-  const v = formValues(f), enabled = f.elements.feesApplicable.checked;
+  const v = formValues(f);
+  const mfEnabled = f.elements.feesApplicable.checked;
+  const cashEnabled = f.elements.cashApplicable.checked;
   const kg = (+v.bags || 0) * (+v.bagWeight || 0) + (+v.extraKg || 0), gross = Math.round(kg / 100 * (+v.price || 0) * 100);
-  const daduvai = enabled ? Math.round((+v.bags || 0) * (+v.daduvaiRate || 0) * 100) : 0;
-  const labour = enabled ? Math.round((+v.bags || 0) * (+v.labourRate || 0) * 100) : 0;
-  const cash = enabled ? Math.round(gross * (+v.cashPercent || 0) / 100) : 0;
-  const net = gross - daduvai - labour - cash;
+  const marketFee = mfEnabled ? Math.round((+v.bags || 0) * (+v.marketFeeRate || 0) * 100) : 0;
+  const cash = cashEnabled ? Math.round(gross * (+v.cashPercent || 0) / 100) : 0;
+  const net = gross - marketFee - cash;
   const paid = f.elements.initialPaid ? Math.round((+v.initialPaid || 0) * 100) : 0;
-  return { kg, gross, daduvai, labour, cash, net, paid, balance: Math.max(0, net - paid) };
+  return { kg, gross, marketFee, cash, net, paid, balance: Math.max(0, net - paid) };
 }
 function card(p) {
   const amountLabel = t(p.overpaid ? 'Overpaid' : 'Outstanding');
@@ -615,8 +616,11 @@ function formEnd(label) {
 function purchaseForm(p) {
   const s = S.company.settings, d = p || {
     farmer: '', location: '', phone: '', farmerEmail: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
-    variety: s.varieties[0], feesApplicable: true, daduvaiRate: s.daduvai, labourRate: s.labour, cashPercent: s.cashPercent, purchaseAt: new Date()
+    variety: s.varieties[0], feesApplicable: true, marketFeeRate: s.marketFee ?? 23, cashApplicable: true, cashPercent: s.cashPercent ?? 1, purchaseAt: new Date()
   };
+  const marketFeeRate = d.marketFeeRate ?? (s.marketFee ?? 23);
+  const cashApplicable = d.cashApplicable ?? (d.cash > 0 || d.feesApplicable);
+  const cashPercent = d.cashPercent ?? (s.cashPercent ?? 1);
   modal(t(p ? 'Edit purchase details' : 'New purchase'),
     '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
     '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-3">' +
@@ -634,12 +638,12 @@ function purchaseForm(p) {
     field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1"') +
     field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
     field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'required min="0" step="0.001"') +
-    '</div></div><div class="form-section"><div class="fee-head"><label class="checkline"><input type="checkbox" name="feesApplicable" ' +
-    (d.feesApplicable ? 'checked' : '') + '> ' + esc(t('Market fees applicable')) + '</label><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
-    '<div id="fee-fields" class="form-grid cols-3" style="margin-top:8px">' +
-    field(t('Daduvai / bag (₹)'), 'daduvaiRate', d.daduvaiRate, 'number', 'min="0" step="0.01" required') +
-    field(t('Labour / bag (₹)'), 'labourRate', d.labourRate, 'number', 'min="0" step="0.01" required') +
-    field(t('Cash cutting (%)'), 'cashPercent', d.cashPercent, 'number', 'min="0" max="100" step="0.01" required') +
+    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees & cash cutting')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
+    '<div class="fee-boxes">' +
+    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '> ' + esc(t('Market fees applicable')) + '</label>' +
+    '<div id="mf-field">' + field(t('MF per bag (₹)'), 'marketFeeRate', marketFeeRate, 'number', 'min="0" step="0.01" required') + '</div></div>' +
+    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="cashApplicable" ' + (cashApplicable ? 'checked' : '') + '> ' + esc(t('Cash cutting applicable')) + '</label>' +
+    '<div id="cash-field">' + field(t('Cash cutting (%)'), 'cashPercent', cashPercent, 'number', 'min="0" max="100" step="0.01" required') + '</div></div>' +
     '</div></div>' +
     (!p ? '<div class="form-section"><h3>' + esc(t('Payment details')) + '</h3><div class="form-grid cols-4">' +
       field(t('Paid now (₹)'), 'initialPaid', 0, 'number', 'min="0" step="0.01"') +
@@ -654,10 +658,13 @@ function purchaseForm(p) {
 function formValues(form) { return Object.fromEntries(new FormData(form)); }
 function updateCalc() {
   const f = document.querySelector('#purchase-form'); if (!f) return;
-  const enabled = f.elements.feesApplicable.checked;
-  document.querySelector('#fee-fields').style.display = enabled ? 'grid' : 'none';
-  for (const n of ['daduvaiRate', 'labourRate', 'cashPercent']) f.elements[n].disabled = !enabled;
-  const { kg, gross, daduvai, labour, cash, net, paid, balance } = purchaseCalcBalancePaise(f);
+  const mfEnabled = f.elements.feesApplicable.checked;
+  const cashEnabled = f.elements.cashApplicable.checked;
+  document.querySelector('#mf-field').style.display = mfEnabled ? 'block' : 'none';
+  document.querySelector('#cash-field').style.display = cashEnabled ? 'block' : 'none';
+  f.elements.marketFeeRate.disabled = !mfEnabled;
+  f.elements.cashPercent.disabled = !cashEnabled;
+  const { kg, gross, marketFee, cash, net, paid, balance } = purchaseCalcBalancePaise(f);
   const cCount = Number(f.elements.commitCount?.value || 0);
   let commitRow = '';
   if (cCount > 0) {
@@ -672,7 +679,7 @@ function updateCalc() {
     '<div class="calc-row"><span>' + esc(t('Paid now')) + '</span><b>' + money(paid) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(balance) + '</b></div>' + commitRow : '';
   document.querySelector('#live-calc').innerHTML = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
-    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' + [['Purchase value', gross], ['Daduvai fees', daduvai], ['Labour charges', labour], ['Cash cutting', cash]]
+    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' + [['Purchase value', gross], ['Market fees (MF)', marketFee], ['Cash cutting', cash]]
       .map(([l, n]) => '<div class="calc-row"><span>' + esc(t(l)) + '</span><b>' + money(n) + '</b></div>').join('') +
     '<div class="calc-row total"><span>' + esc(t('Net payment to farmer')) + '</span><b>' + money(net) + '</b></div>' + paidRow;
 }
@@ -697,13 +704,13 @@ function paymentForm(p) {
 }
 const fieldNames = {
   farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Notes', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
-  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', daduvaiRate: 'Daduvai rate', labourRate: 'Labour rate',
+  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', cashApplicable: 'Cash cutting applicable',
   cashPercent: 'Cash cutting %', purchaseAt: 'Purchase date'
 };
 function changeValue(key, v) {
   if (v === null || v === undefined || v === '') return '—';
   if (key === 'purchaseAt' || key === 'dueAt') return timeText(v);
-  if (['price', 'daduvaiRate', 'labourRate'].includes(key)) return money(Number(v) * 100);
+  if (['price', 'marketFeeRate'].includes(key)) return money(Number(v) * 100);
   if (typeof v === 'boolean') return t(v ? 'Yes' : 'No');
   return String(v);
 }
@@ -718,10 +725,11 @@ async function auditForm(p) {
   }).join('') || empty(t('No history'), t('No changes have been recorded.')));
 }
 function detailForm(p) {
+  const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
   const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Farmer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
   [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Purchase value'), money(p.gross)],
-  [t('Daduvai'), money(p.daduvai)], [t('Labour'), money(p.labour)], [t('Cash cutting'), money(p.cash)], [t('Net payable'), money(p.net)],
+  [t('Market fees (MF)'), money(mfPaise)], [t('Cash cutting'), money(p.cash)], [t('Net payable'), money(p.net)],
   [t('Paid'), money(p.paid)], [t('Outstanding'), money(p.due)], [t('Recorded by'), p.employee], ...(p.notes ? [[t('Notes'), p.notes]] : [])];
   modal(p.farmer + ' · #' + p.id, '<div class="detail-grid">' + entries.map(([k, v]) => '<div><small>' + esc(k) + '</small><b>' + esc(v) +
     '</b></div>').join('') + '</div>' + badge(p) +
@@ -733,6 +741,9 @@ function detailForm(p) {
     btn(t('Edits'), 'audit', 'history', 'ghost', 'data-id="' + p.id + '"') + '</div>');
 }
 function receiptForm(p) {
+  const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
+  const mfRate = p.marketFeeRate ?? 23;
+  const hasCash = p.cashApplicable ?? (p.cash > 0);
   modal(t('Purchase slip · #{id}', { id: p.id }),
     '<div class="receipt-sheet"><div class="receipt-head"><div><h3>' + esc(S.company.name) + '</h3><div class="small muted">' + esc(t('Paddy Purchase Slip #{id}', { id: p.id })) +
     '</div></div><div class="small muted" style="text-align:right">' + esc(timeText(p.purchaseAt)) + '</div></div>' +
@@ -741,9 +752,8 @@ function receiptForm(p) {
     '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Weight')) + '</small><b>' + count(p.bags) + ' × ' + esc(t('{n} kg', { n: count(p.bagWeight) })) +
     ' + ' + esc(t('{n} kg', { n: count(p.extraKg) })) + ' = ' + esc(t('{n} kg', { n: count(p.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(p.quintals) })) + ')</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' +
     money(p.price * 100) + '</b></div></div><div class="calc"><div class="calc-row"><span>' + esc(t('Gross purchase value')) + '</span><b>' + money(p.gross) +
-    '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Daduvai')) + ' (' + money(p.daduvaiRate * 100) + ')</span><b>− ' + money(p.daduvai) +
-      '</b></div><div class="calc-row"><span>' + esc(t('Labour')) + ' (' + money(p.labourRate * 100) + ')</span><b>− ' + money(p.labour) +
-      '</b></div><div class="calc-row"><span>' + esc(t('Cash cutting')) + ' (' + count(p.cashPercent) + '%)</span><b>− ' + money(p.cash) + '</b></div>' : '') +
+    '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + ' (' + money(mfRate * 100) + '/bag)</span><b>− ' + money(mfPaise) + '</b></div>' : '') +
+    (hasCash ? '<div class="calc-row"><span>' + esc(t('Cash cutting')) + ' (' + count(p.cashPercent) + '%)</span><b>− ' + money(p.cash) + '</b></div>' : '') +
     '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Amount paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(p.due) + '</b></div></div>' +
@@ -831,9 +841,8 @@ function settingsPage() {
     field(t('Company name'), 'name', S.company.name, 'text', 'required maxlength="160"') +
     field(t('Default weight per bag (kg)'), 'bagWeight', s.bagWeight, 'number', 'required min="0.01" step="0.01"') +
     '</div></div><div class="form-section"><h3>' + esc(t('Market fee defaults')) + '</h3><div class="form-grid">' +
-    field(t('Daduvai per bag (₹)'), 'daduvai', s.daduvai, 'number', 'required min="0" step="0.01"') +
-    field(t('Labour per bag (₹)'), 'labour', s.labour, 'number', 'required min="0" step="0.01"') +
-    field(t('Cash cutting (%)'), 'cashPercent', s.cashPercent, 'number', 'required min="0" max="100" step="0.01"') +
+    field(t('MF per bag (₹)'), 'marketFee', s.marketFee ?? 23, 'number', 'required min="0" step="0.01"') +
+    field(t('Cash cutting (%)'), 'cashPercent', s.cashPercent ?? 1, 'number', 'required min="0" max="100" step="0.01"') +
     '</div></div><div class="form-section"><h3>' + esc(t('Paddy varieties')) + '</h3><div class="field"><label for="varieties">' + esc(t('One variety per line')) + '</label>' +
     '<textarea name="varieties" id="varieties" required>' + esc(s.varieties.join('\n')) + '</textarea></div></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">' + esc(t('Save settings')) + '</button></div></form>';
@@ -1299,6 +1308,9 @@ document.addEventListener('submit', async e => {
       case 'purchase-form': {
         const id = f.dataset.id;
         v.feesApplicable = f.elements.feesApplicable.checked;
+        v.cashApplicable = f.elements.cashApplicable.checked;
+        v.marketFeeRate = f.elements.marketFeeRate.value;
+        v.cashPercent = f.elements.cashPercent.value;
         v.farmerEmail = (v.farmerEmail || '').trim();
         const original = S.purchases.find(p => p.id === Number(id));
         if (original) v.revision = original.revision;

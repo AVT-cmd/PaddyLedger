@@ -32,7 +32,7 @@ const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 3000);
 const dataDir = db.dataDir;
 const now = () => new Date().toISOString();
-const defaults = () => ({ bagWeight: 65, daduvai: 5, labour: 8, cashPercent: 1, varieties: ['Common', 'Grade A', 'Basmati'] });
+const defaults = () => ({ bagWeight: 65, marketFee: 23, cashPercent: 1, varieties: ['Common', 'Grade A', 'Basmati'] });
 function fail(status, message) { const e = Error(message); e.status = status; throw e; }
 const transaction = fn => db.tx(fn);
 let initReady = null;
@@ -96,7 +96,10 @@ async function makeUser(companyId, name, mail, pass, role) {
 function publicUser(u) { return { id: u.id, companyId: u.company_id, name: u.name, email: u.email, role: u.role }; }
 async function company(id) {
   const c = await db.get('SELECT * FROM companies WHERE id=?', [id]);
-  return c ? { ...c, settings: JSON.parse(c.settings), active: !!c.active } : null;
+  if (!c) return null;
+  const parsed = JSON.parse(c.settings);
+  const settings = { ...parsed, marketFee: parsed.marketFee ?? 23, cashPercent: parsed.cashPercent ?? 1 };
+  return { ...c, settings, active: !!c.active };
 }
 function optStr(v, max = 160) {
   if (v === undefined || v === null) return '';
@@ -116,9 +119,9 @@ function calculate(body, settings) {
     extraKg: num(body.extraKg ?? 0, 'Extra kilograms', 0, 1e6),
     variety: str(body.variety, 'Variety'),
     feesApplicable: body.feesApplicable === true,
-    daduvaiRate: num(body.daduvaiRate ?? settings.daduvai, 'Daduvai rate', 0, 1e5),
-    labourRate: num(body.labourRate ?? settings.labour, 'Labour rate', 0, 1e5),
-    cashPercent: num(body.cashPercent ?? settings.cashPercent, 'Cash cutting percentage', 0, 100),
+    marketFeeRate: num(body.marketFeeRate ?? settings.marketFee ?? 23, 'MF per bag', 0, 1e5),
+    cashApplicable: body.cashApplicable === undefined ? (body.feesApplicable === true) : body.cashApplicable === true,
+    cashPercent: num(body.cashPercent ?? settings.cashPercent ?? 1, 'Cash cutting percentage', 0, 100),
     purchaseAt: timestamp(body.purchaseAt || now(), 'Purchase date')
   };
   if (!settings.varieties.includes(d.variety)) fail(400, 'Choose a variety from company settings.');
@@ -126,10 +129,9 @@ function calculate(body, settings) {
   if (d.totalKg <= 0) fail(400, 'Purchase weight must be greater than zero.');
   d.quintals = d.totalKg / 100;
   d.gross = cents(d.quintals * d.price);
-  d.daduvai = d.feesApplicable ? cents(d.bags * d.daduvaiRate) : 0;
-  d.labour = d.feesApplicable ? cents(d.bags * d.labourRate) : 0;
-  d.cash = d.feesApplicable ? Math.round(d.gross * d.cashPercent / 100) : 0;
-  d.fees = d.daduvai + d.labour + d.cash;
+  d.marketFee = d.feesApplicable ? cents(d.bags * d.marketFeeRate) : 0;
+  d.cash = d.cashApplicable ? Math.round(d.gross * d.cashPercent / 100) : 0;
+  d.fees = d.marketFee + d.cash;
   d.net = d.gross - d.fees;
   if (d.net < 0) fail(400, 'Market fees exceed the purchase value.');
   return d;
@@ -805,8 +807,8 @@ async function api(req, res, url) {
     owner(u);
     const b = await readBody(req);
     if (!Array.isArray(b.varieties) || b.varieties.length < 1 || b.varieties.length > 100) fail(400, 'Add at least one variety.');
-    const settings = { bagWeight: num(b.bagWeight, 'Weight per bag', .01, 1000), daduvai: num(b.daduvai, 'Daduvai rate', 0, 1e5),
-      labour: num(b.labour, 'Labour rate', 0, 1e5), cashPercent: num(b.cashPercent, 'Cash cutting', 0, 100),
+    const settings = { bagWeight: num(b.bagWeight, 'Weight per bag', .01, 1000), marketFee: num(b.marketFee ?? 23, 'MF per bag', 0, 1e5),
+      cashPercent: num(b.cashPercent, 'Cash cutting', 0, 100),
       varieties: [...new Set(b.varieties.map(x => str(x, 'Variety', 80)))] };
     await db.run('UPDATE companies SET name=?,settings=? WHERE id=?', [str(b.name, 'Company name'), JSON.stringify(settings), c.id]);
     return json(res, 200, { ok: true });
@@ -873,7 +875,7 @@ async function api(req, res, url) {
         const old = JSON.parse(current.details);
         const settings = { ...c.settings, varieties: [...new Set([...c.settings.varieties, old.variety])] };
         const updated = calculate(b, settings);
-        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','daduvaiRate','labourRate','cashPercent','purchaseAt'];
+        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','cashApplicable','cashPercent','purchaseAt'];
         changedList = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
         await db.run('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
         if (changedList.length) await audit(id, u.id, 'Edited purchase', changedList);
