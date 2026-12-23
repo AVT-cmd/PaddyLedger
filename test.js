@@ -141,6 +141,15 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok(fullMail.html.includes('తెలుగు'));
     assert.ok(fullMail.html.includes('हिन्दी'));
     assert.ok(fullMail.html.includes('data-email-lang="en"'));
+    assert.ok(fullMail.html.includes('/logo.png'));
+    const logoRes = await fetch(base+'/logo.png', { signal:AbortSignal.timeout(5000) });
+    assert.equal(logoRes.status, 200);
+    assert.ok(logoRes.headers.get('content-type').includes('image/png'));
+    const gifRes = await fetch(base+'/festivals/harvest.gif', { signal:AbortSignal.timeout(5000) });
+    assert.equal(gifRes.status, 200);
+    assert.ok(gifRes.headers.get('content-type').includes('image/gif'));
+    const gifBuf = Buffer.from(await gifRes.arrayBuffer());
+    assert.equal(gifBuf.subarray(0, 6).toString('ascii'), 'GIF89a');
     assert.equal((await call('emails/'+purchaseMail.id,'GET',null,b.cookie)).status, 404);
     const webViewRes = await fetch(base+'/email/'+purchaseMail.view_token, { signal:AbortSignal.timeout(5000) });
     assert.equal(webViewRes.status, 200);
@@ -149,7 +158,11 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('admin/festivals/send','POST',{festivalId:'sankranti'},adminLogin.cookie)).status, 201);
     assert.equal((await call('admin/reminders/run','POST',{},adminLogin.cookie)).status, 200);
     const adminEmails = (await call('admin','GET',null,adminLogin.cookie)).data.emails;
-    assert.ok(adminEmails.some(e => e.event_type === 'festival_sankranti'));
+    const festMailEntry = adminEmails.find(e => e.event_type === 'festival_sankranti');
+    assert.ok(festMailEntry);
+    const fullFestMail = (await call('emails/'+festMailEntry.id,'GET',null,adminLogin.cookie)).data.email;
+    assert.ok(fullFestMail.html.includes('/logo.png'));
+    assert.ok(fullFestMail.html.includes('/festivals/harvest.gif'));
     // Enriched admin console: platformStats, company drill-down, reset owner password
     const adminOverview = (await call('admin','GET',null,adminLogin.cookie)).data;
     assert.ok(adminOverview.platformStats.totalCompanies >= 2);

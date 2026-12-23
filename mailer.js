@@ -1,5 +1,8 @@
 const net = require('node:net');
 const tls = require('node:tls');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
 
 const COMPANY_DEFAULT_EMAIL = 'traderledgeradmin@gmail.com';
 
@@ -21,87 +24,87 @@ const fmtDate = (iso, locale = 'en-IN') => {
 };
 
 const FESTIVALS = [
-  { id: 'new_year', month: 1, day: 1,
+  { id: 'new_year', month: 1, day: 1, media: 'fireworks.gif',
     en: 'New Year', te: 'నూతన సంవత్సరం', hi: 'नव वर्ष',
     wishEn: 'Wishing you a prosperous and successful New Year filled with abundance and good harvests.',
     wishTe: 'మీకు మరియు మీ కుటుంబానికి సమృద్ధి, ఆరోగ్యం, మంచి పంటలతో కూడిన నూతన సంవత్సర శుభాకాంక్షలు.',
     wishHi: 'आपको और आपके परिवार को सुख, समृद्धि और अच्छी फसल से भरे नव वर्ष की हार्दिक शुभकामनाएँ।' },
-  { id: 'bhogi', month: 1, day: 13,
+  { id: 'bhogi', month: 1, day: 13, media: 'harvest.gif',
     en: 'Bhogi', te: 'భోగి', hi: 'भोगी',
     wishEn: 'Warm wishes on Bhogi! May the harvest bonfire bring warmth, joy, and new beginnings.',
     wishTe: 'భోగి పండుగ శుభాకాంక్షలు! భోగి మంటల వెలుగులతో మీ జీవితంలో ఆనందం, శుభారంభం కలగాలి.',
     wishHi: 'भोगी पर्व की हार्दिक शुभकामनाएँ! यह उत्सव आपके जीवन में नई ऊर्जा और खुशियाँ लाए।' },
-  { id: 'sankranti', month: 1, day: 14,
+  { id: 'sankranti', month: 1, day: 14, media: 'harvest.gif',
     en: 'Makar Sankranti / Pongal', te: 'మకర సంక్రాంతి', hi: 'मकर संक्रांति / पोंगल',
     wishEn: 'Happy Makar Sankranti & Pongal! Celebrating farmers and the bounty of the harvest season.',
     wishTe: 'రైతు సోదరులకు మరియు వ్యాపారులకు మకర సంక్రాంతి శుభాకాంక్షలు! మీ ఇంట ధాన్యలక్ష్మి సిరులు కురియాలని కోరుకుంటున్నాము.',
     wishHi: 'मकर संक्रांति और पोंगल की हार्दिक शुभकामनाएँ! अच्छी फसल और आपके घर में खुशहाली की कामना करते हैं।' },
-  { id: 'republic_day', month: 1, day: 26,
+  { id: 'republic_day', month: 1, day: 26, media: 'tricolor.gif',
     en: 'Republic Day', te: 'గణతంత్ర దినోత్సవం', hi: 'गणतंत्र दिवस',
     wishEn: 'Happy Republic Day! Saluting the farmers and people who build our nation every day.',
     wishTe: 'గణతంత్ర దినోత్సవ శుభాకాంక్షలు! దేశ ప్రగతికి మూలస్తంభమైన రైతులందరికీ వందనాలు.',
     wishHi: 'गणतंत्र दिवस की हार्दिक शुभकामनाएँ! देश की प्रगति में योगदान देने वाले सभी किसानों को नमन।' },
-  { id: 'shivaratri', datesByYear: { 2025: '02-26', 2026: '02-15', 2027: '03-06', 2028: '02-23' },
+  { id: 'shivaratri', datesByYear: { 2025: '02-26', 2026: '02-15', 2027: '03-06', 2028: '02-23' }, media: 'devotional.gif',
     en: 'Maha Shivaratri', te: 'మహా శివరాత్రి', hi: 'महाशिवरात्रि',
     wishEn: 'Wishing you peace, strength, and blessings on the auspicious occasion of Maha Shivaratri.',
     wishTe: 'మహా శివరాత్రి పర్వదిన శుభాకాంక్షలు! ఆ పరమేశ్వరుని ఆశీస్సులతో మీకు శాంతి, ఐశ్వర్యం కలగాలి.',
     wishHi: 'महाशिवरात्रि के पावन अवसर पर भगवान शिव की कृपा से आपको शांति और समृद्धि प्राप्त हो।' },
-  { id: 'holi', datesByYear: { 2025: '03-14', 2026: '03-04', 2027: '03-22', 2028: '03-11' },
+  { id: 'holi', datesByYear: { 2025: '03-14', 2026: '03-04', 2027: '03-22', 2028: '03-11' }, media: 'holi.gif',
     en: 'Holi', te: 'హోలీ', hi: 'होली',
     wishEn: 'Happy Holi! May your year be filled with vibrant colors of joy, harmony, and prosperity.',
     wishTe: 'హోలీ పండుగ శుభాకాంక్షలు! మీ జీవితం ఆనందం మరియు శ్రేయస్సు రంగులతో నిండిపోవాలని కోరుకుంటున్నాము.',
     wishHi: 'होली की हार्दिक शुभकामनाएँ! यह रंगों का त्योहार आपके जीवन में खुशियाँ और समृद्धि लाए।' },
-  { id: 'ugadi', datesByYear: { 2025: '03-30', 2026: '03-19', 2027: '04-07', 2028: '03-27' },
+  { id: 'ugadi', datesByYear: { 2025: '03-30', 2026: '03-19', 2027: '04-07', 2028: '03-27' }, media: 'devotional.gif',
     en: 'Ugadi / Gudi Padwa', te: 'ఉగాది', hi: 'उगादि / गुड़ी पड़वा',
     wishEn: 'Happy Ugadi & Gudi Padwa! Wishing you abundant harvests, health, and success in the new year.',
     wishTe: 'శ్రీ ఉగాది శుభాకాంక్షలు! ఈ కొత్త సంవత్సరం మీకు మంచి పంటలు, ఆరోగ్యం మరియు వ్యాపార అభివృద్ధిని అందించాలి.',
     wishHi: 'उगादि और गुड़ी पड़वा की हार्दिक शुभकामनाएँ! नव वर्ष आपके लिए उत्तम फसल और सफलता लाए।' },
-  { id: 'ram_navami', datesByYear: { 2025: '04-06', 2026: '03-27', 2027: '04-15', 2028: '04-03' },
+  { id: 'ram_navami', datesByYear: { 2025: '04-06', 2026: '03-27', 2027: '04-15', 2028: '04-03' }, media: 'devotional.gif',
     en: 'Sri Rama Navami', te: 'శ్రీ రామ నవమి', hi: 'श्री राम नवमी',
     wishEn: 'Warm greetings on Sri Rama Navami! May righteousness, peace, and prosperity guide your path.',
     wishTe: 'శ్రీ రామ నవమి శుభాకాంక్షలు! సీతారాముల అనుగ్రహంతో మీ కుటుంబంలో సుఖసంతోషాలు వెల్లివిరియాలి.',
     wishHi: 'श्री राम नवमी की हार्दिक शुभकामनाएँ! प्रभु श्री राम की कृपा से आपके जीवन में सुख-शांति बनी रहे।' },
-  { id: 'eid_fitr', datesByYear: { 2025: '03-31', 2026: '03-21', 2027: '03-10', 2028: '02-27' },
+  { id: 'eid_fitr', datesByYear: { 2025: '03-31', 2026: '03-21', 2027: '03-10', 2028: '02-27' }, media: 'crescent.gif',
     en: 'Eid-ul-Fitr', te: 'రంజాన్ (ఈద్-ఉల్-ఫితర్)', hi: 'ईद-उल-फ़ित्र',
     wishEn: 'Eid Mubarak! Wishing you and your family peace, happiness, and abundant blessings.',
     wishTe: 'రంజాన్ శుభాకాంక్షలు! మీకు మరియు మీ కుటుంబానికి శాంతి, సంతోషం మరియు అల్లాహ్ ఆశీస్సులు కలగాలి.',
     wishHi: 'ईद मुबारक! आपको और आपके परिवार को शांति, खुशियाँ और ढेर सारी बरकत मिले।' },
-  { id: 'independence_day', month: 8, day: 15,
+  { id: 'independence_day', month: 8, day: 15, media: 'tricolor.gif',
     en: 'Independence Day', te: 'స్వాతంత్ర్య దినోత్సవం', hi: 'स्वतंत्रता दिवस',
     wishEn: 'Happy Independence Day! Celebrating freedom, unity, and the hardworking spirit of India.',
     wishTe: 'స్వాతంత్ర్య దినోత్సవ శుభాకాంక్షలు! మన దేశ రైతుల మరియు ప్రజల ఐక్యతను గౌరవిద్దాం.',
     wishHi: 'स्वतंत्रता दिवस की हार्दिक शुभकामनाएँ! आइए भारत के किसानों और देश की एकता का सम्मान करें।' },
-  { id: 'raksha_bandhan', datesByYear: { 2025: '08-09', 2026: '08-28', 2027: '08-17', 2028: '08-05' },
+  { id: 'raksha_bandhan', datesByYear: { 2025: '08-09', 2026: '08-28', 2027: '08-17', 2028: '08-05' }, media: 'devotional.gif',
     en: 'Raksha Bandhan', te: 'రక్షా బంధన్', hi: 'रक्षाबंधन',
     wishEn: 'Happy Raksha Bandhan! Wishing joy, trust, and strong bonds to you and your loved ones.',
     wishTe: 'రక్షా బంధన్ శుభాకాంక్షలు! మీ కుటుంబంలో ఆప్యాయత, ఆనందం మరియు నమ్మకం ఎల్లప్పుడూ కొనసాగాలి.',
     wishHi: 'रक्षाबंधन की हार्दिक शुभकामनाएँ! आपके परिवार में स्नेह, विश्वास और खुशियाँ सदा बनी रहें।' },
-  { id: 'janmashtami', datesByYear: { 2025: '08-16', 2026: '09-04', 2027: '08-25', 2028: '08-12' },
+  { id: 'janmashtami', datesByYear: { 2025: '08-16', 2026: '09-04', 2027: '08-25', 2028: '08-12' }, media: 'devotional.gif',
     en: 'Sri Krishna Janmashtami', te: 'శ్రీ కృష్ణ జన్మాష్టమి', hi: 'श्री कृष्ण जन्माष्टमी',
     wishEn: 'Happy Janmashtami! May Lord Krishna bless your family and business with prosperity.',
     wishTe: 'శ్రీ కృష్ణ జన్మాష్టమి శుభాకాంక్షలు! ఆ గోపాలకృష్ణుని ఆశీస్సులతో మీకు అపారమైన శ్రేయస్సు కలగాలి.',
     wishHi: 'श्री कृष्ण जन्माष्टमी की हार्दिक शुभकामनाएँ! भगवान कृष्ण की कृपा से आपके परिवार और व्यापार में उन्नति हो।' },
-  { id: 'vinayaka_chavithi', datesByYear: { 2025: '08-27', 2026: '09-14', 2027: '09-04', 2028: '08-23' },
+  { id: 'vinayaka_chavithi', datesByYear: { 2025: '08-27', 2026: '09-14', 2027: '09-04', 2028: '08-23' }, media: 'devotional.gif',
     en: 'Vinayaka Chavithi / Ganesh Chaturthi', te: 'వినాయక చవితి', hi: 'गणेश चतुर्थी',
     wishEn: 'Happy Vinayaka Chavithi! May Lord Ganesha remove all obstacles and bring grand success.',
     wishTe: 'వినాయక చవితి శుభాకాంక్షలు! ఆ విఘ్నేశ్వరుని అనుగ్రహంతో మీ పనులన్నీ నిర్విఘ్నంగా పూర్తి కావాలి.',
     wishHi: 'गणेश चतुर्थी की हार्दिक शुभकामनाएँ! भगवान गणेश आपके सभी विघ्न दूर करें और सफलता प्रदान करें।' },
-  { id: 'dussehra', datesByYear: { 2025: '10-02', 2026: '10-20', 2027: '10-09', 2028: '09-28' },
+  { id: 'dussehra', datesByYear: { 2025: '10-02', 2026: '10-20', 2027: '10-09', 2028: '09-28' }, media: 'diyas.gif',
     en: 'Dussehra / Vijayadashami', te: 'దసరా / విజయదశమి', hi: 'दशहरा / विजयादशमी',
     wishEn: 'Happy Dussehra & Vijayadashami! Wishing victory, good health, and growth in everything you do.',
     wishTe: 'విజయదశమి శుభాకాంక్షలు! మీ ప్రతి ప్రయత్నంలో విజయం, ఆరోగ్యం మరియు అభివృద్ధి కలగాలని కోరుకుంటున్నాము.',
     wishHi: 'दशहरा और विजयादशमी की हार्दिक शुभकामनाएँ! आपके हर कार्य में विजय, स्वास्थ्य और उन्नति हो।' },
-  { id: 'diwali', datesByYear: { 2025: '10-20', 2026: '11-08', 2027: '10-29', 2028: '10-17' },
+  { id: 'diwali', datesByYear: { 2025: '10-20', 2026: '11-08', 2027: '10-29', 2028: '10-17' }, media: 'diyas.gif',
     en: 'Deepavali / Diwali', te: 'దీపావళి', hi: 'दीपावली / दिवाली',
     wishEn: 'Happy Deepavali! May the festival of lights brighten your home and bring prosperity to your trade.',
     wishTe: 'దీపావళి శుభాకాంక్షలు! ఈ వెలుగుల పండుగ మీ ఇంట ఆనందం మరియు వ్యాపారంలో అపార లాభాలను తీసుకురావాలి.',
     wishHi: 'दीपावली की हार्दिक शुभकामनाएँ! दीपों का यह पर्व आपके घर में उजियारा और व्यापार में समृद्धि लाए।' },
-  { id: 'kartika_purnima', datesByYear: { 2025: '11-05', 2026: '11-24', 2027: '11-14', 2028: '11-02' },
+  { id: 'kartika_purnima', datesByYear: { 2025: '11-05', 2026: '11-24', 2027: '11-14', 2028: '11-02' }, media: 'diyas.gif',
     en: 'Kartika Purnima', te: 'కార్తీక పౌర్ణమి', hi: 'कार्तिक पूर्णिमा',
     wishEn: 'Warm wishes on Kartika Purnima! May peace, light, and blessings shine upon you.',
     wishTe: 'కార్తీక పౌర్ణమి శుభాకాంక్షలు! కార్తీక దీపాల వెలుగులతో మీ జీవితంలో శాంతి మరియు శ్రేయస్సు కలగాలి.',
     wishHi: 'कार्तिक पूर्णिमा की हार्दिक शुभकामनाएँ! यह पावन दिन आपके जीवन में शांति और प्रकाश लाए।' },
-  { id: 'christmas', month: 12, day: 25,
+  { id: 'christmas', month: 12, day: 25, media: 'christmas.gif',
     en: 'Christmas', te: 'క్రిస్మస్', hi: 'क्रिसमस',
     wishEn: 'Merry Christmas! Wishing you warmth, peace, and joyful celebrations with family and friends.',
     wishTe: 'క్రిస్మస్ శుభాకాంక్షలు! మీకు మరియు మీ కుటుంబానికి శాంతి, సంతోషం మరియు ప్రేమతో కూడిన వేడుకలు జరగాలి.',
@@ -143,19 +146,67 @@ function sendSmtpEmail(config, { to, subject, html }) {
   const from = String(config.companyEmail || user || COMPANY_DEFAULT_EMAIL).trim();
   if (!user || !pass) return Promise.reject(Error('SMTP credentials are not configured.'));
 
-  const boundary = wrapBase64(Buffer.from(html, 'utf8').toString('base64'));
-  const mime = [
-    'From: ' + encodeMimeHeader('PaddyLedger') + ' <' + from + '>',
-    'To: ' + recipients.join(', '),
-    'Subject: ' + encodeMimeHeader(subject),
-    'Date: ' + new Date().toUTCString(),
-    'MIME-Version: 1.0',
-    'Content-Type: text/html; charset=UTF-8',
-    'Content-Transfer-Encoding: base64',
-    '',
-    boundary,
-    ''
-  ].join('\r\n');
+  let smtpHtml = String(html || '');
+  const inlineParts = [];
+  const pubDir = path.join(__dirname, 'public');
+  const logoPath = path.join(pubDir, 'logo.png');
+  if (smtpHtml.includes('src="/logo.png"') && fs.existsSync(logoPath)) {
+    smtpHtml = smtpHtml.replaceAll('src="/logo.png"', 'src="cid:paddy-logo"');
+    inlineParts.push({ cid: 'paddy-logo', type: 'image/png', name: 'logo.png', data: fs.readFileSync(logoPath) });
+  }
+  const festMatch = /src="\/festivals\/([a-z0-9_-]+\.gif)"/.exec(smtpHtml);
+  if (festMatch) {
+    const festPath = path.join(pubDir, 'festivals', festMatch[1]);
+    if (fs.existsSync(festPath)) {
+      smtpHtml = smtpHtml.replaceAll('src="/festivals/' + festMatch[1] + '"', 'src="cid:festival-media"');
+      inlineParts.push({ cid: 'festival-media', type: 'image/gif', name: festMatch[1], data: fs.readFileSync(festPath) });
+    }
+  }
+
+  let mime;
+  if (inlineParts.length) {
+    const boundary = 'paddy_' + crypto.randomBytes(12).toString('hex');
+    const chunks = [
+      'From: ' + encodeMimeHeader('PaddyLedger') + ' <' + from + '>',
+      'To: ' + recipients.join(', '),
+      'Subject: ' + encodeMimeHeader(subject),
+      'Date: ' + new Date().toUTCString(),
+      'MIME-Version: 1.0',
+      'Content-Type: multipart/related; boundary="' + boundary + '"',
+      '',
+      '--' + boundary,
+      'Content-Type: text/html; charset=UTF-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapBase64(Buffer.from(smtpHtml, 'utf8').toString('base64'))
+    ];
+    for (const part of inlineParts) {
+      chunks.push(
+        '--' + boundary,
+        'Content-Type: ' + part.type + '; name="' + part.name + '"',
+        'Content-Transfer-Encoding: base64',
+        'Content-ID: <' + part.cid + '>',
+        'Content-Disposition: inline; filename="' + part.name + '"',
+        '',
+        wrapBase64(part.data.toString('base64'))
+      );
+    }
+    chunks.push('--' + boundary + '--', '');
+    mime = chunks.join('\r\n');
+  } else {
+    mime = [
+      'From: ' + encodeMimeHeader('PaddyLedger') + ' <' + from + '>',
+      'To: ' + recipients.join(', '),
+      'Subject: ' + encodeMimeHeader(subject),
+      'Date: ' + new Date().toUTCString(),
+      'MIME-Version: 1.0',
+      'Content-Type: text/html; charset=UTF-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      wrapBase64(Buffer.from(smtpHtml, 'utf8').toString('base64')),
+      ''
+    ].join('\r\n');
+  }
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -251,7 +302,7 @@ function langRowsHtml(rows, lang) {
     }).join('') + '</table>';
 }
 
-function buildTrilingualEmail({ companyName, viewUrl, senderEmail, en, te, hi, rows = [] }) {
+function buildTrilingualEmail({ companyName, viewUrl, senderEmail, heroGif, heroAlt, en, te, hi, rows = [] }) {
   const from = senderEmail || COMPANY_DEFAULT_EMAIL;
   const section = (code, badge, data, accent) =>
     '<div id="lang-' + code + '" data-lang-card="' + code + '" style="background:#ffffff;border:1px solid #dfe6d8;border-top:4px solid ' + accent + ';border-radius:14px;padding:18px 20px;margin:14px 0">' +
@@ -264,12 +315,25 @@ function buildTrilingualEmail({ companyName, viewUrl, senderEmail, en, te, hi, r
   const pill = (href, code, label, bg, fg) =>
     '<a href="' + href + '" data-email-lang="' + code + '" style="display:inline-block;padding:8px 14px;margin:4px 6px 4px 0;border-radius:999px;background:' + bg + ';color:' + fg + ';text-decoration:none;font-size:13px;font-weight:700;border:1px solid #cfe0be">' + esc(label) + '</a>';
 
+  const heroHtml = heroGif
+    ? '<div style="margin:14px 0;border-radius:16px;overflow:hidden;border:1px solid #dfe6d8;background:#183e30">' +
+        '<img src="' + esc(heroGif) + '" alt="' + esc(heroAlt || en.title) + '" style="width:100%;display:block;height:auto">' +
+      '</div>'
+    : '';
+
   const html =
     '<div style="background:#f4f5f0;padding:24px 12px;font-family:Inter,Segoe UI,Arial,sans-serif;color:#20362b">' +
       '<div style="max-width:640px;margin:0 auto">' +
         '<div style="background:#183e30;color:#ffffff;border-radius:16px;padding:20px 22px">' +
-          '<div style="font-size:11px;letter-spacing:1.6px;text-transform:uppercase;color:#d8eb9c;font-weight:700">PaddyLedger · ' + esc(companyName || 'Automated Service') + '</div>' +
-          '<div style="font-size:21px;font-weight:700;margin-top:6px">' + esc(en.title) + '</div>' +
+          '<table style="width:100%;border-collapse:collapse"><tr>' +
+            '<td style="width:58px;vertical-align:top;padding-right:12px">' +
+              '<img src="/logo.png" alt="PaddyLedger" width="46" height="46" style="display:block;border-radius:12px;border:1px solid #d8eb9c55">' +
+            '</td>' +
+            '<td style="vertical-align:middle">' +
+              '<div style="font-size:11px;letter-spacing:1.6px;text-transform:uppercase;color:#d8eb9c;font-weight:700">PaddyLedger · ' + esc(companyName || 'Automated Service') + '</div>' +
+              '<div style="font-size:21px;font-weight:700;margin-top:4px">' + esc(en.title) + '</div>' +
+            '</td>' +
+          '</tr></table>' +
           '<div style="margin-top:12px">' +
             pill('#lang-en', 'en', 'English', '#d8eb9c', '#183e30') +
             pill('#lang-te', 'te', 'తెలుగు', '#ffffff', '#183e30') +
@@ -278,6 +342,7 @@ function buildTrilingualEmail({ companyName, viewUrl, senderEmail, en, te, hi, r
           '</div>' +
           (viewUrl ? '<div style="margin-top:10px"><a href="' + esc(viewUrl) + '" style="color:#d8eb9c;font-size:12px;font-weight:600;text-decoration:underline">Switch Language Online / ఆన్‌లైన్‌లో భాష మార్చండి / ऑनलाइन भाषा बदलें →</a></div>' : '') +
         '</div>' +
+        heroHtml +
         section('en', 'English', en, '#183e30') +
         section('te', 'తెలుగు (Telugu)', te, '#3d6f60') +
         section('hi', 'हिन्दी (Hindi)', hi, '#b88228') +
@@ -462,6 +527,8 @@ function welcomeEmail(companyName, ownerName, ownerEmail, viewUrl, senderEmail) 
 function festivalEmail(festival, companyName, viewUrl, senderEmail) {
   return buildTrilingualEmail({
     companyName, viewUrl, senderEmail,
+    heroGif: '/festivals/' + (festival.media || 'diyas.gif'),
+    heroAlt: festival.en + ' · ' + festival.te + ' · ' + festival.hi,
     en: { subject: 'Happy ' + festival.en + '!', title: 'Happy ' + festival.en + '!', message: festival.wishEn },
     te: { subject: festival.te + ' శుభాకాంక్షలు!', title: festival.te + ' శుభాకాంక్షలు!', message: festival.wishTe },
     hi: { subject: festival.hi + ' की शुभकामनाएँ!', title: festival.hi + ' की शुभकामनाएँ!', message: festival.wishHi },

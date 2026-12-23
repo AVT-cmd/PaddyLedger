@@ -1080,7 +1080,7 @@ if (!isVercel && process.env.DISABLE_AUTOMATION !== '1') {
 }
 const staticFiles = { '/': ['index.html','text/html'], '/admin': ['index.html','text/html'], '/i18n.js': ['i18n.js','text/javascript'],
   '/email-view.js': ['email-view.js','text/javascript'], '/app.js': ['app.js','text/javascript'],
-  '/style.css': ['style.css','text/css'], '/mark.svg': ['mark.svg','image/svg+xml'] };
+  '/style.css': ['style.css','text/css'], '/mark.svg': ['mark.svg','image/svg+xml'], '/logo.png': ['logo.png','image/png'] };
 async function handleRequest(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
@@ -1095,6 +1095,13 @@ async function handleRequest(req, res) {
       if (!row) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Email not found</h1>'); }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PaddyLedger Email</title><script src="/email-view.js" defer></script></head><body style="margin:0;background:#f4f5f0">' + row.html + '</body></html>');
+    }
+    const fm = /^\/festivals\/([a-z0-9_-]+\.gif)$/.exec(url.pathname);
+    if (fm && ['GET','HEAD'].includes(req.method)) {
+      const fPath = path.join(__dirname, 'public', 'festivals', fm[1]);
+      if (!fs.existsSync(fPath)) return json(res, 404, { error: 'Not found.' });
+      res.writeHead(200, { 'Content-Type': 'image/gif', 'Cache-Control': 'public, max-age=86400' });
+      return res.end(req.method === 'HEAD' ? undefined : fs.readFileSync(fPath));
     }
     const file = staticFiles[url.pathname];
     if (!file || !['GET','HEAD'].includes(req.method)) return json(res, 404, { error: 'Not found.' });
