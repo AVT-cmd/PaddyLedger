@@ -623,12 +623,11 @@ function purchaseForm(p) {
   const cashPercent = d.cashPercent ?? (s.cashPercent ?? 1);
   modal(t(p ? 'Edit purchase details' : 'New purchase'),
     '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
-    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-3">' +
+    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-4">' +
     field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160"') +
     field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160"') +
     field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
-    field(t('Farmer email (optional)'), 'farmerEmail', d.farmerEmail || '', 'email', 'maxlength="254" placeholder="' + esc(t('Optional')) + '"') +
-    '<div class="span-2">' + field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') + '</div>' +
+    field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') +
     '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist></div><div class="form-section"><h3>' + esc(t('Purchase details')) + '</h3><div class="form-grid cols-3">' +
