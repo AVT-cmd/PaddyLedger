@@ -255,6 +255,10 @@ dialog:not(.wide) .commit-grid{grid-template-columns:1fr}
 .auth-switch{margin-top:15px;font-size:13px;color:var(--muted)}
 .loading{padding:30px;color:var(--muted)}
 .notice{padding:12px 14px;background:#eef3e4;border:1px solid #dce6cf;border-radius:10px;color:#4d6447;margin-bottom:14px;font-size:13px}
+.pin-card{max-width:440px;padding:28px;margin-top:8px}
+.pin-badge{width:46px;height:46px;border-radius:13px;display:grid;place-items:center;margin-bottom:14px}
+.pin-badge .icon{width:24px;height:24px}
+.pin-input{letter-spacing:6px;font-weight:750;font-size:18px;text-align:center}
 .mobile-overlay{display:none}
 .head-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .lang-select{font-size:12px;font-weight:650;padding:6px 10px;min-height:36px;border-radius:10px;background:#f5f7f1;color:var(--forest);border:1px solid var(--line);cursor:pointer}

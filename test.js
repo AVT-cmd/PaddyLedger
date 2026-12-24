@@ -74,6 +74,24 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal(cashOnlyRow.marketFee,0); assert.equal(cashOnlyRow.cash,13000); assert.equal(cashOnlyRow.fees,13000);
     assert.equal((await call('settings','PUT',{name:'Farm A',bagWeight:65,marketFee:25,cashPercent:1,varieties:['Common','Grade A']},a.cookie)).status,200);
     assert.equal((await call('data','GET',null,a.cookie)).data.company.settings.marketFee,25);
+    // Owner-only Trader PIN for Settings & Management
+    assert.equal((await call('settings/pin','PUT',{pin:'1234'},employee.cookie)).status,403);
+    assert.equal((await call('settings/pin/verify','POST',{pin:'1234'},employee.cookie)).status,403);
+    assert.equal((await call('settings/pin/reset','POST',{accountPassword:'password123',pin:'1234'},employee.cookie)).status,403);
+    assert.equal((await call('data','GET',null,a.cookie)).data.company.hasSettingsPin,false);
+    assert.equal((await call('settings/pin','PUT',{pin:'1234'},a.cookie)).status,200);
+    const compWithPin = (await call('data','GET',null,a.cookie)).data.company;
+    assert.equal(compWithPin.hasSettingsPin,true);
+    assert.equal(compWithPin.settings.pinHash,undefined);
+    assert.equal((await call('settings','PUT',{name:'Farm A',bagWeight:65,marketFee:25,cashPercent:1,varieties:['Common','Grade A']},a.cookie)).status,200);
+    assert.equal((await call('data','GET',null,a.cookie)).data.company.hasSettingsPin,true);
+    assert.equal((await call('settings/pin/verify','POST',{pin:'9999'},a.cookie)).status,401);
+    assert.equal((await call('settings/pin/verify','POST',{pin:'1234'},a.cookie)).status,200);
+    assert.equal((await call('settings/pin','PUT',{currentPin:'1234',pin:'5678'},a.cookie)).status,200);
+    assert.equal((await call('settings/pin/verify','POST',{pin:'1234'},a.cookie)).status,401);
+    assert.equal((await call('settings/pin/verify','POST',{pin:'5678'},a.cookie)).status,200);
+    assert.equal((await call('settings/pin/reset','POST',{accountPassword:'password123',pin:'4321'},a.cookie)).status,200);
+    assert.equal((await call('settings/pin/verify','POST',{pin:'4321'},a.cookie)).status,200);
     const sale = await call('sales','POST',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
       variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2350,transport:500,requestKey:'sale-one',
       initialReceived:15000,method:'Bank Transfer'},employee.cookie);
@@ -230,14 +248,19 @@ test('Workspace screens render with sample records', () => {
     ];
   `,context);
   for (const lang of ['en','te','hi']) {
-    vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+');',context);
-    for (const page of ['Overview','Purchases','Farmers','Sales & Stock','Payments','Analytics','Team members','Settings','Subscription']) {
+    vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+'); S.settingsUnlocked=false; S.company.hasSettingsPin=true;',context);
+    for (const page of ['Overview','Purchases','Farmers','Sales & Stock','Payments','Analytics','Settings']) {
       vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
       assert.ok(elements['#app'].innerHTML.includes('PaddyLedger'),lang+':'+page);
       assert.ok(!elements['#app'].innerHTML.includes('undefined'),lang+':'+page);
     }
-    if (lang==='te') assert.ok(elements['#app'].innerHTML.includes('కొనుగోళ్లు'));
-    if (lang==='hi') assert.ok(elements['#app'].innerHTML.includes('खरीद'));
+    vm.runInContext('S.settingsUnlocked=true; S.page="Settings";',context);
+    for (const tab of ['Company','Team','Subscription']) {
+      vm.runInContext('S.settingsTab='+JSON.stringify(tab)+'; render();',context);
+      assert.ok(!elements['#app'].innerHTML.includes('undefined'),lang+':Settings:'+tab);
+    }
+    if (lang==='te') assert.ok(elements['#app'].innerHTML.includes('సెట్టింగ్స్'));
+    if (lang==='hi') assert.ok(elements['#app'].innerHTML.includes('सेटिंग्स'));
     vm.runInContext('purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]); notificationsModal(); adminEmailModal();',context);
     assert.ok(!elements['#modal-content'].innerHTML.includes('undefined'),lang+':modals');
   }

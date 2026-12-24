@@ -88,6 +88,10 @@ function password(v) {
   if (typeof v !== 'string' || v.length < 8 || v.length > 200) fail(400, 'Password must be 8–200 characters.');
   return v;
 }
+function pinCode(v) {
+  if (typeof v !== 'string' || !/^\d{4,6}$/.test(v.trim())) fail(400, 'Trader PIN must be 4–6 digits.');
+  return v.trim();
+}
 async function makeUser(companyId, name, mail, pass, role) {
   if (await db.get('SELECT id FROM users WHERE email=?', [mail])) fail(409, 'This email is already registered.');
   return db.insert('INSERT INTO users(company_id,name,email,password,role) VALUES(?,?,?,?,?)',
@@ -98,8 +102,9 @@ async function company(id) {
   const c = await db.get('SELECT * FROM companies WHERE id=?', [id]);
   if (!c) return null;
   const parsed = JSON.parse(c.settings);
-  const settings = { ...parsed, marketFee: parsed.marketFee ?? 23, cashPercent: parsed.cashPercent ?? 1 };
-  return { ...c, settings, active: !!c.active };
+  const { pinHash, ...rest } = parsed;
+  const settings = { ...rest, marketFee: rest.marketFee ?? 23, cashPercent: rest.cashPercent ?? 1 };
+  return { ...c, settings, hasSettingsPin: Boolean(pinHash), active: !!c.active };
 }
 function optStr(v, max = 160) {
   if (v === undefined || v === null) return '';
@@ -819,11 +824,52 @@ async function api(req, res, url) {
     owner(u);
     const b = await readBody(req);
     if (!Array.isArray(b.varieties) || b.varieties.length < 1 || b.varieties.length > 100) fail(400, 'Add at least one variety.');
+    const existingRow = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
+    const existingParsed = existingRow ? JSON.parse(existingRow.settings) : {};
     const settings = { bagWeight: num(b.bagWeight, 'Weight per bag', .01, 1000), marketFee: num(b.marketFee ?? 23, 'MF per bag', 0, 1e5),
       cashPercent: num(b.cashPercent, 'Cash cutting', 0, 100),
       varieties: [...new Set(b.varieties.map(x => str(x, 'Variety', 80)))] };
+    if (existingParsed.pinHash) settings.pinHash = existingParsed.pinHash;
     await db.run('UPDATE companies SET name=?,settings=? WHERE id=?', [str(b.name, 'Company name'), JSON.stringify(settings), c.id]);
     return json(res, 200, { ok: true });
+  }
+  if (route === '/api/settings/pin/verify' && method === 'POST') {
+    owner(u); throttle(req);
+    const b = await readBody(req);
+    const entered = pinCode(b.pin);
+    const row = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
+    const parsed = row ? JSON.parse(row.settings) : {};
+    if (!parsed.pinHash) fail(400, 'No Trader PIN is set yet.');
+    if (!verifyPassword(entered, parsed.pinHash)) fail(401, 'Incorrect Trader PIN.');
+    return json(res, 200, { ok: true });
+  }
+  if (route === '/api/settings/pin' && method === 'PUT') {
+    owner(u); throttle(req);
+    const b = await readBody(req);
+    const newPin = pinCode(b.pin);
+    const row = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
+    const parsed = row ? JSON.parse(row.settings) : {};
+    if (parsed.pinHash) {
+      const validCurrent = typeof b.currentPin === 'string' && /^\d{4,6}$/.test(b.currentPin.trim()) && verifyPassword(b.currentPin.trim(), parsed.pinHash);
+      const validPass = typeof b.accountPassword === 'string' && b.accountPassword.length <= 200 && verifyPassword(b.accountPassword, u.password);
+      if (!validCurrent && !validPass) fail(401, 'Incorrect current PIN or account password.');
+    }
+    parsed.pinHash = hashPassword(newPin);
+    await db.run('UPDATE companies SET settings=? WHERE id=?', [JSON.stringify(parsed), c.id]);
+    return json(res, 200, { ok: true, hasSettingsPin: true });
+  }
+  if (route === '/api/settings/pin/reset' && method === 'POST') {
+    owner(u); throttle(req);
+    const b = await readBody(req);
+    if (typeof b.accountPassword !== 'string' || b.accountPassword.length > 200 || !verifyPassword(b.accountPassword, u.password)) {
+      fail(401, 'Incorrect account password.');
+    }
+    const newPin = pinCode(b.pin);
+    const row = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
+    const parsed = row ? JSON.parse(row.settings) : {};
+    parsed.pinHash = hashPassword(newPin);
+    await db.run('UPDATE companies SET settings=? WHERE id=?', [JSON.stringify(parsed), c.id]);
+    return json(res, 200, { ok: true, hasSettingsPin: true });
   }
   if (route === '/api/team' && method === 'POST') {
     owner(u);

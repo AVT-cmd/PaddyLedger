@@ -46,6 +46,7 @@ const app = document.querySelector('#app'), dialog = document.querySelector('#mo
 const isAdminPortal = typeof location !== 'undefined' && location.pathname.startsWith('/admin');
 const S = {
   user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
+  settingsTab: 'Company', settingsUnlocked: false, pinResetMode: false,
   query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '', auth: 'login', hasAdmin: true, menu: false, admin: null
 };
 function langSelect() {
@@ -219,7 +220,7 @@ function brand() {
 }
 const navGroups = [
   ['Workspace', [['Overview', 'grid'], ['Purchases', 'receipt'], ['Farmers', 'book'], ['Sales & Stock', 'truck'], ['Payments', 'wallet'], ['Analytics', 'chart']]],
-  ['Management', [['Team members', 'users'], ['Settings', 'settings'], ['Subscription', 'card']]]
+  ['Management', [['Settings', 'settings']]]
 ];
 function navButton(name, ico) {
   return '<button class="nav-item ' + (S.page === name ? 'active' : '') + '" data-nav="' + esc(name) + '">' + icon(ico) + esc(t(name)) + '</button>';
@@ -228,8 +229,11 @@ function shell() {
   const groups = S.user.role === 'admin'
     ? [['Platform', [['Admin console', 'grid'], ['Traders', 'users'], ['Billing & plans', 'card'], ['Email automation', 'bell']]]]
     : navGroups;
-  const side = groups.map(([label, links]) => '<div class="nav-label">' + esc(t(label)) + '</div>' +
-    links.filter(([n]) => S.user.role !== 'employee' || !['Team members', 'Settings', 'Subscription'].includes(n)).map(([n, i]) => navButton(n, i)).join('')).join('');
+  const side = groups.map(([label, links]) => {
+    const visible = links.filter(([n]) => S.user.role !== 'employee' || !['Team members', 'Settings', 'Subscription'].includes(n));
+    if (!visible.length) return '';
+    return '<div class="nav-label">' + esc(t(label)) + '</div>' + visible.map(([n, i]) => navButton(n, i)).join('');
+  }).join('');
   const companyName = S.company?.name || t('Platform administration');
   return '<div class="shell"><div class="mobile-overlay ' + (S.menu ? 'open' : '') + '" data-action="menu"></div>' +
     '<aside class="sidebar ' + (S.menu ? 'open' : '') + '">' + brand() + side +
@@ -850,10 +854,9 @@ function teamPage() {
         '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
       '</td></tr>').join('') + '</tbody></table></div></section>';
 }
-function settingsPage() {
+function settingsCompanyPanel() {
   const s = S.company.settings;
-  return head(t('Company settings'), t('Set defaults for your purchase entries and market fees.')) +
-    '<form id="settings-form" class="panel form-panel"><div class="form-section"><h3>' + esc(t('Company details')) + '</h3><div class="form-grid">' +
+  return '<form id="settings-form" class="panel form-panel"><div class="form-section"><h3>' + esc(t('Company details')) + '</h3><div class="form-grid">' +
     field(t('Company name'), 'name', S.company.name, 'text', 'required maxlength="160"') +
     field(t('Default weight per bag (kg)'), 'bagWeight', s.bagWeight, 'number', 'required min="0.01" step="0.01"') +
     '</div></div><div class="form-section"><h3>' + esc(t('Market fee defaults')) + '</h3><div class="form-grid">' +
@@ -861,11 +864,24 @@ function settingsPage() {
     field(t('Cash cutting (%)'), 'cashPercent', s.cashPercent ?? 1, 'number', 'required min="0" max="100" step="0.01"') +
     '</div></div><div class="form-section"><h3>' + esc(t('Paddy varieties')) + '</h3><div class="field"><label for="varieties">' + esc(t('One variety per line')) + '</label>' +
     '<textarea name="varieties" id="varieties" required>' + esc(s.varieties.join('\n')) + '</textarea></div></div>' +
-    '<div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">' + esc(t('Save settings')) + '</button></div></form>';
+    '<div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">' + esc(t('Save settings')) + '</button></div></form>' +
+    '<form id="pin-change-form" class="panel form-panel" style="margin-top:16px"><div class="form-section"><h3>' + esc(t('Trader Settings PIN')) + '</h3><div class="form-grid cols-3">' +
+    field(t('Current PIN'), 'currentPin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input"') +
+    field(t('New PIN (4–6 digits)'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input"') +
+    field(t('Confirm PIN'), 'confirmPin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input"') +
+    '</div></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="secondary" type="submit">' + esc(t('Update PIN')) + '</button></div></form>';
 }
-function subscriptionPage() {
-  return head(t('Subscription'), t('Manage your company’s plan and renewal requests.')) +
-    '<section class="panel form-panel"><div class="eyebrow">' + esc(t('Current plan')) + '</div><h2>' + esc(S.company.plan) + '</h2>' +
+function settingsTeamPanel() {
+  return '<div class="section-line"><h2>' + esc(t('Team members')) + '</h2>' + btn(t('Add employee'), 'add-team', 'plus') + '</div>' +
+    '<section class="panel"><div class="table-wrap"><table><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
+    S.team.map(u => '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc(t(u.role)) +
+      '</td><td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
+      (u.role === 'employee' ? '<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) +
+        '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
+      '</td></tr>').join('') + '</tbody></table></div></section>';
+}
+function settingsSubscriptionPanel() {
+  return '<section class="panel form-panel"><div class="eyebrow">' + esc(t('Current plan')) + '</div><h2>' + esc(S.company.plan) + '</h2>' +
     '<p class="muted">' + esc(t('Access until {date}', { date: dateText(S.company.expires) })) + '</p><div class="form-section"><h3>' + esc(t('Available plans')) + '</h3>' +
     S.plans.map(p => '<div class="balance-box" style="margin:8px 0"><div><b>' + esc(p.name) + '</b><div class="small muted">' +
       esc(t('{months} month(s) · {price}', { months: p.months, price: p.price ? money(p.price) : t('Price set by administrator') })) + '</div></div>' +
@@ -874,6 +890,48 @@ function subscriptionPage() {
     '<div class="form-section"><h3>' + esc(t('Request history')) + '</h3>' + ((S.requests || []).map(r => '<div class="history-item"><b>' + esc(r.plan) +
       '</b> · ' + esc(t(r.resolved ? 'Resolved' : 'Pending')) + '<div class="muted small">' + esc(timeText(r.created_at)) + '</div></div>').join('') ||
       '<p class="muted small">' + esc(t('No requests yet.')) + '</p>') + '</div></section>';
+}
+function settingsPage() {
+  if (S.user?.role !== 'owner') {
+    return head(t('Settings'), t('Owner access required.')) +
+      '<section class="panel pin-card"><div class="pin-badge tone-rose">' + icon('shield') + '</div><h2>' + esc(t('Owner access required.')) + '</h2>' +
+      '<p class="muted" style="margin-top:8px">' + esc(t('Management settings are restricted to the company owner.')) + '</p></section>';
+  }
+  if (!S.settingsUnlocked) {
+    if (!S.company?.hasSettingsPin) {
+      return head(t('Settings & Management'), t('Protect company settings, team members and subscription with an owner-only Trader PIN.')) +
+        '<section class="panel pin-card"><div class="pin-badge tone-green">' + icon('shield') + '</div>' +
+        '<h2>' + esc(t('Set your Trader PIN')) + '</h2><p class="muted small" style="margin-top:6px">' + esc(t('Choose a 4–6 digit PIN only you know. Employees cannot access Settings.')) + '</p>' +
+        '<form id="pin-setup-form" style="margin-top:18px"><div class="form-grid" style="grid-template-columns:1fr">' +
+        field(t('Create PIN (4–6 digits)'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') +
+        field(t('Confirm PIN'), 'confirmPin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') +
+        '</div><div class="form-error" role="alert"></div><div class="form-actions" style="justify-content:stretch"><button class="primary" type="submit" style="width:100%">' + esc(t('Set PIN & open Settings')) + '</button></div></form></section>';
+    }
+    if (S.pinResetMode) {
+      return head(t('Settings & Management'), t('Reset your Trader PIN using your owner account password.')) +
+        '<section class="panel pin-card"><div class="pin-badge tone-gold">' + icon('shield') + '</div>' +
+        '<h2>' + esc(t('Reset Trader PIN')) + '</h2><p class="muted small" style="margin-top:6px">' + esc(t('Confirm your owner account password to set a new PIN.')) + '</p>' +
+        '<form id="pin-reset-form" style="margin-top:18px"><div class="form-grid" style="grid-template-columns:1fr">' +
+        field(t('Account password'), 'accountPassword', '', 'password', 'required maxlength="200" autocomplete="current-password"') +
+        field(t('New PIN (4–6 digits)'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') +
+        field(t('Confirm PIN'), 'confirmPin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') +
+        '</div><div class="form-error" role="alert"></div><div class="form-actions" style="justify-content:stretch"><button class="primary" type="submit" style="width:100%">' + esc(t('Reset PIN & unlock')) + '</button></div></form>' +
+        '<div style="margin-top:12px;text-align:center"><button type="button" class="link-btn" data-action="pin-back">' + esc(t('Back to PIN')) + '</button></div></section>';
+    }
+    return head(t('Settings & Management'), t('Enter your Trader PIN to access company settings, team members and subscription.')) +
+      '<section class="panel pin-card"><div class="pin-badge tone-gold">' + icon('shield') + '</div>' +
+      '<h2>' + esc(t('Trader PIN required')) + '</h2><p class="muted small" style="margin-top:6px">' + esc(t('This area is protected for the trader only.')) + '</p>' +
+      '<form id="pin-verify-form" style="margin-top:18px"><div class="form-grid" style="grid-template-columns:1fr">' +
+      field(t('Trader PIN'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input" placeholder="••••"') +
+      '</div><div class="form-error" role="alert"></div><div class="form-actions" style="justify-content:stretch"><button class="primary" type="submit" style="width:100%">' + esc(t('Unlock Settings')) + '</button></div></form>' +
+      '<div style="margin-top:12px;text-align:center"><button type="button" class="link-btn" data-action="pin-forgot">' + esc(t('Forgot PIN? Reset with password')) + '</button></div></section>';
+  }
+  const tabs = [['Company', 'Company & Fees'], ['Team', 'Team members'], ['Subscription', 'Subscription']];
+  const tabBar = '<div class="segments" style="margin-bottom:18px">' + tabs.map(([key, label]) =>
+    '<button type="button" data-action="settings-tab" data-value="' + key + '" class="' + (S.settingsTab === key ? 'selected' : '') + '">' + esc(t(label)) + '</button>').join('') + '</div>';
+  const body = S.settingsTab === 'Team' ? settingsTeamPanel() : S.settingsTab === 'Subscription' ? settingsSubscriptionPanel() : settingsCompanyPanel();
+  return head(t('Settings & Management'), t('Manage company defaults, team members, subscription and your Trader PIN.'),
+    btn(t('Lock Settings'), 'lock-settings', 'shield', 'secondary')) + tabBar + body;
 }
 function companyStatusBadge(status) {
   const cls = status === 'Suspended' || status === 'Expired' ? 'overdue' : status === 'Expiring soon' ? 'partial' : '';
@@ -1019,9 +1077,9 @@ function pageContent() {
     case 'Farmers': return farmersPage();
     case 'Sales & Stock': return salesPage();
     case 'Analytics': return analyticsPage();
-    case 'Team members': return teamPage();
+    case 'Team members': S.settingsTab = 'Team'; return settingsPage();
     case 'Settings': return settingsPage();
-    case 'Subscription': return subscriptionPage();
+    case 'Subscription': S.settingsTab = 'Subscription'; return settingsPage();
     case 'Admin console': return adminPage();
     case 'Traders': return adminTradersPage();
     case 'Billing & plans': return adminBillingPage();
@@ -1080,6 +1138,9 @@ function resetFilters() {
   Object.assign(S, { query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '' });
 }
 function nav(page) {
+  if (page === 'Team members') { S.settingsTab = 'Team'; page = 'Settings'; }
+  else if (page === 'Subscription') { S.settingsTab = 'Subscription'; page = 'Settings'; }
+  if (page !== 'Settings') { S.settingsUnlocked = false; S.pinResetMode = false; }
   S.page = page; S.menu = false; resetFilters(); render(); window.scrollTo(0, 0);
 }
 function resultsOnly() {
@@ -1241,10 +1302,15 @@ document.addEventListener('click', async e => {
         else render();
         break;
       }
+      case 'settings-tab': S.settingsTab = el.dataset.value; render(); break;
+      case 'lock-settings': S.settingsUnlocked = false; S.pinResetMode = false; render(); toast(t('Settings locked.')); break;
+      case 'pin-forgot': S.pinResetMode = true; render(); break;
+      case 'pin-back': S.pinResetMode = false; render(); break;
       case 'plan': planForm(); break;
       case 'auth': S.auth = el.dataset.value; render(); break;
       case 'logout':
         await api('logout', 'POST'); S.user = null; S.company = null; S.purchases = []; S.sales = []; S.auth = 'login'; S.menu = false;
+        S.settingsUnlocked = false; S.pinResetMode = false; S.settingsTab = 'Company';
         render(); break;
     }
   } catch (err) { toast(err.message); }
@@ -1380,6 +1446,21 @@ document.addEventListener('submit', async e => {
         await api('admin/email-settings', 'PUT', v); dialog.close(); await refresh(); render(); toast(t('Email settings saved.')); break;
       case 'plan-form':
         await api('admin/plans', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Plan saved.')); break;
+      case 'pin-setup-form':
+        if (v.pin !== v.confirmPin) throw Error(t('PINs do not match.'));
+        await api('settings/pin', 'PUT', { pin: v.pin });
+        S.settingsUnlocked = true; S.pinResetMode = false; await refresh(); render(); toast(t('Trader PIN saved.')); break;
+      case 'pin-verify-form':
+        await api('settings/pin/verify', 'POST', { pin: v.pin });
+        S.settingsUnlocked = true; S.pinResetMode = false; render(); toast(t('Settings unlocked.')); break;
+      case 'pin-reset-form':
+        if (v.pin !== v.confirmPin) throw Error(t('PINs do not match.'));
+        await api('settings/pin/reset', 'POST', { accountPassword: v.accountPassword, pin: v.pin });
+        S.settingsUnlocked = true; S.pinResetMode = false; await refresh(); render(); toast(t('Trader PIN saved.')); break;
+      case 'pin-change-form':
+        if (v.pin !== v.confirmPin) throw Error(t('PINs do not match.'));
+        await api('settings/pin', 'PUT', { currentPin: v.currentPin, pin: v.pin });
+        f.reset(); toast(t('Trader PIN saved.')); break;
     }
   } catch (err) {
     if (err.status === 409 && f.id === 'purchase-form' && f.dataset.id) {
