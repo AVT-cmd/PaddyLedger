@@ -641,19 +641,18 @@ function activeOperators() {
 }
 function operatorFields(prefix = 'op') {
   const list = activeOperators();
-  const hasEmployees = list.some(x => x.role === 'employee');
-  const defId = S.user?.role === 'employee' ? String(S.user.id) : (hasEmployees ? '' : String(S.user?.id || ''));
   const selId = prefix + '-actedBy', pinId = prefix + '-actorPin';
-  const opts = '<option value="" disabled' + (!defId ? ' selected' : '') + '>' + esc(t('Select employee')) + '</option>' +
+  const opts = '<option value="" disabled selected>' + esc(t('Select employee')) + '</option>' +
     list.map(u => {
       const tag = u.role === 'owner' ? ' (' + t('Owner') + ')' : (!u.hasPin && u.id !== S.user?.id ? ' (' + t('Not set') + ')' : '');
-      return '<option value="' + u.id + '" data-has-pin="' + (u.hasPin ? '1' : '0') + '"' + (String(u.id) === defId ? ' selected' : '') + '>' + esc(u.name + tag) + '</option>';
+      return '<option value="' + u.id + '" data-has-pin="' + (u.hasPin ? '1' : '0') + '">' + esc(u.name + tag) + '</option>';
     }).join('');
   return '<div class="operator-box">' +
     '<div class="field"><label for="' + selId + '">' + esc(t('Handled by')) + '<span class="req" aria-hidden="true">*</span></label>' +
     '<select id="' + selId + '" name="actedBy" required>' + opts + '</select></div>' +
     '<div class="field"><label for="' + pinId + '">' + esc(t('Employee PIN')) + '<span class="req op-pin-req" aria-hidden="true">*</span></label>' +
-    '<input id="' + pinId + '" name="actorPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input op-pin" placeholder="••••"></div>' +
+    '<input id="' + pinId + '" name="actorPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input op-pin" placeholder="••••" disabled></div>' +
+    '<div class="op-lock-hint">' + esc(t('Select an employee to unlock form fields.')) + '</div>' +
     '</div>';
 }
 function syncOperatorPin(form) {
@@ -661,12 +660,26 @@ function syncOperatorPin(form) {
   const sel = form.elements.actedBy;
   const pinInput = form.elements.actorPin;
   const id = Number(sel.value);
-  const member = activeOperators().find(x => x.id === id);
-  const needsPin = !member || Boolean(member.hasPin) || member.id !== S.user?.id;
-  pinInput.required = needsPin;
-  pinInput.placeholder = needsPin ? '••••' : t('Not set');
+  const locked = !id;
+  const member = locked ? null : activeOperators().find(x => x.id === id);
+  const needsPin = !locked && (!member || Boolean(member.hasPin) || member.id !== S.user?.id);
+  for (const el of Array.from(form.elements)) {
+    if (el === sel) { el.disabled = false; continue; }
+    if (el.getAttribute && el.getAttribute('data-action') === 'close') { el.disabled = false; continue; }
+    if (el === pinInput) {
+      el.disabled = locked;
+      el.required = needsPin;
+      el.placeholder = locked ? '••••' : (needsPin ? '••••' : t('Not set'));
+      continue;
+    }
+    el.disabled = locked;
+  }
+  if (form.classList) form.classList.toggle('form-locked', locked);
   const reqEl = form.querySelector ? form.querySelector('.op-pin-req') : null;
-  if (reqEl) reqEl.style.display = needsPin ? 'inline' : 'none';
+  if (reqEl) reqEl.style.display = (locked || needsPin) ? 'inline' : 'none';
+  const hintEl = form.querySelector ? form.querySelector('.op-lock-hint') : null;
+  if (hintEl) hintEl.style.display = locked ? 'block' : 'none';
+  if (!locked && form.id === 'purchase-form') updateCalc();
 }
 function purchaseForm(p) {
   const s = S.company.settings, d = p || {
@@ -707,18 +720,19 @@ function purchaseForm(p) {
     '</div><div class="purchase-side">' + operatorFields('purchase') + '<div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
     '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true, 'purchase-modal');
-  syncOperatorPin(document.querySelector('#purchase-form'));
   updateCalc();
+  syncOperatorPin(document.querySelector('#purchase-form'));
 }
 function formValues(form) { return Object.fromEntries(new FormData(form)); }
 function updateCalc() {
   const f = document.querySelector('#purchase-form'); if (!f) return;
   const mfEnabled = f.elements.feesApplicable.checked;
   const cashEnabled = f.elements.cashApplicable.checked;
+  const opLocked = Boolean(f.elements.actedBy && !Number(f.elements.actedBy.value));
   document.querySelector('#mf-field').style.display = mfEnabled ? 'inline-flex' : 'none';
   document.querySelector('#cash-field').style.display = cashEnabled ? 'inline-flex' : 'none';
-  f.elements.marketFeeRate.disabled = !mfEnabled;
-  f.elements.cashPercent.disabled = !cashEnabled;
+  f.elements.marketFeeRate.disabled = opLocked || !mfEnabled;
+  f.elements.cashPercent.disabled = opLocked || !cashEnabled;
   const { kg, gross, marketFee, cash, net, paid, balance } = purchaseCalcBalancePaise(f);
   const cCount = Number(f.elements.commitCount?.value || 0);
   let commitRow = '';
@@ -755,9 +769,9 @@ function paymentForm(p) {
       '<div class="history-item"><b>' + money(x.amount) + '</b> · ' + esc(t(x.method)) +
       '<div class="muted small">' + esc(timeText(x.paid_at)) + ' · ' + esc(x.userName) + '</div></div>').join('') :
       '<p class="muted small">' + esc(t('No payments recorded.')) + '</p>') + '</div>');
+  renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
   syncOperatorPin(document.querySelector('#payment-form'));
   syncOperatorPin(document.querySelector('#commit-form'));
-  renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
 }
 const fieldNames = {
   farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Remarks', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
