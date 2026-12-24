@@ -604,11 +604,17 @@ function analyticsPage() {
     btn(t('Clear'), 'clear-filters', '', 'ghost') + '</div></div><div id="analytics-results">' + analyticsResult() + '</div>';
 }
 function field(label, name, value = '', type = 'text', attrs = '') {
-  return '<div class="field"><label for="f-' + name + '">' + esc(label) + '</label><input id="f-' + name + '" name="' + name +
+  const req = /\brequired\b/i.test(attrs) ? '<span class="req" aria-hidden="true">*</span>' : '';
+  return '<div class="field"><label for="f-' + name + '">' + esc(label) + req + '</label><input id="f-' + name + '" name="' + name +
     '" type="' + type + '" value="' + esc(value) + '" ' + attrs + '></div>';
 }
-function selectField(label, name, values, current, translateOptions = false) {
-  return '<div class="field"><label for="f-' + name + '">' + esc(label) + '</label><select id="f-' + name + '" name="' + name + '">' +
+function selectField(label, name, values, current, translateOptions = false, opts = {}) {
+  const req = opts.required ? '<span class="req" aria-hidden="true">*</span>' : '';
+  const placeholderOpt = opts.placeholder
+    ? '<option value="" disabled' + (!current ? ' selected' : '') + '>' + esc(opts.placeholder) + '</option>'
+    : '';
+  return '<div class="field"><label for="f-' + name + '">' + esc(label) + req + '</label><select id="f-' + name + '" name="' + name + '"' + (opts.required ? ' required' : '') + '>' +
+    placeholderOpt +
     values.map(v => '<option value="' + esc(v) + '" ' + (v === current ? 'selected' : '') + '>' + esc(translateOptions ? t(v) : v) + '</option>').join('') + '</select></div>';
 }
 function modal(title, content, wide = false, extraClass = '') {
@@ -627,7 +633,7 @@ function formEnd(label) {
 function purchaseForm(p) {
   const s = S.company.settings, d = p || {
     farmer: '', location: '', phone: '', farmerEmail: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
-    variety: s.varieties[0], feesApplicable: true, marketFeeRate: s.marketFee ?? 23, cashApplicable: true, cashPercent: s.cashPercent ?? 1, purchaseAt: new Date()
+    variety: '', feesApplicable: true, marketFeeRate: s.marketFee ?? 23, cashApplicable: true, cashPercent: s.cashPercent ?? 1, purchaseAt: new Date()
   };
   const marketFeeRate = d.marketFeeRate ?? (s.marketFee ?? 23);
   const cashApplicable = d.cashApplicable ?? (d.cash > 0 || d.feesApplicable);
@@ -635,19 +641,19 @@ function purchaseForm(p) {
   modal(t(p ? 'Edit purchase details' : 'New purchase'),
     '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
     '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-4">' +
-    field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160"') +
-    field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160"') +
-    field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
-    field(t('Notes / moisture / vehicle'), 'notes', d.notes || '', 'text', 'maxlength="500"') +
+    field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160" placeholder="' + esc(t('Enter name')) + '"') +
+    field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160" placeholder="' + esc(t('Village / town')) + '"') +
+    field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30" placeholder="' + esc(t('Optional')) + '"') +
+    field(t('Remarks'), 'notes', d.notes || '', 'text', 'maxlength="500" placeholder="' + esc(t('Optional')) + '"') +
     '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist></div><div class="form-section"><h3>' + esc(t('Purchase details')) + '</h3><div class="form-grid cols-3">' +
-    field(t('Price / quintal (₹)'), 'price', d.price, 'number', 'required min="0.01" step="0.01"') +
-    selectField(t('Paddy variety'), 'variety', [...new Set([...s.varieties, d.variety])], d.variety) +
+    field(t('Price / quintal (₹)'), 'price', d.price, 'number', 'required min="0.01" step="0.01" placeholder="0.00"') +
+    selectField(t('Paddy variety'), 'variety', [...new Set([...s.varieties, ...(d.variety ? [d.variety] : [])])], d.variety, false, { placeholder: t('Select'), required: true }) +
     field(t('Purchase date & time'), 'purchaseAt', localInput(d.purchaseAt), 'datetime-local', 'required') +
-    field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1"') +
+    field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1" placeholder="0"') +
+    field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'min="0" step="0.001" placeholder="0"') +
     field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
-    field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'required min="0" step="0.001"') +
     '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees & cash cutting')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
     '<div class="fee-boxes">' +
     '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '> ' + esc(t('Market fees applicable')) + '</label>' +
@@ -656,11 +662,11 @@ function purchaseForm(p) {
     '<div id="cash-field">' + field(t('Cash cutting (%)'), 'cashPercent', cashPercent, 'number', 'min="0" max="100" step="0.01" required') + '</div></div>' +
     '</div></div>' +
     (!p ? '<div class="form-section"><h3>' + esc(t('Payment details')) + '</h3><div class="form-grid cols-4">' +
-      field(t('Paid now (₹)'), 'initialPaid', 0, 'number', 'min="0" step="0.01"') +
+      field(t('Paid now (₹)'), 'initialPaid', 0, 'number', 'min="0" step="0.01" placeholder="0.00"') +
       selectField(t('Method'), 'method', ['Cash', 'UPI', 'Bank Transfer', 'Other'], 'Cash', true) +
       field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local') +
       commitCountSelect(0) + '</div><div id="commit-rows"></div></div>' : '') +
-    '</div><div class="purchase-side"><div id="live-calc" class="calc"></div>' +
+    '</div><div class="purchase-side"><div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
     '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true, 'purchase-modal');
   updateCalc();
@@ -713,7 +719,7 @@ function paymentForm(p) {
   renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
 }
 const fieldNames = {
-  farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Notes', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
+  farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Remarks', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
   extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', cashApplicable: 'Cash cutting applicable',
   cashPercent: 'Cash cutting %', purchaseAt: 'Purchase date'
 };
@@ -740,7 +746,7 @@ function detailForm(p) {
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
   [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Purchase value'), money(p.gross)],
   [t('Market fees (MF)'), money(mfPaise)], [t('Cash cutting'), money(p.cash)], [t('Net payable'), money(p.net)],
-  [t('Paid'), money(p.paid)], [t('Outstanding'), money(p.due)], [t('Recorded by'), p.employee], ...(p.notes ? [[t('Notes'), p.notes]] : [])];
+  [t('Paid'), money(p.paid)], [t('Outstanding'), money(p.due)], [t('Recorded by'), p.employee], ...(p.notes ? [[t('Remarks'), p.notes]] : [])];
   modal(p.farmer + ' · #' + p.id, '<div class="detail-grid">' + entries.map(([k, v]) => '<div><small>' + esc(k) + '</small><b>' + esc(v) +
     '</b></div>').join('') + '</div>' + badge(p) +
     (p.commitments?.length ? '<div class="form-section"><h3>' + esc(t('Committed settlements')) + '</h3>' + commitChips(p) + '</div>' : '') +
@@ -1321,6 +1327,7 @@ document.addEventListener('submit', async e => {
         v.cashApplicable = f.elements.cashApplicable.checked;
         v.marketFeeRate = f.elements.marketFeeRate.value;
         v.cashPercent = f.elements.cashPercent.value;
+        if (v.extraKg === '') v.extraKg = '0';
         v.farmerEmail = (v.farmerEmail || '').trim();
         const original = S.purchases.find(p => p.id === Number(id));
         if (original) v.revision = original.revision;
