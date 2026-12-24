@@ -656,10 +656,10 @@ function purchaseForm(p) {
     field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
     '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees & cash cutting')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
     '<div class="fee-boxes">' +
-    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '> ' + esc(t('Market fees applicable')) + '</label>' +
-    '<div id="mf-field">' + field(t('MF per bag (₹)'), 'marketFeeRate', marketFeeRate, 'number', 'min="0" step="0.01" required') + '</div></div>' +
-    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="cashApplicable" ' + (cashApplicable ? 'checked' : '') + '> ' + esc(t('Cash cutting applicable')) + '</label>' +
-    '<div id="cash-field">' + field(t('Cash cutting (%)'), 'cashPercent', cashPercent, 'number', 'min="0" max="100" step="0.01" required') + '</div></div>' +
+    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '><span>' + esc(t('Market fees')) + '</span></label>' +
+    '<div id="mf-field" class="fee-inline"><input id="f-marketFeeRate" name="marketFeeRate" type="number" value="' + esc(marketFeeRate) + '" min="0" step="0.01" required aria-label="' + esc(t('MF per bag (₹)')) + '"><span class="fee-unit">₹/bag</span></div></div>' +
+    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="cashApplicable" ' + (cashApplicable ? 'checked' : '') + '><span>' + esc(t('Cash cutting')) + '</span></label>' +
+    '<div id="cash-field" class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('Cash cutting (%)')) + '"><span class="fee-unit">%</span></div></div>' +
     '</div></div>' +
     (!p ? '<div class="form-section"><h3>' + esc(t('Payment details')) + '</h3><div class="form-grid cols-4">' +
       field(t('Paid now (₹)'), 'initialPaid', 0, 'number', 'min="0" step="0.01" placeholder="0.00"') +
@@ -676,8 +676,8 @@ function updateCalc() {
   const f = document.querySelector('#purchase-form'); if (!f) return;
   const mfEnabled = f.elements.feesApplicable.checked;
   const cashEnabled = f.elements.cashApplicable.checked;
-  document.querySelector('#mf-field').style.display = mfEnabled ? 'block' : 'none';
-  document.querySelector('#cash-field').style.display = cashEnabled ? 'block' : 'none';
+  document.querySelector('#mf-field').style.display = mfEnabled ? 'inline-flex' : 'none';
+  document.querySelector('#cash-field').style.display = cashEnabled ? 'inline-flex' : 'none';
   f.elements.marketFeeRate.disabled = !mfEnabled;
   f.elements.cashPercent.disabled = !cashEnabled;
   const { kg, gross, marketFee, cash, net, paid, balance } = purchaseCalcBalancePaise(f);
