@@ -22,9 +22,10 @@ test('Company purchase, payments, edits and isolation', async () => {
       });
       child.on('exit', code => { clearTimeout(timer); reject(Error('Server exited '+code+': '+errors)); });
     });
-    async function call(route, method='GET', body, cookie) {
+    async function call(route, method='GET', body, cookie, ip) {
       const res = await fetch(base+'/api/'+route, { method, headers:{
-        ...(body ? {'Content-Type':'application/json'} : {}), ...(cookie ? {Cookie:cookie} : {})
+        ...(body ? {'Content-Type':'application/json'} : {}), ...(cookie ? {Cookie:cookie} : {}),
+        ...(ip ? {'x-forwarded-for':ip} : {})
       }, body:body ? JSON.stringify(body) : undefined, signal:AbortSignal.timeout(5000) });
       return { status:res.status, cookie:res.headers.get('set-cookie')?.split(';')[0], data:await res.json() };
     }
@@ -92,6 +93,26 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('settings/pin/verify','POST',{pin:'5678'},a.cookie)).status,200);
     assert.equal((await call('settings/pin/reset','POST',{accountPassword:'password123',pin:'4321'},a.cookie)).status,200);
     assert.equal((await call('settings/pin/verify','POST',{pin:'4321'},a.cookie)).status,200);
+    // Per-employee PIN selection & verification on purchases, payments, commitments, and edits
+    assert.equal((await call('team','POST',{name:'Suresh',email:'suresh@example.com',password:'password123',pin:'2468'},a.cookie)).status,201);
+    const teamList = (await call('data','GET',null,a.cookie)).data.team;
+    const suresh = teamList.find(t => t.email === 'suresh@example.com');
+    assert.ok(suresh); assert.equal(suresh.hasPin, true); assert.equal(suresh.pin_hash, undefined);
+    const baseOp = {farmer:'Kiran',location:'Tanuku',price:2100,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:false,cashApplicable:false};
+    assert.equal((await call('purchases','POST',{...baseOp,actedBy:suresh.id},a.cookie)).status,400);
+    assert.equal((await call('purchases','POST',{...baseOp,actedBy:suresh.id,actorPin:'9999'},a.cookie)).status,401);
+    const opCreated = await call('purchases','POST',{...baseOp,actedBy:suresh.id,actorPin:'2468'},a.cookie);
+    assert.equal(opCreated.status,201);
+    const opPurchase = (await call('data','GET',null,a.cookie)).data.purchases.find(x=>x.id===opCreated.data.id);
+    assert.equal(opPurchase.employee,'Suresh');
+    assert.equal((await call('purchases/'+opCreated.data.id+'/payments','POST',{amount:1000,requestKey:'op-pay',actedBy:suresh.id,actorPin:'1111'},a.cookie)).status,401);
+    assert.equal((await call('purchases/'+opCreated.data.id+'/payments','POST',{amount:1000,requestKey:'op-pay',actedBy:suresh.id,actorPin:'2468'},a.cookie)).status,201);
+    const opPaid = (await call('data','GET',null,a.cookie)).data.purchases.find(x=>x.id===opCreated.data.id);
+    assert.equal(opPaid.payments[0].userName,'Suresh');
+    assert.equal((await call('purchases/'+opCreated.data.id+'/commitment','PATCH',{commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:1000}],actedBy:suresh.id,actorPin:'2468'},a.cookie)).status,200);
+    assert.equal((await call('team/'+suresh.id,'PATCH',{pin:'1357'},a.cookie)).status,200);
+    assert.equal((await call('purchases/'+opCreated.data.id,'PATCH',{...baseOp,price:2150,actedBy:suresh.id,actorPin:'2468'},a.cookie)).status,401);
+    assert.equal((await call('purchases/'+opCreated.data.id,'PATCH',{...baseOp,price:2150,actedBy:suresh.id,actorPin:'1357'},a.cookie)).status,200);
     const sale = await call('sales','POST',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
       variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2350,transport:500,requestKey:'sale-one',
       initialReceived:15000,method:'Bank Transfer'},employee.cookie);
@@ -129,19 +150,19 @@ test('Company purchase, payments, edits and isolation', async () => {
     const i18nRes = await fetch(base+'/i18n.js', { signal:AbortSignal.timeout(5000) });
     assert.equal(i18nRes.status, 200);
     assert.equal((await call('meta','GET')).data.hasAdmin, false);
-    const adminSetup = await call('admin/setup','POST',{name:'Super Admin',email:'admin@example.com',password:'adminpass123'});
+    const adminSetup = await call('admin/setup','POST',{name:'Super Admin',email:'admin@example.com',password:'adminpass123'},null,'10.0.0.2');
     assert.equal(adminSetup.status, 201); assert.equal(adminSetup.data.code, undefined);
     assert.equal((await call('meta','GET')).data.hasAdmin, true);
-    assert.equal((await call('admin/setup','POST',{name:'Second',email:'admin2@example.com',password:'adminpass123'})).status, 409);
-    assert.equal((await call('login','POST',{email:'a@example.com',password:'newpassword123',portal:'admin'})).status, 403);
-    assert.equal((await call('recover','POST',{email:'a@example.com',password:'anotherpass123',portal:'admin'})).status, 403);
-    assert.equal((await call('login','POST',{email:'admin@example.com',password:'adminpass123',portal:'admin'})).status, 200);
-    assert.equal((await call('recover','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'})).status, 200);
-    assert.equal((await call('login','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'})).status, 200);
+    assert.equal((await call('admin/setup','POST',{name:'Second',email:'admin2@example.com',password:'adminpass123'},null,'10.0.0.2')).status, 409);
+    assert.equal((await call('login','POST',{email:'a@example.com',password:'newpassword123',portal:'admin'},null,'10.0.0.2')).status, 403);
+    assert.equal((await call('recover','POST',{email:'a@example.com',password:'anotherpass123',portal:'admin'},null,'10.0.0.2')).status, 403);
+    assert.equal((await call('login','POST',{email:'admin@example.com',password:'adminpass123',portal:'admin'},null,'10.0.0.2')).status, 200);
+    assert.equal((await call('recover','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'},null,'10.0.0.2')).status, 200);
+    assert.equal((await call('login','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'},null,'10.0.0.2')).status, 200);
     // Notifications flow: trader payment/commitment, admin signup/request, admin update & custom notice, mark read
-    const a2 = await call('login','POST',{email:'a@example.com',password:'newpassword123'});
+    const a2 = await call('login','POST',{email:'a@example.com',password:'newpassword123'},null,'10.0.0.2');
     assert.equal((await call('subscription/request','POST',{plan:'Monthly'},a2.cookie)).status, 201);
-    const adminLogin = await call('login','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'});
+    const adminLogin = await call('login','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'},null,'10.0.0.2');
     const adminData = (await call('admin','GET',null,adminLogin.cookie)).data;
     assert.ok(adminData.notifications.some(n => n.title === 'New company registered'));
     assert.ok(adminData.notifications.some(n => n.title === 'Subscription request'));
@@ -199,12 +220,12 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok(adminOverview.platformStats.totalPurchases >= 1);
     const enrichedA = adminOverview.companies.find(c => c.id === compA.id);
     assert.equal(enrichedA.ownerEmail, 'a@example.com');
-    assert.equal(enrichedA.purchaseCount, 3);
+    assert.equal(enrichedA.purchaseCount, 4);
     const compDetail = (await call('admin/companies/'+compA.id,'GET',null,adminLogin.cookie)).data;
-    assert.equal(compDetail.recentPurchases.length, 3);
-    assert.equal(compDetail.team.length, 2);
+    assert.equal(compDetail.recentPurchases.length, 4);
+    assert.equal(compDetail.team.length, 3);
     assert.equal((await call('admin/companies/'+compA.id+'/reset-owner-password','POST',{password:'ownerreset123'},adminLogin.cookie)).status, 200);
-    assert.equal((await call('login','POST',{email:'a@example.com',password:'ownerreset123'})).status, 200);
+    assert.equal((await call('login','POST',{email:'a@example.com',password:'ownerreset123'},null,'10.0.0.3')).status, 200);
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));

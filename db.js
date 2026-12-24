@@ -65,8 +65,10 @@ const PG_DDL = [
     email TEXT NOT NULL UNIQUE,
     password TEXT NOT NULL,
     role TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    pin_hash TEXT NOT NULL DEFAULT ''
   )`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash TEXT NOT NULL DEFAULT ''`,
   `CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id),
@@ -203,7 +205,7 @@ const SQLITE_DDL = `
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, company_id INTEGER REFERENCES companies(id),
     name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1, pin_hash TEXT NOT NULL DEFAULT ''
   );
   CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
@@ -370,6 +372,8 @@ function createSqliteAdapter() {
         sqliteDb.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
       if (!sqliteDb.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'commitments'))
         sqliteDb.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
+      if (!sqliteDb.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
+        sqliteDb.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
     },
     async get(sql, params = []) {
       return sqliteDb.prepare(sql).get(...params) || null;
@@ -460,6 +464,8 @@ function createBlobSqliteAdapter(blobClient, opts = {}) {
       conn.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
     if (!conn.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'commitments'))
       conn.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
+    if (!conn.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
+      conn.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
   }
 
   function openConn() {

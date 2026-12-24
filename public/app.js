@@ -634,6 +634,40 @@ function formEnd(label) {
   return '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
     '<button type="submit" class="primary">' + esc(label) + '</button></div></form>';
 }
+function activeOperators() {
+  const list = (S.team || []).filter(u => u.active);
+  if (list.length) return list;
+  return S.user ? [{ id: S.user.id, name: S.user.name, role: S.user.role, hasPin: Boolean(S.company?.hasSettingsPin && S.user.role === 'owner') }] : [];
+}
+function operatorFields(prefix = 'op') {
+  const list = activeOperators();
+  const hasEmployees = list.some(x => x.role === 'employee');
+  const defId = S.user?.role === 'employee' ? String(S.user.id) : (hasEmployees ? '' : String(S.user?.id || ''));
+  const selId = prefix + '-actedBy', pinId = prefix + '-actorPin';
+  const opts = '<option value="" disabled' + (!defId ? ' selected' : '') + '>' + esc(t('Select employee')) + '</option>' +
+    list.map(u => {
+      const tag = u.role === 'owner' ? ' (' + t('Owner') + ')' : (!u.hasPin && u.id !== S.user?.id ? ' (' + t('Not set') + ')' : '');
+      return '<option value="' + u.id + '" data-has-pin="' + (u.hasPin ? '1' : '0') + '"' + (String(u.id) === defId ? ' selected' : '') + '>' + esc(u.name + tag) + '</option>';
+    }).join('');
+  return '<div class="operator-box">' +
+    '<div class="field"><label for="' + selId + '">' + esc(t('Handled by')) + '<span class="req" aria-hidden="true">*</span></label>' +
+    '<select id="' + selId + '" name="actedBy" required>' + opts + '</select></div>' +
+    '<div class="field"><label for="' + pinId + '">' + esc(t('Employee PIN')) + '<span class="req op-pin-req" aria-hidden="true">*</span></label>' +
+    '<input id="' + pinId + '" name="actorPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input op-pin" placeholder="••••"></div>' +
+    '</div>';
+}
+function syncOperatorPin(form) {
+  if (!form || !form.elements || !form.elements.actedBy || !form.elements.actorPin) return;
+  const sel = form.elements.actedBy;
+  const pinInput = form.elements.actorPin;
+  const id = Number(sel.value);
+  const member = activeOperators().find(x => x.id === id);
+  const needsPin = !member || Boolean(member.hasPin) || member.id !== S.user?.id;
+  pinInput.required = needsPin;
+  pinInput.placeholder = needsPin ? '••••' : t('Not set');
+  const reqEl = form.querySelector ? form.querySelector('.op-pin-req') : null;
+  if (reqEl) reqEl.style.display = needsPin ? 'inline' : 'none';
+}
 function purchaseForm(p) {
   const s = S.company.settings, d = p || {
     farmer: '', location: '', phone: '', farmerEmail: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
@@ -670,9 +704,10 @@ function purchaseForm(p) {
       selectField(t('Method'), 'method', ['Cash', 'UPI', 'Bank Transfer', 'Other'], 'Cash', true) +
       field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local') +
       commitCountSelect(0) + '</div><div id="commit-rows"></div></div>' : '') +
-    '</div><div class="purchase-side"><div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
+    '</div><div class="purchase-side">' + operatorFields('purchase') + '<div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
     '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true, 'purchase-modal');
+  syncOperatorPin(document.querySelector('#purchase-form'));
   updateCalc();
 }
 function formValues(form) { return Object.fromEntries(new FormData(form)); }
@@ -709,17 +744,19 @@ function paymentForm(p) {
     '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + '</p><div class="calc"><div class="calc-row"><span>' + esc(t('Net payable')) + '</span><b>' +
     money(p.net) + '</b></div><div class="calc-row"><span>' + esc(t('Already paid')) + '</span><b>' + money(p.paid) +
     '</b></div><div class="calc-row total"><span>' + esc(t('Outstanding')) + '</span><b>' + money(p.due) + '</b></div></div>' +
-    (p.due > 0 ? '<form id="payment-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Record a payment')) + '</h3><div class="form-grid">' +
+    (p.due > 0 ? '<form id="payment-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Record a payment')) + '</h3>' + operatorFields('payment') + '<div class="form-grid" style="margin-top:10px">' +
       field(t('Amount paid (₹)'), 'amount', '', 'number', 'required min="0.01" max="' + p.due / 100 + '" step="0.01"') +
       field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local', 'required') +
       selectField(t('Payment method'), 'method', ['Cash', 'UPI', 'Bank Transfer', 'Other'], 'Cash', true) +
       field(t('Notes (optional)'), 'notes', '', 'text', 'maxlength="500"') + '</div></div>' + formEnd(t('Record payment')) : '') +
-    '<form id="commit-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Payment commitment')) + '</h3><div class="form-grid">' +
+    '<form id="commit-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Payment commitment')) + '</h3>' + operatorFields('commit') + '<div class="form-grid" style="margin-top:10px">' +
     commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div></div>' + formEnd(t('Save commitment')) +
     '<div class="form-section"><h3>' + esc(t('Payment history')) + '</h3>' + (p.payments.length ? p.payments.map(x =>
       '<div class="history-item"><b>' + money(x.amount) + '</b> · ' + esc(t(x.method)) +
       '<div class="muted small">' + esc(timeText(x.paid_at)) + ' · ' + esc(x.userName) + '</div></div>').join('') :
       '<p class="muted small">' + esc(t('No payments recorded.')) + '</p>') + '</div>');
+  syncOperatorPin(document.querySelector('#payment-form'));
+  syncOperatorPin(document.querySelector('#commit-form'));
   renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
 }
 const fieldNames = {
@@ -873,10 +910,12 @@ function settingsCompanyPanel() {
 }
 function settingsTeamPanel() {
   return '<div class="section-line"><h2>' + esc(t('Team members')) + '</h2>' + btn(t('Add employee'), 'add-team', 'plus') + '</div>' +
-    '<section class="panel"><div class="table-wrap"><table><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
+    '<section class="panel"><div class="table-wrap"><table><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('PIN')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
     S.team.map(u => '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc(t(u.role)) +
-      '</td><td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
-      (u.role === 'employee' ? '<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) +
+      '</td><td><span class="badge ' + (u.hasPin ? '' : 'partial') + '">' + esc(t(u.hasPin ? 'Set' : 'Not set')) + '</span></td>' +
+      '<td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
+      (u.role === 'employee' ? '<button class="link-btn" data-action="reset-team-pin" data-id="' + u.id + '">' + esc(t(u.hasPin ? 'Reset PIN' : 'Set PIN')) +
+        '</button> · <button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) +
         '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
       '</td></tr>').join('') + '</tbody></table></div></section>';
 }
@@ -1163,7 +1202,13 @@ function teamForm() {
   modal(t('Add employee'), '<form id="team-form"><div class="form-grid">' +
     field(t('Employee name'), 'name', '', 'text', 'required maxlength="160"') + field(t('Email address'), 'email', '', 'email', 'required') +
     field(t('Initial password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') +
+    field(t('Employee PIN (4–6 digits)'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') +
     '</div><p class="small muted" style="margin-top:10px">' + esc(t('Share the login securely with the employee.')) + '</p>' + formEnd(t('Create employee')));
+}
+function resetTeamPin(id) {
+  const u = S.team.find(x => x.id === id);
+  modal(t(u?.hasPin ? 'Reset employee PIN' : 'Set employee PIN'), '<p class="muted">' + esc(u?.name || '') + '</p><form id="reset-team-pin-form" data-id="' + id + '"><div class="form-grid" style="grid-template-columns:1fr">' +
+    field(t('New PIN (4–6 digits)'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') + '</div>' + formEnd(t('Save PIN')));
 }
 function resetTeam(id) {
   const u = S.team.find(x => x.id === id);
@@ -1256,6 +1301,7 @@ document.addEventListener('click', async e => {
       }
       case 'add-team': teamForm(); break;
       case 'reset-team': resetTeam(id); break;
+      case 'reset-team-pin': resetTeamPin(id); break;
       case 'toggle-team': {
         const u = S.team.find(x => x.id === id);
         await api('team/' + id, 'PATCH', { active: !u.active }); await refresh(); render(); toast(t('Employee access updated.')); break;
@@ -1320,6 +1366,7 @@ const filterMap = {
   'filter-farmer': 'farmer', 'filter-location': 'location', 'filter-employee': 'employee', 'filter-variety': 'variety'
 };
 document.addEventListener('input', e => {
+  if (e.target.name === 'actedBy') syncOperatorPin(e.target.form);
   if (e.target.closest('#purchase-form')) updateCalc();
   if (e.target.closest('#sale-form')) updateSaleCalc();
   if (e.target.id === 'search') { S.query = e.target.value; resultsOnly(); }
@@ -1354,6 +1401,7 @@ document.addEventListener('change', e => {
     S.from = e.target.value + '-01'; S.to = y + '-' + String(m).padStart(2, '0') + '-' + String(new Date(y, m, 0).getDate()).padStart(2, '0'); render();
   }
   if (filterMap[id]) { S[filterMap[id]] = e.target.value; resultsOnly(); }
+  if (e.target.name === 'actedBy') syncOperatorPin(e.target.form);
   if (e.target.closest('#purchase-form')) updateCalc();
 });
 document.addEventListener('submit', async e => {
@@ -1411,7 +1459,7 @@ document.addEventListener('submit', async e => {
         v.paidAt = iso(v.paidAt); f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;
         await api('purchases/' + f.dataset.id + '/payments', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Payment recorded.')); break;
       case 'commit-form':
-        await api('purchases/' + f.dataset.id + '/commitment', 'PATCH', { commitments: readCommitmentsFromForm(f) });
+        await api('purchases/' + f.dataset.id + '/commitment', 'PATCH', { commitments: readCommitmentsFromForm(f), actedBy: v.actedBy, actorPin: v.actorPin });
         dialog.close(); await refresh(); render(); toast(t('Payment commitment updated.')); break;
       case 'sale-form': {
         const id = f.dataset.id;
@@ -1430,6 +1478,8 @@ document.addEventListener('submit', async e => {
         await api('team', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Employee added.')); break;
       case 'reset-team-form':
         await api('team/' + f.dataset.id, 'PATCH', v); dialog.close(); toast(t('Password reset.')); break;
+      case 'reset-team-pin-form':
+        await api('team/' + f.dataset.id, 'PATCH', { pin: v.pin }); dialog.close(); await refresh(); render(); toast(t('Employee PIN updated.')); break;
       case 'settings-form':
         v.varieties = v.varieties.split('\n').map(x => x.trim()).filter(Boolean);
         await api('settings', 'PUT', v); await refresh(); render(); toast(t('Settings saved.')); break;

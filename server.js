@@ -92,10 +92,36 @@ function pinCode(v) {
   if (typeof v !== 'string' || !/^\d{4,6}$/.test(v.trim())) fail(400, 'Trader PIN must be 4–6 digits.');
   return v.trim();
 }
-async function makeUser(companyId, name, mail, pass, role) {
+async function makeUser(companyId, name, mail, pass, role, pin = '') {
   if (await db.get('SELECT id FROM users WHERE email=?', [mail])) fail(409, 'This email is already registered.');
-  return db.insert('INSERT INTO users(company_id,name,email,password,role) VALUES(?,?,?,?,?)',
-    [companyId, name, mail, hashPassword(pass), role]);
+  const pinHash = pin ? hashPassword(pinCode(pin)) : '';
+  return db.insert('INSERT INTO users(company_id,name,email,password,role,pin_hash) VALUES(?,?,?,?,?,?)',
+    [companyId, name, mail, hashPassword(pass), role, pinHash]);
+}
+async function resolveActor(req, cid, currentUser, body) {
+  const actorId = body && body.actedBy ? Number(body.actedBy) : currentUser.id;
+  if (!Number.isInteger(actorId) || actorId < 1) fail(400, 'Select an active employee.');
+  const actor = await db.get('SELECT * FROM users WHERE id=? AND company_id=? AND active=1', [actorId, cid]);
+  if (!actor) fail(400, 'Select an active employee.');
+  let expectedHash = actor.pin_hash || '';
+  if (!expectedHash && actor.role === 'owner') {
+    const row = await db.get('SELECT settings FROM companies WHERE id=?', [cid]);
+    try { expectedHash = JSON.parse(row?.settings || '{}').pinHash || ''; } catch {}
+  }
+  if (expectedHash) {
+    const rawPin = body?.actorPin;
+    if (rawPin === undefined || rawPin === null || !String(rawPin).trim()) {
+      fail(400, 'Enter PIN for ' + actor.name + '.');
+    }
+    const cleanPin = pinCode(String(rawPin));
+    if (!verifyPassword(cleanPin, expectedHash)) {
+      throttle(req);
+      fail(401, 'Incorrect PIN for ' + actor.name + '.');
+    }
+  } else if (actor.id !== currentUser.id) {
+    fail(400, actor.name + ' does not have a PIN set yet. Ask the owner to set it in Settings.');
+  }
+  return actor;
 }
 function publicUser(u) { return { id: u.id, companyId: u.company_id, name: u.name, email: u.email, role: u.role }; }
 async function company(id) {
@@ -804,7 +830,11 @@ async function api(req, res, url) {
     const purchases = await Promise.all(purchasesRaw.map(serializePurchase));
     const salesRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id]);
     const sales = await Promise.all(salesRaw.map(serializeSale));
-    const team = await db.all('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id', [c.id]);
+    const teamRows = await db.all('SELECT id,name,email,role,active,pin_hash FROM users WHERE company_id=? ORDER BY id', [c.id]);
+    const team = teamRows.map(({ pin_hash, ...rest }) => ({
+      ...rest,
+      hasPin: Boolean(pin_hash) || (rest.role === 'owner' && c.hasSettingsPin)
+    }));
     const requests = await db.all('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC', [c.id]);
     const notifications = await db.all('SELECT * FROM notifications WHERE company_id=? ORDER BY id DESC LIMIT 50', [c.id]);
     const emails = await db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30', [c.id]);
@@ -856,6 +886,7 @@ async function api(req, res, url) {
     }
     parsed.pinHash = hashPassword(newPin);
     await db.run('UPDATE companies SET settings=? WHERE id=?', [JSON.stringify(parsed), c.id]);
+    await db.run('UPDATE users SET pin_hash=? WHERE id=?', [parsed.pinHash, u.id]);
     return json(res, 200, { ok: true, hasSettingsPin: true });
   }
   if (route === '/api/settings/pin/reset' && method === 'POST') {
@@ -869,17 +900,24 @@ async function api(req, res, url) {
     const parsed = row ? JSON.parse(row.settings) : {};
     parsed.pinHash = hashPassword(newPin);
     await db.run('UPDATE companies SET settings=? WHERE id=?', [JSON.stringify(parsed), c.id]);
+    await db.run('UPDATE users SET pin_hash=? WHERE id=?', [parsed.pinHash, u.id]);
     return json(res, 200, { ok: true, hasSettingsPin: true });
   }
   if (route === '/api/team' && method === 'POST') {
     owner(u);
     const b = await readBody(req);
-    await makeUser(c.id, str(b.name, 'Employee name'), email(b.email), password(b.password), 'employee');
+    await makeUser(c.id, str(b.name, 'Employee name'), email(b.email), password(b.password), 'employee', b.pin || '');
     return json(res, 201, { ok: true });
   }
   const teamMatch = /^\/api\/team\/(\d+)$/.exec(route);
   if (teamMatch && method === 'PATCH') {
     owner(u); const b = await readBody(req);
+    if (b.pin !== undefined) {
+      const r = await db.run("UPDATE users SET pin_hash=? WHERE id=? AND company_id=? AND role='employee'",
+        [hashPassword(pinCode(String(b.pin))), Number(teamMatch[1]), c.id]);
+      if (!r.changes) fail(404, 'Employee not found.');
+      return json(res, 200, { ok: true });
+    }
     if (b.password) {
       const r = await db.run("UPDATE users SET password=? WHERE id=? AND company_id=? AND role='employee'",
         [hashPassword(password(b.password)), Number(teamMatch[1]), c.id]);
@@ -893,7 +931,9 @@ async function api(req, res, url) {
   }
   if (route === '/api/purchases' && method === 'POST') {
     if (Date.parse(c.expires) < Date.now()) fail(403, 'Subscription expired. Contact the platform administrator.');
-    const id = await addPurchase(c.id, u.id, await readBody(req));
+    const b = await readBody(req);
+    const actor = await resolveActor(req, c.id, u, b);
+    const id = await addPurchase(c.id, actor.id, b);
     return json(res, 201, { id });
   }
   const m = /^\/api\/purchases\/(\d+)(?:\/(payments|audit|commitment))?$/.exec(route);
@@ -904,28 +944,32 @@ async function api(req, res, url) {
       return json(res, 200, { audit: rows.map(x => ({ ...x, changes: JSON.parse(x.changes) })) });
     }
     if (sub === 'payments' && method === 'POST') {
-      await addPayment(id, u.id, await readBody(req)); return json(res, 201, { ok: true });
+      const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
+      await addPayment(id, actor.id, b); return json(res, 201, { ok: true });
     }
     if (sub === 'commitment' && method === 'PATCH') {
       const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
       const remainingDue = Math.max(0, JSON.parse(p.details).net - (await paid(id)));
       const { commitments, dueAt } = parseCommitments(b, remainingDue);
       await transaction(async () => {
         await db.run('UPDATE purchases SET due_at=?, commitments=? WHERE id=?', [dueAt, JSON.stringify(commitments), id]);
-        await audit(id, u.id, 'Updated commitment', { old: p.due_at, new: dueAt, count: commitments.length });
+        await audit(id, actor.id, 'Updated commitment', { old: p.due_at, new: dueAt, count: commitments.length });
         const farmer = JSON.parse(p.details).farmer;
-        await notify(c.id, 'reminder', 'Commitment updated', farmer + ' · ' + (commitments.length ? commitments.length + ' settlement(s) scheduled' : 'Commitment cleared') + ' by ' + u.name, 'purchase', id);
+        await notify(c.id, 'reminder', 'Commitment updated', farmer + ' · ' + (commitments.length ? commitments.length + ' settlement(s) scheduled' : 'Commitment cleared') + ' by ' + actor.name, 'purchase', id);
       });
       const fullCommit = await serializePurchase(await getPurchase(id, c.id));
       await dispatchEmail({
         companyId: c.id, eventType: 'commitment_updated',
-        recipients: await purchaseRecipients(c.id, fullCommit.farmerEmail, u.id),
-        build: (viewUrl, sender) => mailer.commitmentUpdatedEmail(fullCommit, u.name, c.name, viewUrl, sender)
+        recipients: await purchaseRecipients(c.id, fullCommit.farmerEmail, actor.id),
+        build: (viewUrl, sender) => mailer.commitmentUpdatedEmail(fullCommit, actor.name, c.name, viewUrl, sender)
       });
       return json(res, 200, { ok: true });
     }
     if (!sub && method === 'PATCH') {
       const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
       let changedList = [];
       await transaction(async () => {
         const current = await getPurchase(id, c.id);
@@ -936,14 +980,14 @@ async function api(req, res, url) {
         const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','cashApplicable','cashPercent','purchaseAt'];
         changedList = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
         await db.run('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
-        if (changedList.length) await audit(id, u.id, 'Edited purchase', changedList);
+        if (changedList.length) await audit(id, actor.id, 'Edited purchase', changedList);
       });
       if (changedList.length) {
         const fullUpdated = await serializePurchase(await getPurchase(id, c.id));
         await dispatchEmail({
           companyId: c.id, eventType: 'purchase_updated',
-          recipients: await purchaseRecipients(c.id, fullUpdated.farmerEmail, u.id),
-          build: (viewUrl, sender) => mailer.purchaseUpdatedEmail(fullUpdated, changedList, u.name, c.name, viewUrl, sender)
+          recipients: await purchaseRecipients(c.id, fullUpdated.farmerEmail, actor.id),
+          build: (viewUrl, sender) => mailer.purchaseUpdatedEmail(fullUpdated, changedList, actor.name, c.name, viewUrl, sender)
         });
       }
       return json(res, 200, { ok: true });
