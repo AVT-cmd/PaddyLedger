@@ -264,7 +264,12 @@ dialog:not(.wide) .commit-grid{grid-template-columns:1fr}
 .operator-box .field label{font-size:12px;color:#364b3c}
 .operator-box select{min-height:36px;height:36px;padding:6px 8px;font-size:13px;border-radius:8px}
 .op-pin{min-height:36px;height:36px;padding:6px 8px;font-size:15px;letter-spacing:4px;border-radius:8px}
+.op-pin-row{display:flex;gap:6px;align-items:center}
+.op-pin-row input{flex:1;min-width:0}
+.op-verify-btn{min-height:36px;height:36px;padding:0 12px;font-size:12.5px;border-radius:8px;flex:none}
 .op-lock-hint{grid-column:1/-1;font-size:12px;font-weight:600;color:#80571c;background:#fff6e2;border:1px solid #eed9a8;border-radius:8px;padding:6px 9px}
+.op-lock-hint.verified{color:#2f5c2c;background:#e8f4df;border-color:#c6dfa9}
+.op-lock-hint.err{color:#963e2b;background:#fbece6;border-color:#efc4b6}
 .form-locked .operator-box{border-color:var(--forest);box-shadow:0 0 0 2px #183e301a}
 .form-locked .purchase-main,.form-locked .form-grid,.form-locked #commit-rows{opacity:.52;transition:opacity .15s}
 input:disabled,select:disabled,textarea:disabled{cursor:not-allowed;background:#f3f5f0}

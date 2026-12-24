@@ -909,6 +909,11 @@ async function api(req, res, url) {
     await makeUser(c.id, str(b.name, 'Employee name'), email(b.email), password(b.password), 'employee', b.pin || '');
     return json(res, 201, { ok: true });
   }
+  if (route === '/api/team/verify-pin' && method === 'POST') {
+    const b = await readBody(req);
+    const actor = await resolveActor(req, c.id, u, b);
+    return json(res, 200, { ok: true, actor: { id: actor.id, name: actor.name } });
+  }
   const teamMatch = /^\/api\/team\/(\d+)$/.exec(route);
   if (teamMatch && method === 'PATCH') {
     owner(u); const b = await readBody(req);

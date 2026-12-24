@@ -99,6 +99,10 @@ test('Company purchase, payments, edits and isolation', async () => {
     const suresh = teamList.find(t => t.email === 'suresh@example.com');
     assert.ok(suresh); assert.equal(suresh.hasPin, true); assert.equal(suresh.pin_hash, undefined);
     const baseOp = {farmer:'Kiran',location:'Tanuku',price:2100,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:false,cashApplicable:false};
+    assert.equal((await call('team/verify-pin','POST',{actedBy:suresh.id},a.cookie)).status,400);
+    assert.equal((await call('team/verify-pin','POST',{actedBy:suresh.id,actorPin:'9999'},a.cookie)).status,401);
+    const verifiedOp = await call('team/verify-pin','POST',{actedBy:suresh.id,actorPin:'2468'},a.cookie);
+    assert.equal(verifiedOp.status,200); assert.equal(verifiedOp.data.actor.name,'Suresh');
     assert.equal((await call('purchases','POST',{...baseOp,actedBy:suresh.id},a.cookie)).status,400);
     assert.equal((await call('purchases','POST',{...baseOp,actedBy:suresh.id,actorPin:'9999'},a.cookie)).status,401);
     const opCreated = await call('purchases','POST',{...baseOp,actedBy:suresh.id,actorPin:'2468'},a.cookie);

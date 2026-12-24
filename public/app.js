@@ -651,8 +651,9 @@ function operatorFields(prefix = 'op') {
     '<div class="field"><label for="' + selId + '">' + esc(t('Handled by')) + '<span class="req" aria-hidden="true">*</span></label>' +
     '<select id="' + selId + '" name="actedBy" required>' + opts + '</select></div>' +
     '<div class="field"><label for="' + pinId + '">' + esc(t('Employee PIN')) + '<span class="req op-pin-req" aria-hidden="true">*</span></label>' +
-    '<input id="' + pinId + '" name="actorPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input op-pin" placeholder="••••" disabled></div>' +
-    '<div class="op-lock-hint">' + esc(t('Select an employee to unlock form fields.')) + '</div>' +
+    '<div class="op-pin-row"><input id="' + pinId + '" name="actorPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input op-pin" placeholder="••••" disabled>' +
+    '<button type="button" class="primary op-verify-btn" data-action="verify-operator" disabled>' + esc(t('Verify')) + '</button></div></div>' +
+    '<div class="op-lock-hint">' + esc(t('Select an employee and enter their PIN to unlock.')) + '</div>' +
     '</div>';
 }
 function syncOperatorPin(form) {
@@ -660,26 +661,73 @@ function syncOperatorPin(form) {
   const sel = form.elements.actedBy;
   const pinInput = form.elements.actorPin;
   const id = Number(sel.value);
-  const locked = !id;
-  const member = locked ? null : activeOperators().find(x => x.id === id);
-  const needsPin = !locked && (!member || Boolean(member.hasPin) || member.id !== S.user?.id);
+  const member = id ? activeOperators().find(x => x.id === id) : null;
+  const hasSelected = Boolean(member);
+  const needsPin = hasSelected && (Boolean(member.hasPin) || member.id !== S.user?.id);
+  const missingEmployeePin = hasSelected && !member.hasPin && member.id !== S.user?.id;
+  const isVerified = hasSelected && (!needsPin || form.dataset?.verifiedActor === String(id));
+  const formLocked = !isVerified;
+  const verifyBtn = form.querySelector ? form.querySelector('.op-verify-btn') : null;
   for (const el of Array.from(form.elements)) {
     if (el === sel) { el.disabled = false; continue; }
+    if (el === verifyBtn) continue;
     if (el.getAttribute && el.getAttribute('data-action') === 'close') { el.disabled = false; continue; }
     if (el === pinInput) {
-      el.disabled = locked;
-      el.required = needsPin;
-      el.placeholder = locked ? '••••' : (needsPin ? '••••' : t('Not set'));
+      el.disabled = !hasSelected || !needsPin || missingEmployeePin;
+      el.required = needsPin && !missingEmployeePin;
+      el.placeholder = missingEmployeePin ? t('Not set') : '••••';
       continue;
     }
-    el.disabled = locked;
+    el.disabled = formLocked;
   }
-  if (form.classList) form.classList.toggle('form-locked', locked);
+  if (verifyBtn) {
+    verifyBtn.disabled = !hasSelected || !needsPin || missingEmployeePin || isVerified;
+    verifyBtn.style.display = (hasSelected && (!needsPin || isVerified)) ? 'none' : 'inline-flex';
+  }
+  if (form.classList) form.classList.toggle('form-locked', formLocked);
   const reqEl = form.querySelector ? form.querySelector('.op-pin-req') : null;
-  if (reqEl) reqEl.style.display = (locked || needsPin) ? 'inline' : 'none';
+  if (reqEl) reqEl.style.display = (!hasSelected || needsPin) ? 'inline' : 'none';
   const hintEl = form.querySelector ? form.querySelector('.op-lock-hint') : null;
-  if (hintEl) hintEl.style.display = locked ? 'block' : 'none';
-  if (!locked && form.id === 'purchase-form') updateCalc();
+  if (hintEl) {
+    if (hintEl.classList) {
+      hintEl.classList.toggle('verified', isVerified);
+      hintEl.classList.toggle('err', missingEmployeePin);
+    }
+    hintEl.style.display = 'block';
+    hintEl.textContent = !hasSelected
+      ? t('Select an employee and enter their PIN to unlock.')
+      : missingEmployeePin
+        ? t('No PIN set for this employee. Set it in Settings → Team members.')
+        : isVerified
+          ? t('Verified: {name}', { name: member.name })
+          : t('Enter PIN and click Verify to unlock form fields.');
+  }
+  if (isVerified && form.id === 'purchase-form') updateCalc();
+}
+async function verifyOperator(form) {
+  if (!form || !form.elements || !form.elements.actedBy || !form.elements.actorPin) return;
+  const actedBy = form.elements.actedBy.value;
+  const actorPin = form.elements.actorPin.value.trim();
+  const hintEl = form.querySelector ? form.querySelector('.op-lock-hint') : null;
+  const verifyBtn = form.querySelector ? form.querySelector('.op-verify-btn') : null;
+  if (!actedBy) return;
+  if (verifyBtn) verifyBtn.disabled = true;
+  try {
+    await api('team/verify-pin', 'POST', { actedBy, actorPin });
+    form.dataset.verifiedActor = String(actedBy);
+    syncOperatorPin(form);
+  } catch (err) {
+    form.dataset.verifiedActor = '';
+    syncOperatorPin(form);
+    if (hintEl) {
+      if (hintEl.classList) { hintEl.classList.remove('verified'); hintEl.classList.add('err'); }
+      hintEl.textContent = err.message;
+    }
+    if (form.elements.actorPin && !form.elements.actorPin.disabled) {
+      form.elements.actorPin.focus();
+      form.elements.actorPin.select();
+    }
+  }
 }
 function purchaseForm(p) {
   const s = S.company.settings, d = p || {
@@ -728,7 +776,7 @@ function updateCalc() {
   const f = document.querySelector('#purchase-form'); if (!f) return;
   const mfEnabled = f.elements.feesApplicable.checked;
   const cashEnabled = f.elements.cashApplicable.checked;
-  const opLocked = Boolean(f.elements.actedBy && !Number(f.elements.actedBy.value));
+  const opLocked = Boolean(f.elements.actedBy && (f.classList ? f.classList.contains('form-locked') : !Number(f.elements.actedBy.value)));
   document.querySelector('#mf-field').style.display = mfEnabled ? 'inline-flex' : 'none';
   document.querySelector('#cash-field').style.display = cashEnabled ? 'inline-flex' : 'none';
   f.elements.marketFeeRate.disabled = opLocked || !mfEnabled;
@@ -1366,6 +1414,7 @@ document.addEventListener('click', async e => {
       case 'lock-settings': S.settingsUnlocked = false; S.pinResetMode = false; render(); toast(t('Settings locked.')); break;
       case 'pin-forgot': S.pinResetMode = true; render(); break;
       case 'pin-back': S.pinResetMode = false; render(); break;
+      case 'verify-operator': await verifyOperator(el.closest('form')); break;
       case 'plan': planForm(); break;
       case 'auth': S.auth = el.dataset.value; render(); break;
       case 'logout':
@@ -1380,10 +1429,19 @@ const filterMap = {
   'filter-farmer': 'farmer', 'filter-location': 'location', 'filter-employee': 'employee', 'filter-variety': 'variety'
 };
 document.addEventListener('input', e => {
-  if (e.target.name === 'actedBy') syncOperatorPin(e.target.form);
+  if (e.target.name === 'actorPin' && e.target.form && e.target.form.dataset?.verifiedActor) {
+    e.target.form.dataset.verifiedActor = '';
+    syncOperatorPin(e.target.form);
+  }
   if (e.target.closest('#purchase-form')) updateCalc();
   if (e.target.closest('#sale-form')) updateSaleCalc();
   if (e.target.id === 'search') { S.query = e.target.value; resultsOnly(); }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.name === 'actorPin' && e.target.form) {
+    e.preventDefault();
+    verifyOperator(e.target.form);
+  }
 });
 document.addEventListener('change', e => {
   const id = e.target.id;
@@ -1415,7 +1473,12 @@ document.addEventListener('change', e => {
     S.from = e.target.value + '-01'; S.to = y + '-' + String(m).padStart(2, '0') + '-' + String(new Date(y, m, 0).getDate()).padStart(2, '0'); render();
   }
   if (filterMap[id]) { S[filterMap[id]] = e.target.value; resultsOnly(); }
-  if (e.target.name === 'actedBy') syncOperatorPin(e.target.form);
+  if (e.target.name === 'actedBy' && e.target.form) {
+    e.target.form.dataset.verifiedActor = '';
+    if (e.target.form.elements.actorPin) e.target.form.elements.actorPin.value = '';
+    syncOperatorPin(e.target.form);
+    if (e.target.form.elements.actorPin && !e.target.form.elements.actorPin.disabled) e.target.form.elements.actorPin.focus();
+  }
   if (e.target.closest('#purchase-form')) updateCalc();
 });
 document.addEventListener('submit', async e => {
