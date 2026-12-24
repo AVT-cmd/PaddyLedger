@@ -318,11 +318,22 @@ function overview() {
   const rows = periodRows(); const label = t({ Day: 'today', Week: 'this week', Month: 'this month' }[S.period]);
   const segments = '<div class="segments">' + ['Day', 'Week', 'Month'].map((v, i) => '<button data-action="period" data-value="' + v +
     '" class="' + (S.period === v ? 'selected' : '') + '">' + esc(t(['Today', 'This week', 'This month'][i])) + '</button>').join('') + '</div>';
+  const uniqueFarmers = new Set(rows.map(p => p.farmer.toLowerCase() + '|' + p.location.toLowerCase())).size;
+  const totalBags = sum(rows, 'bags');
+  const totalExtraKg = Math.round(sum(rows, 'extraKg') * 1000) / 1000;
+  const extraBags = Math.round(rows.reduce((a, p) => a + (Number(p.extraKg || 0) / Number(p.bagWeight || S.company?.settings?.bagWeight || 65)), 0) * 100) / 100;
+  const extraText = totalExtraKg > 0 ? t('+{bags} extra bags · {kg} kg', { bags: count(extraBags), kg: count(totalExtraKg) }) : t('0 extra bags');
+  const splitCard = '<div class="stat stat-split">' +
+    '<div class="stat-half"><div class="stat-top"><span class="stat-label">' + esc(t('Farmers served')) + '</span><span class="stat-icon tone-gold">' + icon('users') +
+    '</span></div><div class="stat-value">' + esc(count(uniqueFarmers)) + '</div><div class="stat-foot">' + esc(t('Unique farmers {period}', { period: label })) + '</div></div>' +
+    '<div class="stat-half"><div class="stat-top"><span class="stat-label">' + esc(t('No. of bags')) + '</span><span class="stat-icon tone-green">' + icon('grain') +
+    '</span></div><div class="stat-value">' + esc(count(totalBags)) + '</div><div class="stat-foot"><span class="extra-pill">' + esc(extraText) + '</span></div></div>' +
+    '</div>';
   return head(t('Trading overview'), t('Your paddy buying activity at a glance.'), btn(t('New purchase'), 'new')) +
     '<div class="section-line"><h2>' + esc(t('Business snapshot')) + '</h2>' + segments + '</div><div class="stats">' +
     stat(t('Purchase value'), compact(sum(rows, 'gross')), t('{n} purchases {period}', { n: rows.length, period: label }), 'coins', 'green') +
-    stat(t('Paddy purchased'), t('{n} qtl', { n: count(sum(rows, 'quintals')) }), t('{n} bags {period}', { n: count(sum(rows, 'bags')), period: label }), 'grain', 'blue') +
-    stat(t('Farmers served'), count(new Set(rows.map(p => p.farmer.toLowerCase() + '|' + p.location.toLowerCase())).size), t('Unique farmers {period}', { period: label }), 'users', 'gold') +
+    stat(t('Paddy purchased'), t('{n} qtl', { n: count(sum(rows, 'quintals')) }), t('{n} bags {period}', { n: count(totalBags), period: label }), 'grain', 'blue') +
+    splitCard +
     stat(t('Outstanding dues'), compact(sum(rows, 'due')), t('{n} pending purchases', { n: rows.filter(p => p.due > 0).length }), 'wallet', 'rose') +
     '</div><div class="panels"><section class="panel"><div class="panel-head"><div><h2>' + esc(t('Purchase activity')) + '</h2><p>' + esc(t('Daily gross purchase value')) + '</p></div>' +
     '<select class="compact-select" id="chart-range" aria-label="' + esc(t('Chart range')) + '"><option value="7" ' + (S.chartDays === 7 ? 'selected' : '') +
