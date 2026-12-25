@@ -40,7 +40,7 @@ test('Company purchase, payments, edits and isolation', async () => {
       initialPaid:40000,paidAt:new Date().toISOString(),method:'Cash',
       commitments:[
         {dueAt:new Date(Date.now()+10*86400000).toISOString(),amount:10000},
-        {dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:6361.4}
+        {dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:6338.4}
       ]};
     const created = await call('purchases','POST',entry,employee.cookie);
     assert.equal(created.status,201);
@@ -49,19 +49,19 @@ test('Company purchase, payments, edits and isolation', async () => {
     const rows=(await call('data','GET',null,a.cookie)).data.purchases;
     assert.equal(rows.length,1);
     const p=rows[0];
-    assert.equal(p.totalKg,2630); assert.equal(p.gross,5786000); assert.equal(p.marketFee,92000);
-    assert.equal(p.cash,57860); assert.equal(p.fees,149860);
-    assert.equal(p.net,5636140); assert.equal(p.due,1636140); assert.equal(p.employee,'Buyer');
+    assert.equal(p.totalKg,2630); assert.equal(p.gross,5786000); assert.equal(p.marketFee,94300);
+    assert.equal(p.cash,57860); assert.equal(p.fees,152160);
+    assert.equal(p.net,5633840); assert.equal(p.due,1633840); assert.equal(p.employee,'Buyer');
     assert.equal(p.phone,'9848011223'); assert.equal(p.notes,'14% moisture');
     assert.equal(p.commitments.length,2);
-    assert.equal(p.commitments[0].amount,636140);
+    assert.equal(p.commitments[0].amount,633840);
     assert.equal(p.commitments[1].amount,1000000);
     assert.equal(p.dueAt,p.commitments[0].dueAt);
     assert.equal((await call('purchases/'+id+'/commitment','PATCH',{commitments:[{dueAt:new Date(Date.now()+86400000).toISOString(),amount:999999}]},employee.cookie)).status,400);
     assert.equal((await call('purchases/'+id+'/commitment','PATCH',{commitments:[
       {dueAt:new Date(Date.now()+3*86400000).toISOString(),amount:5000},
       {dueAt:new Date(Date.now()+7*86400000).toISOString(),amount:5000},
-      {dueAt:new Date(Date.now()+14*86400000).toISOString(),amount:6361.4}
+      {dueAt:new Date(Date.now()+14*86400000).toISOString(),amount:6338.4}
     ]},employee.cookie)).status,200);
     assert.equal((await call('data','GET',null,a.cookie)).data.purchases[0].commitments.length,3);
     // Independent Market fee (MF) and Cash cutting checkboxes + settings default update
@@ -329,9 +329,13 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal(pGpv.paid, 10000000);
     assert.equal(pGpv.due, 39500000);
 
-    // Extra KG's Limit for BAG setting (per company) & market fee calculation
-    assert.equal((await call('data', 'GET', null, b.cookie)).data.company.settings.extraKgFeeEnabled, false);
+    // Extra KG's Limit for BAG setting (enabled by default at 15 kg, per company) & market fee calculation
+    assert.equal((await call('data', 'GET', null, b.cookie)).data.company.settings.extraKgFeeEnabled, true);
     assert.equal((await call('data', 'GET', null, b.cookie)).data.company.settings.extraKgThreshold, 15);
+    assert.equal((await call('settings', 'PUT', {
+      name: 'Farm B', bagWeight: 65, marketFee: 23, cashPercent: 1,
+      extraKgFeeEnabled: false, extraKgThreshold: 15, varieties: ['Common', 'Grade A', 'Basmati']
+    }, b.cookie, '10.0.0.7')).status, 200);
     assert.equal((await call('settings', 'PUT', {
       name: 'Farm A', bagWeight: 65, marketFee: 23, cashPercent: 1,
       extraKgFeeEnabled: true, extraKgThreshold: 15, varieties: ['Common', 'Grade A']
@@ -436,14 +440,29 @@ test('Workspace screens render with sample records', () => {
     assert.ok(!elements['#modal-content'].innerHTML.includes('undefined'),lang+':modals');
   }
   vm.runInContext('S.lang=setLang("en"); purchaseForm();',context);
-  assert.ok(elements['#modal-content'].innerHTML.includes('CC on GPV'));
-  assert.ok(elements['#modal-content'].innerHTML.includes('Create Installment'));
-  assert.ok(!elements['#modal-content'].innerHTML.includes('f-coolingPeriodDays'));
-  assert.ok(!elements['#modal-content'].innerHTML.includes('Cooling period'));
+  const pfHtml=elements['#modal-content'].innerHTML;
+  assert.ok(pfHtml.includes('CC on GPV'));
+  assert.ok(pfHtml.includes('Create Installment'));
+  assert.ok(pfHtml.includes('Deductions'));
+  assert.ok(pfHtml.includes('deductions-row'));
+  assert.ok(pfHtml.includes('No. of bags'));
+  assert.ok(pfHtml.includes('Extra kgs'));
+  assert.ok(pfHtml.includes('inst-farmer-hint'));
+  assert.ok(!pfHtml.includes('f-coolingPeriodDays'));
+  assert.ok(!pfHtml.includes('Cooling period'));
+  const idx = name => pfHtml.indexOf('name="' + name + '"');
+  assert.ok(idx('variety') > 0 && idx('variety') < idx('purchaseAt') && idx('purchaseAt') < idx('bagWeight') && idx('bagWeight') < idx('price') && idx('price') < idx('bags') && idx('bags') < idx('extraKg'), 'Purchase details field order');
+  const instHtml=vm.runInContext('installmentCardHtml(1,{status:"",method:""});',context);
+  assert.ok(instHtml.includes('Date &amp; Time'));
+  assert.ok(instHtml.includes('dt-combined'));
+  assert.ok(instHtml.includes('Select status'));
+  assert.ok(!instHtml.includes('active-paid'));
+  assert.ok(!instHtml.includes('active-due'));
   vm.runInContext('S.settingsUnlocked=true; S.page="Settings"; S.settingsTab="Company"; render();',context);
   assert.ok(elements['#app'].innerHTML.includes("Extra KG&#39;s Limit for BAG"));
   assert.ok(elements['#app'].innerHTML.includes('Extra KG Threshold'));
   vm.runInContext('paymentForm(S.purchases[0]);',context);
+  assert.ok(elements['#modal-content'].innerHTML.includes('gpv-row'));
   assert.ok(elements['#modal-content'].innerHTML.includes('Gross Purchase Value (GPV)'));
   assert.ok(elements['#modal-content'].innerHTML.includes('Net payable'));
   assert.ok(elements['#modal-content'].innerHTML.includes('inst-summary-grid'));

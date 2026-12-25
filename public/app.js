@@ -504,21 +504,26 @@ function commitChips(p) {
   return '';
 }
 function purchaseCalcBalancePaise(f) {
-  const v = formValues(f);
+  const el = f.elements;
   const cfg = S.company?.settings || {};
-  const mfEnabled = f.elements.feesApplicable.checked;
-  const ccOnGpv = Boolean(f.elements.ccOnGpv ? f.elements.ccOnGpv.checked : f.elements.cashApplicable?.checked);
-  const bags = +v.bags || 0, extraKg = +v.extraKg || 0;
+  const mfEnabled = Boolean(el.feesApplicable?.checked);
+  const ccOnGpv = Boolean(el.ccOnGpv ? el.ccOnGpv.checked : el.cashApplicable?.checked);
+  const bags = +(el.bags?.value ?? 0) || 0, extraKg = +(el.extraKg?.value ?? 0) || 0;
+  const bagWeight = +(el.bagWeight?.value ?? 0) || 0, price = +(el.price?.value ?? 0) || 0;
+  const marketFeeRate = +(el.marketFeeRate?.value ?? 0) || 0, cashPercent = +(el.cashPercent?.value ?? 0) || 0;
   const extraFeeEnabled = Boolean(cfg.extraKgFeeEnabled);
   const extraThreshold = Number(cfg.extraKgThreshold ?? 15);
   const extraFeeBag = (extraFeeEnabled && extraThreshold > 0 && extraKg >= extraThreshold) ? 1 : 0;
   const feeBags = bags + extraFeeBag;
-  const kg = bags * (+v.bagWeight || 0) + extraKg, gross = Math.round(kg / 100 * (+v.price || 0) * 100);
-  const marketFee = mfEnabled ? Math.round(feeBags * (+v.marketFeeRate || 0) * 100) : 0;
-  const gpvCash = ccOnGpv ? Math.round(gross * (+v.cashPercent || 0) / 100) : 0;
+  const kg = bags * bagWeight + extraKg, gross = Math.round(kg / 100 * price * 100);
+  const marketFee = mfEnabled ? Math.round(feeBags * marketFeeRate * 100) : 0;
+  const gpvCash = ccOnGpv ? Math.round(gross * cashPercent / 100) : 0;
   const cash = gpvCash;
   const net = gross - marketFee - cash;
   return { bags, extraKg, extraFeeBag, feeBags, kg, gross, marketFee, gpvCash, ccOnGpv, cash, net, paid: 0, balance: Math.max(0, net) };
+}
+function farmerDetailsFilled(f) {
+  return Boolean(f?.elements?.farmer?.value?.trim() && f?.elements?.location?.value?.trim());
 }
 function card(p) {
   const amountLabel = t(p.overpaid ? 'Overpaid' : 'Outstanding');
@@ -811,8 +816,10 @@ async function verifyOperator(form) {
   }
 }
 function installmentCardHtml(idx, data = {}) {
-  const status = String(data.status || 'DUE').toUpperCase() === 'PAID' ? 'PAID' : 'DUE';
-  const method = data.method || 'Cash';
+  const rawStatus = String(data.status ?? '').trim().toUpperCase();
+  const status = rawStatus === 'PAID' ? 'PAID' : rawStatus === 'DUE' ? 'DUE' : '';
+  const isPaid = status === 'PAID', isDue = status === 'DUE';
+  const method = data.method || '';
   const ccPct = data.ccPercent ?? (S.company?.settings?.cashPercent ?? 1);
   const ccChecked = Boolean(data.ccApplicable);
   const dt = data.scheduledAt ? new Date(data.scheduledAt) : new Date();
@@ -820,31 +827,36 @@ function installmentCardHtml(idx, data = {}) {
   const ymd = dmyToYmd(dmy) || localInput(dt).slice(0, 10);
   const hm = data.hm || formatTime24(dt);
   const methods = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Other'];
-  return '<div class="inst-card ' + (status === 'PAID' ? 'inst-paid' : 'inst-due') + '" data-inst-card>' +
+  const dtLabelText = isPaid ? 'Paid On Date & Time' : isDue ? 'Due Date & Time' : 'Date & Time';
+  const cardCls = isPaid ? 'inst-paid' : isDue ? 'inst-due' : 'inst-unset';
+  const pillCls = isPaid ? '' : isDue ? 'partial' : 'unpaid';
+  const pillText = status || t('Select status');
+  return '<div class="inst-card ' + cardCls + '" data-inst-card>' +
     '<div class="inst-card-head">' +
       '<div class="inst-card-title"><span class="inst-title">' + esc(t('Installment #{n}', { n: idx })) + '</span>' +
-      '<span class="badge inst-status-pill ' + (status === 'PAID' ? '' : 'partial') + '">' + esc(t(status)) + '</span></div>' +
+      '<span class="badge inst-status-pill ' + pillCls + '">' + esc(status ? t(status) : pillText) + '</span></div>' +
       '<div class="inst-card-right"><span class="inst-mini-calc small muted"></span>' +
       '<button type="button" class="icon-btn inst-remove" data-action="remove-installment" aria-label="' + esc(t('Remove')) + '">' + icon('close') + '</button></div>' +
     '</div>' +
     '<div class="inst-grid">' +
       '<div class="field"><label>' + esc(t('Amount (₹)')) + '<span class="req" aria-hidden="true">*</span></label>' +
       '<input type="number" class="inst-amount" value="' + esc(data.amount ?? '') + '" min="0.01" step="0.01" placeholder="0.00" required></div>' +
-      '<div class="field"><label>' + esc(t('Payment method')) + '</label>' +
-      '<select class="inst-method">' + methods.map(m => '<option value="' + esc(m) + '"' + (m === method ? ' selected' : '') + '>' + esc(t(m)) + '</option>').join('') + '</select></div>' +
-      '<div class="field"><label>' + esc(t('Payment status')) + '</label>' +
+      '<div class="field"><label>' + esc(t('Payment method')) + '<span class="req" aria-hidden="true">*</span></label>' +
+      '<select class="inst-method" required><option value="" disabled' + (!method ? ' selected' : '') + '>' + esc(t('Select')) + '</option>' +
+      methods.map(m => '<option value="' + esc(m) + '"' + (m === method ? ' selected' : '') + '>' + esc(t(m)) + '</option>').join('') + '</select></div>' +
+      '<div class="field"><label>' + esc(t('Payment status')) + '<span class="req" aria-hidden="true">*</span></label>' +
       '<input type="hidden" class="inst-status" value="' + status + '">' +
       '<div class="status-toggle">' +
-        '<button type="button" data-inst-status="PAID" class="' + (status === 'PAID' ? 'active-paid' : '') + '">' + esc(t('PAID')) + '</button>' +
-        '<button type="button" data-inst-status="DUE" class="' + (status === 'DUE' ? 'active-due' : '') + '">' + esc(t('DUE')) + '</button>' +
+        '<button type="button" data-inst-status="PAID" class="' + (isPaid ? 'active-paid' : '') + '">' + esc(t('PAID')) + '</button>' +
+        '<button type="button" data-inst-status="DUE" class="' + (isDue ? 'active-due' : '') + '">' + esc(t('DUE')) + '</button>' +
       '</div></div>' +
-      '<div class="field"><label class="inst-dt-label">' + esc(t(status === 'PAID' ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span></label>' +
-      '<div class="dt-input-wrap">' +
-        '<input type="text" class="inst-date" value="' + esc(dmy) + '" placeholder="DD/MM/YYYY" maxlength="10" inputmode="numeric" required>' +
-        '<input type="date" class="inst-date-picker" value="' + esc(ymd) + '" tabindex="-1" aria-label="' + esc(t('Pick date')) + '">' +
+      '<div class="field inst-dt-field"><label class="inst-dt-label">' + esc(t(dtLabelText)) + '<span class="req" aria-hidden="true">*</span></label>' +
+      '<div class="dt-combined">' +
+        '<div class="dt-input-wrap"><input type="text" class="inst-date" value="' + esc(dmy) + '" placeholder="DD/MM/YYYY" maxlength="10" inputmode="numeric" required>' +
+        '<input type="date" class="inst-date-picker" value="' + esc(ymd) + '" tabindex="-1" aria-label="' + esc(t('Pick date')) + '"></div>' +
+        '<span class="dt-sep" aria-hidden="true">|</span>' +
+        '<input type="text" class="inst-time" value="' + esc(hm) + '" placeholder="HH:MM" maxlength="5" inputmode="numeric" aria-label="' + esc(t('Time (HH:MM)')) + '" required>' +
       '</div></div>' +
-      '<div class="field"><label>' + esc(t('Time (HH:MM)')) + '<span class="req" aria-hidden="true">*</span></label>' +
-      '<input type="text" class="inst-time" value="' + esc(hm) + '" placeholder="HH:MM" maxlength="5" inputmode="numeric" required></div>' +
       '<div class="field"><label>' + esc(t('CC')) + '</label>' +
       '<div class="inst-cc-box">' +
         '<label class="checkline inst-cc-label"><input type="checkbox" class="inst-cc" data-user-cc="' + (ccChecked ? '1' : '0') + '"' + (ccChecked ? ' checked' : '') + '><span>' + esc(t('CC')) + '</span></label>' +
@@ -864,22 +876,30 @@ function syncInstallmentsUI(form) {
   cards.forEach((card, i) => {
     const titleEl = card.querySelector('.inst-title');
     if (titleEl) titleEl.textContent = t('Installment #{n}', { n: i + 1 });
-    const status = (card.querySelector('.inst-status')?.value || 'DUE').toUpperCase();
-    const isPaid = status === 'PAID';
+    const rawStatus = (card.querySelector('.inst-status')?.value || '').trim().toUpperCase();
+    const isPaid = rawStatus === 'PAID', isDue = rawStatus === 'DUE';
     card.classList?.toggle('inst-paid', isPaid);
-    card.classList?.toggle('inst-due', !isPaid);
+    card.classList?.toggle('inst-due', isDue);
+    card.classList?.toggle('inst-unset', !isPaid && !isDue);
     const pill = card.querySelector('.inst-status-pill');
-    if (pill) { pill.textContent = t(status); pill.classList?.toggle('partial', !isPaid); }
+    if (pill) {
+      pill.textContent = rawStatus ? t(rawStatus) : t('Select status');
+      pill.classList?.toggle('partial', isDue);
+      pill.classList?.toggle('unpaid', !isPaid && !isDue);
+    }
     card.querySelectorAll('[data-inst-status]').forEach(b => {
       const sv = b.getAttribute('data-inst-status');
       b.classList?.toggle('active-paid', sv === 'PAID' && isPaid);
-      b.classList?.toggle('active-due', sv === 'DUE' && !isPaid);
+      b.classList?.toggle('active-due', sv === 'DUE' && isDue);
       b.disabled = opLocked;
     });
     const rmBtn = card.querySelector('.inst-remove');
     if (rmBtn) rmBtn.disabled = opLocked;
     const dtLabel = card.querySelector('.inst-dt-label');
-    if (dtLabel) dtLabel.innerHTML = esc(t(isPaid ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span>';
+    if (dtLabel) {
+      const lbl = isPaid ? 'Paid On Date & Time' : isDue ? 'Due Date & Time' : 'Date & Time';
+      dtLabel.innerHTML = esc(t(lbl)) + '<span class="req" aria-hidden="true">*</span>';
+    }
     const ccBox = card.querySelector('.inst-cc');
     const ccPctEl = card.querySelector('.inst-cc-pct');
     const ccNote = card.querySelector('.inst-cc-note');
@@ -905,7 +925,7 @@ function syncInstallmentsUI(form) {
     totalInstNet += netAmt;
     instCC += ccAmt;
     if (isPaid) { paidNet += netAmt; paidGross += amtPaise; paidCC += ccAmt; }
-    else dueNet += netAmt;
+    else if (isDue) dueNet += netAmt;
     const mini = card.querySelector('.inst-mini-calc');
     if (mini) {
       mini.textContent = amtPaise > 0
@@ -921,14 +941,17 @@ function readInstallmentsFromForm(form) {
     const seq = i + 1;
     const amount = Number(card.querySelector('.inst-amount')?.value);
     if (!Number.isFinite(amount) || amount <= 0) throw Error(t('Installment #{n}', { n: seq }) + ': ' + t('Amount (₹)'));
-    const status = (card.querySelector('.inst-status')?.value || 'DUE').toUpperCase();
+    const method = card.querySelector('.inst-method')?.value || '';
+    if (!method) throw Error(t('Installment #{n}', { n: seq }) + ': ' + t('Select Payment Method.'));
+    const status = (card.querySelector('.inst-status')?.value || '').trim().toUpperCase();
+    if (status !== 'PAID' && status !== 'DUE') throw Error(t('Installment #{n}', { n: seq }) + ': ' + t('Select Payment Status (PAID or DUE).'));
     const dmy = card.querySelector('.inst-date')?.value || '';
     const hm = card.querySelector('.inst-time')?.value || '';
-    const scheduledAt = parseDMYTimeToIso(dmy, hm, t('Installment #{n}', { n: seq }));
+    const dtLbl = status === 'PAID' ? t('Paid On Date & Time') : t('Due Date & Time');
+    const scheduledAt = parseDMYTimeToIso(dmy, hm, t('Installment #{n}', { n: seq }) + ' ' + dtLbl);
     const ccOnGpv = Boolean(form.elements.ccOnGpv?.checked);
     const ccApplicable = !ccOnGpv && Boolean(card.querySelector('.inst-cc')?.checked);
     const ccPercent = Number(card.querySelector('.inst-cc-pct')?.value ?? 1);
-    const method = card.querySelector('.inst-method')?.value || 'Cash';
     return { amount, method, status, scheduledAt, ccApplicable, ccPercent };
   });
 }
@@ -958,24 +981,22 @@ function purchaseForm(p) {
     '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist></div><div class="form-section"><h3>' + esc(t('Purchase details')) + '</h3><div class="form-grid cols-3">' +
-    field(t('Price / quintal (₹)'), 'price', d.price, 'number', 'required min="0.01" step="0.01" placeholder="0.00"') +
     selectField(t('Paddy variety'), 'variety', [...new Set([...s.varieties, ...(d.variety ? [d.variety] : [])])], d.variety, false, { placeholder: t('Select'), required: true }) +
     field(t('Purchase date & time'), 'purchaseAt', localInput(d.purchaseAt), 'datetime-local', 'required') +
-    field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1" placeholder="0"') +
-    field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'min="0" step="0.001" placeholder="0"') +
     field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
-    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees')) + '</h3><span class="muted small">' + esc(mfRuleNote) + '</span></div>' +
-    '<div class="fee-boxes">' +
-    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '><span>' + esc(t('Market fees')) + '</span></label>' +
-    '<div id="mf-field" class="fee-inline"><input id="f-marketFeeRate" name="marketFeeRate" type="number" value="' + esc(marketFeeRate) + '" min="0" step="0.01" required aria-label="' + esc(t('MF per bag (₹)')) + '"><span class="fee-unit">₹/bag</span></div></div>' +
-    '</div></div>' +
-    '<div class="form-section"><div class="cc-global-bar">' +
-      '<label class="checkline"><input type="checkbox" name="ccOnGpv" ' + (ccOnGpv ? 'checked' : '') + '><span>' + esc(t('CC on GPV')) + '</span></label>' +
-      '<div class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('CC (%)')) + '"><span class="fee-unit">%</span></div>' +
-      '<span id="cc-mode-hint" class="cc-mode-hint small"></span>' +
-    '</div></div>' +
+    field(t('Price / quintal (₹)'), 'price', d.price, 'number', 'required min="0.01" step="0.01" placeholder="0.00"') +
+    field(t('No. of bags'), 'bags', d.bags, 'number', 'required min="0" step="1" placeholder="0"') +
+    field(t('Extra kgs'), 'extraKg', d.extraKg, 'number', 'min="0" step="0.001" placeholder="0"') +
+    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Deductions')) + '</h3><span class="muted small">' + esc(mfRuleNote) + '</span></div>' +
+    '<div class="fee-boxes deductions-row">' +
+      '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '><span>' + esc(t('Market fees')) + '</span></label>' +
+      '<div id="mf-field" class="fee-inline"><input id="f-marketFeeRate" name="marketFeeRate" type="number" value="' + esc(marketFeeRate) + '" min="0" step="0.01" required aria-label="' + esc(t('MF per bag (₹)')) + '"><span class="fee-unit">₹/bag</span></div></div>' +
+      '<div class="fee-box"><label class="checkline"><input type="checkbox" name="ccOnGpv" ' + (ccOnGpv ? 'checked' : '') + '><span>' + esc(t('CC on GPV')) + '</span></label>' +
+      '<div id="cc-gpv-field" class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('CC (%)')) + '"><span class="fee-unit">%</span></div></div>' +
+    '</div><div id="cc-mode-hint" class="cc-mode-hint small" style="margin-top:7px;display:inline-block"></div></div>' +
     (!p ? '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + '</h3>' +
       '<button type="button" class="secondary inst-add-btn" data-action="add-installment">' + icon('plus') + esc(t('Create Installment')) + '</button></div>' +
+      '<p id="inst-farmer-hint" class="inst-farmer-hint small" style="display:none">' + esc(t('Fill required Farmer details (Farmer name & Location) before creating installments.')) + '</p>' +
       '<p id="inst-empty" class="small muted" style="margin:6px 0 0">' + esc(t('No installments added yet. Click + Create Installment to record Paid or Due payments.')) + '</p>' +
       '<div id="installments-list" class="inst-list"></div></div>' : editInstSummary) +
     '</div><div class="purchase-side">' + operatorFields('purchase') + '<div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
@@ -1001,8 +1022,11 @@ function updateCalc() {
       : t('Individual CC applies per installment.');
     hint.classList?.toggle('active', ccOnGpv);
   }
+  const farmerReady = farmerDetailsFilled(f);
   const addBtn = f.querySelector ? f.querySelector('[data-action="add-installment"]') : null;
-  if (addBtn) addBtn.disabled = opLocked;
+  if (addBtn) addBtn.disabled = opLocked || !farmerReady;
+  const farmerHint = f.querySelector ? f.querySelector('#inst-farmer-hint') : null;
+  if (farmerHint) farmerHint.style.display = (!opLocked && !farmerReady) ? 'block' : 'none';
   const instStats = syncInstallmentsUI(f);
   const editId = Number(f.dataset?.id || 0);
   const editPurchase = editId ? S.purchases.find(x => x.id === editId) : null;
@@ -1025,7 +1049,7 @@ function updateCalc() {
     (mfEnabled && extraFeeBag > 0 ? '<div class="calc-row calc-info"><span>' + esc(t('Additional fee bag')) + '</span><b>' + esc(t('+1 ({n} fee bags)', { n: count(feeBags) })) + '</b></div>' : '') +
     '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
     esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' +
-    '<div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(gross) + '</b></div>' +
+    '<div class="calc-row gpv-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(gross) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(mfLabel) + '</span><b>' + money(marketFee) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(ccLabel) + '</span><b>' + money(totalCC) + '</b></div>' +
     '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(net) + '</b></div>' +
@@ -1034,14 +1058,14 @@ function updateCalc() {
     rowsHtml += '<div class="calc-row"><span>' + esc(t('Scheduled due')) + '</span><b>' + money(instStats.dueNet) + '</b></div>';
   }
   rowsHtml += '<div class="calc-row"><span>' + esc(t('Outstanding due')) + '</span><b>' + money(dueNet) + '</b></div>';
-  if (!editPurchase && instStats.count > 0) {
-    if (instStats.totalInstGross > gross) {
+  if (!editPurchase) {
+    const unallocated = Math.max(0, net - instStats.totalInstNet);
+    if (instStats.count > 0 && instStats.totalInstGross > gross) {
       rowsHtml += '<div class="calc-row calc-warn"><span>' + esc(t('Exceeds GPV')) + '</span><b>' + money(instStats.totalInstGross - gross) + '</b></div>';
-    } else if (instStats.totalInstNet > net) {
+    } else if (instStats.count > 0 && instStats.totalInstNet > net) {
       rowsHtml += '<div class="calc-row calc-warn"><span>' + esc(t('Exceeds Net payable')) + '</span><b>' + money(instStats.totalInstNet - net) + '</b></div>';
-    } else if (net - instStats.totalInstNet > 0) {
-      rowsHtml += '<div class="calc-row calc-muted"><span>' + esc(t('Unallocated')) + '</span><b>' + money(net - instStats.totalInstNet) + '</b></div>';
     }
+    rowsHtml += '<div class="calc-row ' + (unallocated === 0 && gross > 0 ? 'calc-info' : 'calc-muted') + '"><span>' + esc(t('Unallocated')) + '</span><b>' + money(unallocated) + '</b></div>';
   }
   const calcEl = document.querySelector('#live-calc');
   if (calcEl) calcEl.innerHTML = rowsHtml;
@@ -1052,15 +1076,15 @@ function syncSingleInstallmentForm(form) {
   if (!p) return;
   const opLocked = Boolean(form.elements.actedBy && (form.classList ? form.classList.contains('form-locked') : !Number(form.elements.actedBy.value)));
   const statusEl = form.elements.status;
-  const status = statusEl ? String(statusEl.value || 'DUE').toUpperCase() : 'PAID';
-  const isPaid = status === 'PAID';
+  const rawStatus = statusEl ? String(statusEl.value || '').trim().toUpperCase() : 'PAID';
+  const isPaid = rawStatus === 'PAID', isDue = rawStatus === 'DUE';
   const dtLabel = form.querySelector ? form.querySelector('.inst-dt-label') : null;
-  if (dtLabel) dtLabel.innerHTML = esc(t(isPaid ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span>';
+  if (dtLabel) dtLabel.innerHTML = esc(t(isPaid ? 'Paid On Date & Time' : isDue ? 'Due Date & Time' : 'Date & Time')) + '<span class="req" aria-hidden="true">*</span>';
   if (form.querySelectorAll) {
     form.querySelectorAll('[data-single-status]').forEach(b => {
       const sv = b.getAttribute('data-single-status');
       b.classList?.toggle('active-paid', sv === 'PAID' && isPaid);
-      b.classList?.toggle('active-due', sv === 'DUE' && !isPaid);
+      b.classList?.toggle('active-due', sv === 'DUE' && isDue);
       b.disabled = opLocked;
     });
   }
@@ -1086,29 +1110,35 @@ function syncSingleInstallmentForm(form) {
 }
 function singleInstallmentFields(p, opts = {}) {
   const isPayOnly = Boolean(opts.payOnly);
-  const status = isPayOnly ? 'PAID' : (opts.status || 'DUE');
+  const rawStatus = String(opts.status ?? '').trim().toUpperCase();
+  const status = isPayOnly ? 'PAID' : (rawStatus === 'PAID' ? 'PAID' : rawStatus === 'DUE' ? 'DUE' : '');
+  const isPaid = status === 'PAID', isDue = status === 'DUE';
   const dt = opts.scheduledAt ? new Date(opts.scheduledAt) : new Date();
   const dmy = formatDateDMY(dt), ymd = localInput(dt).slice(0, 10), hm = formatTime24(dt);
   const ccPct = opts.ccPercent ?? (p.cashPercent ?? 1);
   const ccChecked = !p.ccOnGpv && Boolean(opts.ccApplicable);
   const methods = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Other'];
-  const curMethod = opts.method || 'Cash';
+  const curMethod = opts.method || '';
+  const dtLbl = isPaid ? 'Paid On Date & Time' : isDue ? 'Due Date & Time' : 'Date & Time';
   return '<div class="inst-grid" style="margin-top:10px">' +
     '<div class="field"><label>' + esc(t('Amount (₹)')) + '<span class="req" aria-hidden="true">*</span></label>' +
     '<input type="number" name="amount" value="' + esc(opts.amount ?? '') + '" min="0.01" step="0.01" placeholder="0.00" required></div>' +
-    '<div class="field"><label>' + esc(t('Payment method')) + '</label>' +
-    '<select name="method">' + methods.map(m => '<option value="' + esc(m) + '"' + (m === curMethod ? ' selected' : '') + '>' + esc(t(m)) + '</option>').join('') + '</select></div>' +
+    '<div class="field"><label>' + esc(t('Payment method')) + '<span class="req" aria-hidden="true">*</span></label>' +
+    '<select name="method" required><option value="" disabled' + (!curMethod ? ' selected' : '') + '>' + esc(t('Select')) + '</option>' +
+    methods.map(m => '<option value="' + esc(m) + '"' + (m === curMethod ? ' selected' : '') + '>' + esc(t(m)) + '</option>').join('') + '</select></div>' +
     (isPayOnly
       ? '<input type="hidden" name="status" value="PAID">'
-      : '<div class="field"><label>' + esc(t('Payment status')) + '</label><input type="hidden" name="status" value="' + status + '">' +
+      : '<div class="field"><label>' + esc(t('Payment status')) + '<span class="req" aria-hidden="true">*</span></label><input type="hidden" name="status" value="' + status + '">' +
         '<div class="status-toggle">' +
-        '<button type="button" data-single-status="PAID" class="' + (status === 'PAID' ? 'active-paid' : '') + '">' + esc(t('PAID')) + '</button>' +
-        '<button type="button" data-single-status="DUE" class="' + (status === 'DUE' ? 'active-due' : '') + '">' + esc(t('DUE')) + '</button></div></div>') +
-    '<div class="field"><label class="inst-dt-label">' + esc(t(status === 'PAID' ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span></label>' +
-    '<div class="dt-input-wrap"><input type="text" name="dateDmy" value="' + esc(dmy) + '" placeholder="DD/MM/YYYY" maxlength="10" inputmode="numeric" required>' +
-    '<input type="date" class="inst-date-picker" value="' + esc(ymd) + '" tabindex="-1" aria-label="' + esc(t('Pick date')) + '"></div></div>' +
-    '<div class="field"><label>' + esc(t('Time (HH:MM)')) + '<span class="req" aria-hidden="true">*</span></label>' +
-    '<input type="text" name="timeHm" value="' + esc(hm) + '" placeholder="HH:MM" maxlength="5" inputmode="numeric" required></div>' +
+        '<button type="button" data-single-status="PAID" class="' + (isPaid ? 'active-paid' : '') + '">' + esc(t('PAID')) + '</button>' +
+        '<button type="button" data-single-status="DUE" class="' + (isDue ? 'active-due' : '') + '">' + esc(t('DUE')) + '</button></div></div>') +
+    '<div class="field inst-dt-field"><label class="inst-dt-label">' + esc(t(dtLbl)) + '<span class="req" aria-hidden="true">*</span></label>' +
+    '<div class="dt-combined">' +
+      '<div class="dt-input-wrap"><input type="text" name="dateDmy" value="' + esc(dmy) + '" placeholder="DD/MM/YYYY" maxlength="10" inputmode="numeric" required>' +
+      '<input type="date" class="inst-date-picker" value="' + esc(ymd) + '" tabindex="-1" aria-label="' + esc(t('Pick date')) + '"></div>' +
+      '<span class="dt-sep" aria-hidden="true">|</span>' +
+      '<input type="text" name="timeHm" value="' + esc(hm) + '" placeholder="HH:MM" maxlength="5" inputmode="numeric" aria-label="' + esc(t('Time (HH:MM)')) + '" required>' +
+    '</div></div>' +
     '<div class="field"><label>' + esc(t('CC')) + '</label>' +
     '<div class="inst-cc-box"><label class="checkline inst-cc-label"><input type="checkbox" name="ccApplicable"' + (ccChecked ? ' checked' : '') + '><span>' + esc(t('CC')) + '</span></label>' +
     '<div class="fee-inline"><input type="number" name="ccPercent" value="' + esc(ccPct) + '" min="0" max="100" step="0.01"><span class="fee-unit">%</span></div></div>' +
@@ -1156,7 +1186,7 @@ function paymentForm(p, activeInstAction = null) {
   modal(t('Update payment'),
     '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + '</p>' +
     '<div class="calc">' +
-      '<div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) + '</b></div>' +
+      '<div class="calc-row gpv-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) + '</b></div>' +
       '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + '</span><b>' + money(mfPaise) + '</b></div>' +
       '<div class="calc-row"><span>' + esc(ccModeLabel) + '</span><b>' + money(p.cash) + '</b></div>' +
       '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
@@ -1165,7 +1195,7 @@ function paymentForm(p, activeInstAction = null) {
     '</div>' +
     '<div class="form-section"><h3>' + esc(t('Installments')) + ' (' + insts.length + ')</h3>' + instCardsHtml + '</div>' +
     (p.due > 0 ? '<form id="add-inst-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Add Installment')) + '</h3>' +
-      operatorFields('addinst') + singleInstallmentFields(p, { status: 'PAID' }) + '</div>' + formEnd(t('Save installment')) : '') +
+      operatorFields('addinst') + singleInstallmentFields(p, { status: '', method: '' }) + '</div>' + formEnd(t('Save installment')) : '') +
     (!insts.length ? '<form id="commit-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Payment commitment')) + '</h3>' + operatorFields('commit') + '<div class="form-grid" style="margin-top:10px">' +
       commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div></div>' + formEnd(t('Save commitment')) : '') +
     '<div class="form-section"><h3>' + esc(t('Payment history')) + '</h3>' + (p.payments.length ? p.payments.map(x =>
@@ -1729,9 +1759,15 @@ document.addEventListener('click', async e => {
         const pf = document.querySelector('#purchase-form');
         const list = document.querySelector('#installments-list');
         if (pf && list) {
+          if (!farmerDetailsFilled(pf)) {
+            toast(t('Please fill Farmer name and Location before creating installments.'));
+            const missing = !pf.elements.farmer?.value?.trim() ? pf.elements.farmer : pf.elements.location;
+            if (missing?.focus) missing.focus();
+            break;
+          }
           const nextIdx = list.querySelectorAll('[data-inst-card]').length + 1;
           const wrap = document.createElement('div');
-          wrap.innerHTML = installmentCardHtml(nextIdx, { status: nextIdx === 1 ? 'PAID' : 'DUE', ccApplicable: !pf.elements.ccOnGpv?.checked, ccPercent: pf.elements.cashPercent?.value || 1 });
+          wrap.innerHTML = installmentCardHtml(nextIdx, { status: '', method: '', ccApplicable: !pf.elements.ccOnGpv?.checked, ccPercent: pf.elements.cashPercent?.value || 1 });
           list.appendChild(wrap.firstElementChild);
           updateCalc();
         }
@@ -1979,10 +2015,13 @@ document.addEventListener('submit', async e => {
         dialog.close(); await refresh(); render(); toast(t(id ? 'Purchase updated.' : 'Purchase saved.')); break;
       }
       case 'add-inst-form': {
-        const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, t('Installment'));
+        if (!v.method) throw Error(t('Select Payment Method.'));
+        const st = String(v.status || '').trim().toUpperCase();
+        if (st !== 'PAID' && st !== 'DUE') throw Error(t('Select Payment Status (PAID or DUE).'));
+        const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, st === 'PAID' ? t('Paid On Date & Time') : t('Due Date & Time'));
         const payload = {
           actedBy: v.actedBy, actorPin: v.actorPin,
-          amount: v.amount, method: v.method, status: v.status, scheduledAt,
+          amount: v.amount, method: v.method, status: st, scheduledAt,
           ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
           ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''
         };

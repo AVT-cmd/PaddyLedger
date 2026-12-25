@@ -32,7 +32,7 @@ const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 3000);
 const dataDir = db.dataDir;
 const now = () => new Date().toISOString();
-const defaults = () => ({ bagWeight: 65, marketFee: 23, cashPercent: 1, extraKgFeeEnabled: false, extraKgThreshold: 15, varieties: ['Common', 'Grade A', 'Basmati'] });
+const defaults = () => ({ bagWeight: 65, marketFee: 23, cashPercent: 1, extraKgFeeEnabled: true, extraKgThreshold: 15, varieties: ['Common', 'Grade A', 'Basmati'] });
 function fail(status, message) { const e = Error(message); e.status = status; throw e; }
 const transaction = fn => db.tx(fn);
 let initReady = null;
@@ -129,7 +129,7 @@ async function company(id) {
   if (!c) return null;
   const parsed = JSON.parse(c.settings);
   const { pinHash, ...rest } = parsed;
-  const settings = { ...rest, marketFee: rest.marketFee ?? 23, cashPercent: rest.cashPercent ?? 1, extraKgFeeEnabled: Boolean(rest.extraKgFeeEnabled), extraKgThreshold: rest.extraKgThreshold ?? 15 };
+  const settings = { ...rest, marketFee: rest.marketFee ?? 23, cashPercent: rest.cashPercent ?? 1, extraKgFeeEnabled: rest.extraKgFeeEnabled !== undefined ? Boolean(rest.extraKgFeeEnabled) : true, extraKgThreshold: rest.extraKgThreshold ?? 15 };
   return { ...c, settings, hasSettingsPin: Boolean(pinHash), active: !!c.active };
 }
 function optStr(v, max = 160) {
