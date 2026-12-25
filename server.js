@@ -152,7 +152,7 @@ function calculate(body, settings) {
     feesApplicable: body.feesApplicable === true,
     marketFeeRate: num(body.marketFeeRate ?? settings.marketFee ?? 23, 'MF per bag', 0, 1e5),
     cashApplicable: body.cashApplicable === undefined ? (body.feesApplicable === true) : body.cashApplicable === true,
-    cashPercent: num(body.cashPercent ?? settings.cashPercent ?? 1, 'Cash cutting percentage', 0, 100),
+    cashPercent: num(body.cashPercent ?? settings.cashPercent ?? 1, 'CC percentage', 0, 100),
     purchaseAt: timestamp(body.purchaseAt || now(), 'Purchase date')
   };
   if (!settings.varieties.includes(d.variety)) fail(400, 'Choose a variety from company settings.');
@@ -857,7 +857,7 @@ async function api(req, res, url) {
     const existingRow = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
     const existingParsed = existingRow ? JSON.parse(existingRow.settings) : {};
     const settings = { bagWeight: num(b.bagWeight, 'Weight per bag', .01, 1000), marketFee: num(b.marketFee ?? 23, 'MF per bag', 0, 1e5),
-      cashPercent: num(b.cashPercent, 'Cash cutting', 0, 100),
+      cashPercent: num(b.cashPercent, 'CC', 0, 100),
       varieties: [...new Set(b.varieties.map(x => str(x, 'Variety', 80)))] };
     if (existingParsed.pinHash) settings.pinHash = existingParsed.pinHash;
     await db.run('UPDATE companies SET name=?,settings=? WHERE id=?', [str(b.name, 'Company name'), JSON.stringify(settings), c.id]);

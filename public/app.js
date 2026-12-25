@@ -753,12 +753,12 @@ function purchaseForm(p) {
     field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1" placeholder="0"') +
     field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'min="0" step="0.001" placeholder="0"') +
     field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
-    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees & cash cutting')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
+    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees & CC')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
     '<div class="fee-boxes">' +
     '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '><span>' + esc(t('Market fees')) + '</span></label>' +
     '<div id="mf-field" class="fee-inline"><input id="f-marketFeeRate" name="marketFeeRate" type="number" value="' + esc(marketFeeRate) + '" min="0" step="0.01" required aria-label="' + esc(t('MF per bag (₹)')) + '"><span class="fee-unit">₹/bag</span></div></div>' +
-    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="cashApplicable" ' + (cashApplicable ? 'checked' : '') + '><span>' + esc(t('Cash cutting')) + '</span></label>' +
-    '<div id="cash-field" class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('Cash cutting (%)')) + '"><span class="fee-unit">%</span></div></div>' +
+    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="cashApplicable" ' + (cashApplicable ? 'checked' : '') + '><span>' + esc(t('CC')) + '</span></label>' +
+    '<div id="cash-field" class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('CC (%)')) + '"><span class="fee-unit">%</span></div></div>' +
     '</div></div>' +
     (!p ? '<div class="form-section"><h3>' + esc(t('Payment details')) + '</h3><div class="form-grid cols-4">' +
       field(t('Paid now (₹)'), 'initialPaid', 0, 'number', 'min="0" step="0.01" placeholder="0.00"') +
@@ -796,7 +796,7 @@ function updateCalc() {
     '<div class="calc-row"><span>' + esc(t('Paid now')) + '</span><b>' + money(paid) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(balance) + '</b></div>' + commitRow : '';
   document.querySelector('#live-calc').innerHTML = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
-    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' + [['Purchase value', gross], ['Market fees (MF)', marketFee], ['Cash cutting', cash]]
+    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' + [['Purchase value', gross], ['Market fees (MF)', marketFee], ['CC', cash]]
       .map(([l, n]) => '<div class="calc-row"><span>' + esc(t(l)) + '</span><b>' + money(n) + '</b></div>').join('') +
     '<div class="calc-row total"><span>' + esc(t('Net payment to farmer')) + '</span><b>' + money(net) + '</b></div>' + paidRow;
 }
@@ -823,8 +823,8 @@ function paymentForm(p) {
 }
 const fieldNames = {
   farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Remarks', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
-  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', cashApplicable: 'Cash cutting applicable',
-  cashPercent: 'Cash cutting %', purchaseAt: 'Purchase date'
+  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', cashApplicable: 'CC applicable',
+  cashPercent: 'CC %', purchaseAt: 'Purchase date'
 };
 function changeValue(key, v) {
   if (v === null || v === undefined || v === '') return '—';
@@ -848,7 +848,7 @@ function detailForm(p) {
   const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Farmer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
   [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Purchase value'), money(p.gross)],
-  [t('Market fees (MF)'), money(mfPaise)], [t('Cash cutting'), money(p.cash)], [t('Net payable'), money(p.net)],
+  [t('Market fees (MF)'), money(mfPaise)], [t('CC'), money(p.cash)], [t('Net payable'), money(p.net)],
   [t('Paid'), money(p.paid)], [t('Outstanding'), money(p.due)], [t('Recorded by'), p.employee], ...(p.notes ? [[t('Remarks'), p.notes]] : [])];
   modal(p.farmer + ' · #' + p.id, '<div class="detail-grid">' + entries.map(([k, v]) => '<div><small>' + esc(k) + '</small><b>' + esc(v) +
     '</b></div>').join('') + '</div>' + badge(p) +
@@ -872,7 +872,7 @@ function receiptForm(p) {
     ' + ' + esc(t('{n} kg', { n: count(p.extraKg) })) + ' = ' + esc(t('{n} kg', { n: count(p.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(p.quintals) })) + ')</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' +
     money(p.price * 100) + '</b></div></div><div class="calc"><div class="calc-row"><span>' + esc(t('Gross purchase value')) + '</span><b>' + money(p.gross) +
     '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + ' (' + money(mfRate * 100) + '/bag)</span><b>− ' + money(mfPaise) + '</b></div>' : '') +
-    (hasCash ? '<div class="calc-row"><span>' + esc(t('Cash cutting')) + ' (' + count(p.cashPercent) + '%)</span><b>− ' + money(p.cash) + '</b></div>' : '') +
+    (hasCash ? '<div class="calc-row"><span>' + esc(t('CC')) + ' (' + count(p.cashPercent) + '%)</span><b>− ' + money(p.cash) + '</b></div>' : '') +
     '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Amount paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(p.due) + '</b></div></div>' +
@@ -960,7 +960,7 @@ function settingsCompanyPanel() {
     field(t('Default weight per bag (kg)'), 'bagWeight', s.bagWeight, 'number', 'required min="0.01" step="0.01"') +
     '</div></div><div class="form-section"><h3>' + esc(t('Market fee defaults')) + '</h3><div class="form-grid">' +
     field(t('MF per bag (₹)'), 'marketFee', s.marketFee ?? 23, 'number', 'required min="0" step="0.01"') +
-    field(t('Cash cutting (%)'), 'cashPercent', s.cashPercent ?? 1, 'number', 'required min="0" max="100" step="0.01"') +
+    field(t('CC (%)'), 'cashPercent', s.cashPercent ?? 1, 'number', 'required min="0" max="100" step="0.01"') +
     '</div></div><div class="form-section"><h3>' + esc(t('Paddy varieties')) + '</h3><div class="field"><label for="varieties">' + esc(t('One variety per line')) + '</label>' +
     '<textarea name="varieties" id="varieties" required>' + esc(s.varieties.join('\n')) + '</textarea></div></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">' + esc(t('Save settings')) + '</button></div></form>' +
