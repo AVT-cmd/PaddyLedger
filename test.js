@@ -391,6 +391,25 @@ test('Workspace screens render with sample records', () => {
   vm.runInContext('paymentForm(S.purchases[0]);',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('Gross Purchase Value (GPV)'));
   assert.ok(elements['#modal-content'].innerHTML.includes('Net payable'));
+  assert.ok(elements['#modal-content'].innerHTML.includes('inst-summary-grid'));
+  // Mobile responsive markup & CSS assertions
+  vm.runInContext('S.page="Overview"; render();',context);
+  assert.ok(elements['#app'].innerHTML.includes('class="mobile-nav"'));
+  assert.ok(elements['#app'].innerHTML.includes('side-close'));
+  assert.ok(elements['#app'].innerHTML.includes('crumb-prefix'));
+  assert.ok(elements['#app'].innerHTML.includes('class="responsive-table"'));
+  assert.ok(elements['#app'].innerHTML.includes('data-label="'));
+  for (const page of ['Farmers','Sales & Stock']) {
+    vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
+    assert.ok(elements['#app'].innerHTML.includes('class="responsive-table"'), 'responsive-table:'+page);
+  }
+  const indexHtml=fs.readFileSync(path.join(__dirname,'public','index.html'),'utf8');
+  assert.ok(indexHtml.includes('viewport-fit=cover'));
+  const styleCss=fs.readFileSync(path.join(__dirname,'public','style.css'),'utf8');
+  for (const token of ['@media(max-width:960px)','@media(max-width:850px)','@media(max-width:680px)','@media(max-width:620px)','@media(max-width:390px)','table.responsive-table','display:contents','font-size:16px','.mobile-nav']) {
+    assert.ok(styleCss.includes(token), 'Missing CSS rule: '+token);
+  }
+  assert.ok(!source.includes('grid-template-columns:repeat(4'));
   vm.runInContext('detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]);',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('Record mill receipt'));
   vm.runInContext("S.user={id:99,role:'admin',name:'Admin'};",context);
@@ -399,6 +418,7 @@ test('Workspace screens render with sample records', () => {
     for (const page of ['Admin console','Traders','Billing & plans','Email automation']) {
       vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
       assert.ok(elements['#app'].innerHTML.includes('PaddyLedger'),lang+':'+page);
+      assert.ok(elements['#app'].innerHTML.includes('class="mobile-nav"'),lang+':mobile-nav:'+page);
       assert.ok(!elements['#app'].innerHTML.includes('undefined'),lang+':'+page);
     }
   }

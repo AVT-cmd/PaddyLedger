@@ -274,6 +274,31 @@ const navGroups = [
 function navButton(name, ico) {
   return '<button class="nav-item ' + (S.page === name ? 'active' : '') + '" data-nav="' + esc(name) + '">' + icon(ico) + esc(t(name)) + '</button>';
 }
+function mobileBottomNav() {
+  if (S.user.role === 'admin') {
+    const items = [
+      ['Admin console', 'grid', 'Overview'],
+      ['Traders', 'users', 'Traders'],
+      ['Billing & plans', 'card', 'Billing'],
+      ['Email automation', 'bell', 'Emails']
+    ];
+    return '<nav class="mobile-nav" aria-label="' + esc(t('Navigation')) + '">' + items.map(([page, ico, lbl]) =>
+      '<button type="button" class="mobile-nav-btn ' + (S.page === page ? 'active' : '') + '" data-nav="' + esc(page) + '">' +
+      icon(ico) + '<span>' + esc(t(lbl)) + '</span></button>').join('') + '</nav>';
+  }
+  const primary = [
+    ['Overview', 'grid'],
+    ['Purchases', 'receipt'],
+    ['Farmers', 'book'],
+    ['Payments', 'wallet']
+  ];
+  const moreActive = ['Sales & Stock', 'Analytics', 'Settings'].includes(S.page);
+  return '<nav class="mobile-nav" aria-label="' + esc(t('Navigation')) + '">' + primary.map(([page, ico]) =>
+    '<button type="button" class="mobile-nav-btn ' + (S.page === page ? 'active' : '') + '" data-nav="' + esc(page) + '">' +
+    icon(ico) + '<span>' + esc(t(page)) + '</span></button>').join('') +
+    '<button type="button" class="mobile-nav-btn ' + (moreActive ? 'active' : '') + '" data-action="menu" aria-label="' + esc(t('More')) + '">' +
+    icon('menu') + '<span>' + esc(t('More')) + '</span></button></nav>';
+}
 function shell() {
   const groups = S.user.role === 'admin'
     ? [['Platform', [['Admin console', 'grid'], ['Traders', 'users'], ['Billing & plans', 'card'], ['Email automation', 'bell']]]]
@@ -285,21 +310,22 @@ function shell() {
   }).join('');
   const companyName = S.company?.name || t('Platform administration');
   return '<div class="shell"><div class="mobile-overlay ' + (S.menu ? 'open' : '') + '" data-action="menu"></div>' +
-    '<aside class="sidebar ' + (S.menu ? 'open' : '') + '">' + brand() + side +
+    '<aside class="sidebar ' + (S.menu ? 'open' : '') + '"><div class="side-top">' + brand() +
+    '<button type="button" class="icon-btn side-close" data-action="menu" aria-label="' + esc(t('Close')) + '">' + icon('close') + '</button></div>' + side +
     '<div class="side-bottom"><div class="side-note"><b>' + esc(companyName) + '</b>' +
     esc(S.user.role === 'admin' ? t('Platform admin') : t('Company workspace')) +
     '</div><div class="profile"><div class="avatar">' + esc(initials(S.user.name)) + '</div><div class="profile-text"><b>' + esc(S.user.name) +
     '</b><small>' + esc(S.user.role === 'owner' ? t('Company owner') : t(S.user.role)) + '</small></div>' +
     '<button class="side-icon" data-action="logout" title="' + esc(t('Log out')) + '" aria-label="' + esc(t('Log out')) + '">' + icon('logout') + '</button></div></div></aside>' +
     '<main class="main"><header class="topbar"><button class="icon-btn menu-btn" data-action="menu" aria-label="' + esc(t('Open menu')) + '">' + icon('menu') + '</button>' +
-    '<div class="crumb">' + esc(t('Workspace')) + ' ' + icon('chevron') + '<strong>' + esc(t(S.page)) + '</strong></div>' +
+    '<div class="crumb"><span class="crumb-prefix">' + esc(t('Workspace')) + ' ' + icon('chevron') + '</span><strong>' + esc(t(S.page)) + '</strong></div>' +
     '<div class="top-actions">' + langSelect() + '<span class="date-pill">' + icon('calendar') + esc(new Date().toLocaleDateString(getLocale(), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })) +
     '</span>' + (() => {
       const nCount = notifBadgeCount();
       return '<button class="icon-btn bell-btn" data-action="notifications" title="' + esc(t('Notifications')) + '" aria-label="' + esc(t('Notifications')) + '">' + icon('bell') +
         (nCount ? '<span class="bell-badge">' + nCount + '</span>' : '') + '</button>';
     })() +
-    '</div></header><div class="content">' + pageContent() + '</div></main></div>';
+    '</div></header><div class="content">' + pageContent() + '</div></main>' + mobileBottomNav() + '</div>';
 }
 function head(title, sub, action = '') {
   return '<div class="page-head"><div><div class="eyebrow">' + esc(S.user?.role === 'admin' ? t('Platform workspace') : t('Trader workspace')) + '</div><h1>' + esc(title) +
@@ -360,11 +386,11 @@ function badge(p) {
 }
 function recentTable(rows) {
   if (!rows.length) return empty(t('No purchases yet'), t('Create a purchase to see it here.'));
-  return '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Gross Purchase Value (GPV)')) + '</th><th>' + esc(t('Status')) + '</th><th></th></tr></thead><tbody>' +
-    rows.slice(0, 5).map(p => '<tr><td><div class="farmer-cell"><span class="initial">' + esc(initials(p.farmer)) +
-      '</span><div><div class="cell-main">' + esc(p.farmer) + '</div><div class="cell-sub">' + esc(p.location) + '</div></div></div></td><td>' +
-      esc(p.variety) + '</td><td>' + esc(t('{n} bags', { n: count(p.bags) })) + '</td><td class="cell-main">' + esc(compact(p.gross)) + '</td><td>' + badge(p) +
-      '</td><td><button class="link-btn" data-action="detail" data-id="' + p.id + '">' + esc(t('View')) + ' ' + icon('chevron') + '</button></td></tr>').join('') +
+  return '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Gross Purchase Value (GPV)')) + '</th><th>' + esc(t('Status')) + '</th><th></th></tr></thead><tbody>' +
+    rows.slice(0, 5).map(p => '<tr><td class="rt-primary"><div class="farmer-cell"><span class="initial">' + esc(initials(p.farmer)) +
+      '</span><div><div class="cell-main">' + esc(p.farmer) + '</div><div class="cell-sub">' + esc(p.location) + '</div></div></div></td><td data-label="' + esc(t('Variety')) + '">' +
+      esc(p.variety) + '</td><td data-label="' + esc(t('Quantity')) + '">' + esc(t('{n} bags', { n: count(p.bags) })) + '</td><td class="cell-main" data-label="' + esc(t('Gross Purchase Value (GPV)')) + '">' + esc(compact(p.gross)) + '</td><td data-label="' + esc(t('Status')) + '">' + badge(p) +
+      '</td><td class="rt-action"><button class="link-btn" data-action="detail" data-id="' + p.id + '">' + esc(t('View')) + ' ' + icon('chevron') + '</button></td></tr>').join('') +
     '</tbody></table></div>';
 }
 function overview() {
@@ -547,13 +573,13 @@ function farmerLedgerRows() {
 function farmersTable() {
   const rows = farmerLedgerRows();
   if (!rows.length) return empty(t('No farmers found'), t('Record a purchase to build your farmer ledger.'));
-  return '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Phone')) + '</th><th>' + esc(t('Purchases')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Net payable')) + '</th><th>' + esc(t('Paid')) + '</th><th>' + esc(t('Outstanding')) + '</th><th></th></tr></thead><tbody>' +
-    rows.map(f => '<tr><td><div class="farmer-cell"><span class="initial">' + esc(initials(f.farmer)) +
-      '</span><div><div class="cell-main">' + esc(f.farmer) + '</div><div class="cell-sub">' + esc(f.location) + '</div></div></div></td><td>' +
-      esc(f.phone || '—') + '</td><td>' + count(f.count) + '</td><td>' + esc(t('{n} qtl', { n: count(f.quintals) })) + '<div class="cell-sub">' + esc(t('{n} bags', { n: count(f.bags) })) + '</div></td>' +
-      '<td class="cell-main">' + money(f.net) + '</td><td>' + money(f.paid) + '</td><td class="cell-main">' +
+  return '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Phone')) + '</th><th>' + esc(t('Purchases')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Net payable')) + '</th><th>' + esc(t('Paid')) + '</th><th>' + esc(t('Outstanding')) + '</th><th></th></tr></thead><tbody>' +
+    rows.map(f => '<tr><td class="rt-primary"><div class="farmer-cell"><span class="initial">' + esc(initials(f.farmer)) +
+      '</span><div><div class="cell-main">' + esc(f.farmer) + '</div><div class="cell-sub">' + esc(f.location) + '</div></div></div></td><td data-label="' + esc(t('Phone')) + '">' +
+      esc(f.phone || '—') + '</td><td data-label="' + esc(t('Purchases')) + '">' + count(f.count) + '</td><td data-label="' + esc(t('Quantity')) + '">' + esc(t('{n} qtl', { n: count(f.quintals) })) + '<div class="cell-sub">' + esc(t('{n} bags', { n: count(f.bags) })) + '</div></td>' +
+      '<td class="cell-main" data-label="' + esc(t('Net payable')) + '">' + money(f.net) + '</td><td data-label="' + esc(t('Paid')) + '">' + money(f.paid) + '</td><td class="cell-main" data-label="' + esc(t('Outstanding')) + '">' +
       (f.due > 0 ? '<span class="badge partial">' + money(f.due) + '</span>' : '<span class="badge">' + esc(t('Settled')) + '</span>') +
-      '</td><td><button class="link-btn" data-action="view-farmer" data-value="' + esc(f.farmer) + '">' + esc(t('Ledger')) + ' ' + icon('chevron') + '</button></td></tr>').join('') +
+      '</td><td class="rt-action"><button class="link-btn" data-action="view-farmer" data-value="' + esc(f.farmer) + '">' + esc(t('Ledger')) + ' ' + icon('chevron') + '</button></td></tr>').join('') +
     '</tbody></table></div>';
 }
 function farmersPage() {
@@ -613,9 +639,9 @@ function salesPage() {
     stat(t('Mill receivables'), compact(totalReceivable), t('{n} pending bills', { n: S.sales.filter(s => s.due > 0).length }), 'wallet', 'rose') +
     stat(t('Est. trading margin'), compact(estMargin), t('Net sales vs avg buy cost'), 'coins', 'gold') + '</div>' +
     '<section class="panel" style="margin-bottom:18px"><div class="panel-head" style="padding-bottom:12px"><h2>' + esc(t('Stock by variety')) + '</h2></div>' +
-    '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Purchased')) + '</th><th>' + esc(t('Dispatched')) + '</th><th>' + esc(t('In stock')) + '</th></tr></thead><tbody>' +
-    (stock.map(x => '<tr><td class="cell-main">' + esc(x.variety) + '</td><td>' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.boughtKg / 100), bags: count(x.boughtBags) })) + '</td><td>' +
-      esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.soldKg / 100), bags: count(x.soldBags) })) + '</td><td class="cell-main">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.stockKg / 100), bags: count(x.stockBags) })) + '</td></tr>').join('') ||
+    '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Purchased')) + '</th><th>' + esc(t('Dispatched')) + '</th><th>' + esc(t('In stock')) + '</th></tr></thead><tbody>' +
+    (stock.map(x => '<tr><td class="cell-main rt-primary">' + esc(x.variety) + '</td><td data-label="' + esc(t('Purchased')) + '">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.boughtKg / 100), bags: count(x.boughtBags) })) + '</td><td data-label="' + esc(t('Dispatched')) + '">' +
+      esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.soldKg / 100), bags: count(x.soldBags) })) + '</td><td class="cell-main" data-label="' + esc(t('In stock')) + '">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.stockKg / 100), bags: count(x.stockBags) })) + '</td></tr>').join('') ||
       '<tr><td colspan="4" class="muted">' + esc(t('No stock records yet.')) + '</td></tr>') + '</tbody></table></div></section>' +
     '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search mill, vehicle number or variety')) + '" value="' + esc(S.query) + '"></div>' +
     '<div id="sales-results">' + (rows.length ? '<div class="cards">' + rows.map(saleCard).join('') + '</div>' :
@@ -654,7 +680,7 @@ function analyticsPage() {
     '<button class="secondary" data-action="range" data-value="week">' + esc(t('This week')) + '</button>' +
     '<button class="secondary" data-action="range" data-value="month">' + esc(t('This month')) + '</button>' +
     '<input type="month" id="filter-month" aria-label="' + esc(t('Select month')) + '">' +
-    '<input type="number" id="filter-year" placeholder="' + esc(t('Year')) + '" min="2000" max="2100" style="width:90px" aria-label="' + esc(t('Select year')) + '">' +
+    '<input type="number" id="filter-year" class="year-input" placeholder="' + esc(t('Year')) + '" min="2000" max="2100" aria-label="' + esc(t('Select year')) + '">' +
     btn(t('Apply year'), 'apply-year', '', 'ghost') + '</div><div class="toolbar" style="margin:0">' +
     '<input type="date" id="filter-from" aria-label="' + esc(t('Start date')) + '" value="' + esc(S.from) + '">' +
     '<input type="date" id="filter-to" aria-label="' + esc(t('End date')) + '" value="' + esc(S.to) + '">' +
@@ -1139,7 +1165,7 @@ function paymentForm(p, activeInstAction = null) {
         '<div class="inst-card-right">' + (!done ? '<button type="button" class="primary" style="min-height:30px;padding:4px 10px;font-size:12px" data-action="open-pay-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Mark as Paid')) + '</button>' +
           '<button type="button" class="ghost" style="min-height:30px;padding:4px 10px;font-size:12px" data-action="open-del-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Delete')) + '</button>' : '') +
         '</div></div>' +
-        '<div class="detail-grid" style="margin:8px 0 0;grid-template-columns:repeat(4,minmax(0,1fr))">' +
+        '<div class="detail-grid inst-summary-grid">' +
           '<div><small>' + esc(t('Amount')) + '</small><b>' + money(i.amount) + '</b></div>' +
           '<div><small>' + esc(t('CC')) + '</small><b>' + (i.ccApplicable ? '− ' + money(i.ccAmount) + ' (' + count(i.ccPercent) + '%)' : esc(t('No CC'))) + '</b></div>' +
           '<div><small>' + esc(t('Net amount')) + '</small><b>' + money(i.netAmount) + '</b></div>' +
@@ -1336,10 +1362,10 @@ function settingsCompanyPanel() {
 }
 function settingsTeamPanel() {
   return '<div class="section-line"><h2>' + esc(t('Team members')) + '</h2>' + btn(t('Add employee'), 'add-team', 'plus') + '</div>' +
-    '<section class="panel"><div class="table-wrap"><table><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('PIN')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
-    S.team.map(u => '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc(t(u.role)) +
-      '</td><td><span class="badge ' + (u.hasPin ? '' : 'partial') + '">' + esc(t(u.hasPin ? 'Set' : 'Not set')) + '</span></td>' +
-      '<td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
+    '<section class="panel"><div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('PIN')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
+    S.team.map(u => '<tr><td class="cell-main rt-primary">' + esc(u.name) + '</td><td data-label="' + esc(t('Email')) + '">' + esc(u.email) + '</td><td data-label="' + esc(t('Role')) + '">' + esc(t(u.role)) +
+      '</td><td data-label="' + esc(t('PIN')) + '"><span class="badge ' + (u.hasPin ? '' : 'partial') + '">' + esc(t(u.hasPin ? 'Set' : 'Not set')) + '</span></td>' +
+      '<td data-label="' + esc(t('Status')) + '"><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td class="rt-action">' +
       (u.role === 'employee' ? '<button class="link-btn" data-action="reset-team-pin" data-id="' + u.id + '">' + esc(t(u.hasPin ? 'Reset PIN' : 'Set PIN')) +
         '</button> · <button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) +
         '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
@@ -1405,20 +1431,20 @@ function companyStatusBadge(status) {
 function adminTraderRow(c) {
   const status = c.status || (c.active ? 'Active' : 'Suspended');
   return '<tr>' +
-    '<td><div class="cell-main">' + esc(c.name) + '</div><div class="cell-sub">' + esc(c.ownerName || '—') + ' · ' + esc(c.ownerEmail || '—') + '</div></td>' +
-    '<td>' + esc(c.activeUsers ?? c.teamCount ?? 0) + ' / ' + esc(c.teamCount ?? 0) + '</td>' +
-    '<td><div class="cell-main">' + esc(t('{n} qtl', { n: count(c.totalQuintals || 0) })) + '</div><div class="cell-sub">' + esc(t('{n} purchases', { n: c.purchaseCount || 0 })) + '</div></td>' +
-    '<td><div class="cell-main">' + compact(c.totalGross || 0) + '</div><div class="cell-sub">' + esc(t('Stock')) + ': ' + esc(t('{n} qtl', { n: count(c.stockQuintals || 0) })) + '</div></td>' +
-    '<td><div class="cell-main">' + compact(c.totalDue || 0) + '</div>' + (c.overdueCount ? '<span class="badge overdue">' + esc(t('{n} overdue', { n: c.overdueCount })) + '</span>' : '') + '</td>' +
-    '<td><div>' + esc(c.plan) + '</div><div class="cell-sub">' + esc(dateText(c.expires)) + '</div></td>' +
-    '<td>' + companyStatusBadge(status) + '</td>' +
-    '<td class="small muted">' + esc(c.lastActivityAt ? timeText(c.lastActivityAt) : t('No activity yet')) + '</td>' +
-    '<td><button class="link-btn" data-action="admin-company-detail" data-id="' + c.id + '">' + esc(t('Details')) + '</button> · <button class="link-btn" data-action="admin-company" data-id="' + c.id + '">' + esc(t('Manage')) + '</button></td>' +
+    '<td class="rt-primary"><div class="cell-main">' + esc(c.name) + '</div><div class="cell-sub">' + esc(c.ownerName || '—') + ' · ' + esc(c.ownerEmail || '—') + '</div></td>' +
+    '<td data-label="' + esc(t('Team')) + '">' + esc(c.activeUsers ?? c.teamCount ?? 0) + ' / ' + esc(c.teamCount ?? 0) + '</td>' +
+    '<td data-label="' + esc(t('Volume')) + '"><div class="cell-main">' + esc(t('{n} qtl', { n: count(c.totalQuintals || 0) })) + '</div><div class="cell-sub">' + esc(t('{n} purchases', { n: c.purchaseCount || 0 })) + '</div></td>' +
+    '<td data-label="' + esc(t('Purchase value')) + '"><div class="cell-main">' + compact(c.totalGross || 0) + '</div><div class="cell-sub">' + esc(t('Stock')) + ': ' + esc(t('{n} qtl', { n: count(c.stockQuintals || 0) })) + '</div></td>' +
+    '<td data-label="' + esc(t('Dues')) + '"><div class="cell-main">' + compact(c.totalDue || 0) + '</div>' + (c.overdueCount ? '<span class="badge overdue">' + esc(t('{n} overdue', { n: c.overdueCount })) + '</span>' : '') + '</td>' +
+    '<td data-label="' + esc(t('Plan')) + '"><div>' + esc(c.plan) + '</div><div class="cell-sub">' + esc(dateText(c.expires)) + '</div></td>' +
+    '<td data-label="' + esc(t('Status')) + '">' + companyStatusBadge(status) + '</td>' +
+    '<td class="small muted" data-label="' + esc(t('Last activity')) + '">' + esc(c.lastActivityAt ? timeText(c.lastActivityAt) : t('No activity yet')) + '</td>' +
+    '<td class="rt-action"><button class="link-btn" data-action="admin-company-detail" data-id="' + c.id + '">' + esc(t('Details')) + '</button> · <button class="link-btn" data-action="admin-company" data-id="' + c.id + '">' + esc(t('Manage')) + '</button></td>' +
   '</tr>';
 }
 function adminTradersTable(rows) {
   if (!rows.length) return empty(t('No matching purchases'), t('Try changing your filters.'));
-  return '<div class="table-wrap"><table><thead><tr>' +
+  return '<div class="table-wrap"><table class="responsive-table"><thead><tr>' +
     '<th>' + esc(t('Company')) + ' / ' + esc(t('Owner')) + '</th>' +
     '<th>' + esc(t('Team')) + '</th>' +
     '<th>' + esc(t('Volume')) + '</th>' +
@@ -1491,8 +1517,8 @@ function adminBillingPage() {
       (!r.resolved ? btn(t('Approve'), 'admin-company', 'card', 'primary', 'data-id="' + r.company_id + '"') : '') + '</div>').join('') ||
       '<p class="muted">' + esc(t('No requests yet.')) + '</p>') + '</div></section>' +
     '<section class="panel"><div class="panel-head" style="padding-bottom:12px"><h2>' + esc(t('Subscription payment history')) + '</h2></div>' +
-    '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Company')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Payment date & time')) + '</th></tr></thead><tbody>' +
-    ((a.payments || []).map(p => '<tr><td class="cell-main">' + esc(p.companyName) + '</td><td>' + esc(p.plan) + '</td><td class="cell-main">' + money(p.amount) + '</td><td>' + esc(timeText(p.at)) + '</td></tr>').join('') ||
+    '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Company')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Payment date & time')) + '</th></tr></thead><tbody>' +
+    ((a.payments || []).map(p => '<tr><td class="cell-main rt-primary">' + esc(p.companyName) + '</td><td data-label="' + esc(t('Plan')) + '">' + esc(p.plan) + '</td><td class="cell-main" data-label="' + esc(t('Amount (₹)')) + '">' + money(p.amount) + '</td><td data-label="' + esc(t('Payment date & time')) + '">' + esc(timeText(p.at)) + '</td></tr>').join('') ||
       '<tr><td colspan="4" class="muted">' + esc(t('No payments recorded.')) + '</td></tr>') + '</tbody></table></div></section>';
 }
 function adminAutomationPage() {
