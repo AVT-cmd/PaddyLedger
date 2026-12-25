@@ -201,7 +201,6 @@ dialog.purchase-modal .fee-box{padding:5px 10px;gap:10px;border-radius:9px;min-h
 .fee-inline input{width:60px;min-height:28px;height:28px;padding:3px 6px;font-size:13px;border-radius:7px;text-align:right}
 .fee-unit{font-size:11.5px;font-weight:650;color:var(--muted);white-space:nowrap}
 .cc-global-bar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;background:#f3f7ec;border:1px solid #d5e2c4;border-radius:11px;padding:9px 12px}
-.cool-inline input{width:54px}
 .cc-mode-hint{color:#4e634e;font-weight:600;padding:3px 9px;border-radius:999px;background:#e7efdb}
 .cc-mode-hint.active{background:#183e30;color:#e6f1df}
 .inst-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
@@ -216,7 +215,6 @@ dialog.purchase-modal .fee-box{padding:5px 10px;gap:10px;border-radius:9px;min-h
 .inst-title{font-weight:750;font-size:13.5px;color:var(--forest)}
 .inst-card-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .inst-mini-calc{font-weight:650;color:#365e32}
-.inst-cool-tag{font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:#fbe5de;color:#963e2b}
 .inst-remove{width:28px;height:28px;border-radius:8px;background:#f7f2f0;color:var(--red);border-color:#efd6ce}
 .inst-remove .icon{width:14px;height:14px}
 .inst-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px 11px;align-items:start}
@@ -232,7 +230,10 @@ dialog.purchase-modal .fee-box{padding:5px 10px;gap:10px;border-radius:9px;min-h
 .inst-inline-form{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line)}
 .inst-inline-form h4{margin:0 0 8px;font-size:13.5px;color:var(--forest)}
 .calc-row.calc-warn{color:var(--red);font-weight:700}
+.calc-row.calc-info{color:#2f5c2c;font-weight:650}
 .calc-row.calc-muted{color:var(--muted)}
+.threshold-setting{padding-top:6px}
+.threshold-wrap{margin-top:10px;max-width:240px}
 @media(max-width:960px){.inst-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:620px){.inst-grid{grid-template-columns:1fr}.cc-global-bar{gap:8px}}
 .purchase-layout{display:grid;grid-template-columns:minmax(0,1.95fr) minmax(250px,.85fr);gap:18px;align-items:start}

@@ -32,7 +32,7 @@ const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 3000);
 const dataDir = db.dataDir;
 const now = () => new Date().toISOString();
-const defaults = () => ({ bagWeight: 65, marketFee: 23, cashPercent: 1, coolingPeriodDays: 7, varieties: ['Common', 'Grade A', 'Basmati'] });
+const defaults = () => ({ bagWeight: 65, marketFee: 23, cashPercent: 1, extraKgFeeEnabled: false, extraKgThreshold: 15, varieties: ['Common', 'Grade A', 'Basmati'] });
 function fail(status, message) { const e = Error(message); e.status = status; throw e; }
 const transaction = fn => db.tx(fn);
 let initReady = null;
@@ -129,21 +129,13 @@ async function company(id) {
   if (!c) return null;
   const parsed = JSON.parse(c.settings);
   const { pinHash, ...rest } = parsed;
-  const settings = { ...rest, marketFee: rest.marketFee ?? 23, cashPercent: rest.cashPercent ?? 1, coolingPeriodDays: rest.coolingPeriodDays ?? 7 };
+  const settings = { ...rest, marketFee: rest.marketFee ?? 23, cashPercent: rest.cashPercent ?? 1, extraKgFeeEnabled: Boolean(rest.extraKgFeeEnabled), extraKgThreshold: rest.extraKgThreshold ?? 15 };
   return { ...c, settings, hasSettingsPin: Boolean(pinHash), active: !!c.active };
 }
 function optStr(v, max = 160) {
   if (v === undefined || v === null) return '';
   if (typeof v !== 'string') fail(400, 'Invalid text value.');
   return v.trim().slice(0, max);
-}
-function istDayNumber(iso) {
-  return Math.floor((Date.parse(iso) + 5.5 * 3600000) / 86400000);
-}
-function isAfterCoolingPeriod(purchaseAtIso, scheduledAtIso, coolingPeriodDays) {
-  const days = Number(coolingPeriodDays || 0);
-  if (days <= 0) return false;
-  return (istDayNumber(scheduledAtIso) - istDayNumber(purchaseAtIso)) > days;
 }
 function normalizeInstallment(item, seq, ctx) {
   const amount = cents(num(item?.amount, 'Installment #' + seq + ' amount', 0.01, 1e8));
@@ -153,14 +145,12 @@ function normalizeInstallment(item, seq, ctx) {
   const scheduledAt = timestamp(item?.scheduledAt || item?.paidAt || item?.dueAt || now(), status === 'PAID' ? 'Paid On date & time' : 'Due Date & time');
   const notes = optStr(item?.notes, 500);
   const ccPercent = num(item?.ccPercent ?? ctx.defaultCcPercent ?? 1, 'Installment #' + seq + ' CC %', 0, 100);
-  const afterCooling = isAfterCoolingPeriod(ctx.purchaseAt, scheduledAt, ctx.coolingPeriodDays);
   let ccApplicable = false, ccAmount = 0;
   if (ctx.ccOnGpv === true) {
     ccApplicable = false;
     ccAmount = 0;
   } else {
     ccApplicable = item?.ccApplicable === true;
-    if (ccApplicable && afterCooling) fail(400, 'Installment #' + seq + ' is after the cooling period and cannot have CC applied.');
     ccAmount = ccApplicable ? Math.round(amount * ccPercent / 100) : 0;
   }
   const netAmount = amount - ccAmount;
@@ -186,7 +176,6 @@ function calculate(body, settings) {
     ccOnGpv,
     cashApplicable: ccOnGpv,
     cashPercent: num(body.cashPercent ?? settings.cashPercent ?? 1, 'CC percentage', 0, 100),
-    coolingPeriodDays: num(body.coolingPeriodDays ?? settings.coolingPeriodDays ?? 7, 'Cooling period', 0, 365, true),
     purchaseAt: timestamp(body.purchaseAt || now(), 'Purchase date')
   };
   if (!settings.varieties.includes(d.variety)) fail(400, 'Choose a variety from company settings.');
@@ -194,7 +183,11 @@ function calculate(body, settings) {
   if (d.totalKg <= 0) fail(400, 'Purchase weight must be greater than zero.');
   d.quintals = d.totalKg / 100;
   d.gross = cents(d.quintals * d.price);
-  d.marketFee = d.feesApplicable ? cents(d.bags * d.marketFeeRate) : 0;
+  d.extraKgFeeEnabled = Boolean(settings.extraKgFeeEnabled);
+  d.extraKgThreshold = Number(settings.extraKgThreshold ?? 15);
+  d.extraFeeBag = (d.extraKgFeeEnabled && d.extraKgThreshold > 0 && d.extraKg >= d.extraKgThreshold) ? 1 : 0;
+  d.feeBags = d.bags + d.extraFeeBag;
+  d.marketFee = d.feesApplicable ? cents(d.feeBags * d.marketFeeRate) : 0;
   d.gpvCash = d.ccOnGpv ? Math.round(d.gross * d.cashPercent / 100) : 0;
   d.installmentCash = 0;
   d.cash = d.gpvCash;
@@ -212,7 +205,6 @@ async function recalcPurchaseTotals(purchaseId) {
   const ccOnGpv = d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0));
   d.ccOnGpv = Boolean(ccOnGpv);
   d.cashApplicable = d.ccOnGpv;
-  d.coolingPeriodDays = d.coolingPeriodDays ?? 7;
   d.gpvCash = d.ccOnGpv ? Math.round(Number(d.gross || 0) * Number(d.cashPercent ?? 1) / 100) : 0;
   d.installmentCash = d.ccOnGpv ? 0 : (
     insts.reduce((s, x) => s + Number(x.cc_amount || 0), 0) +
@@ -332,7 +324,6 @@ async function serializePurchase(p) {
   }));
   const d = JSON.parse(p.details);
   const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
-  const coolingPeriodDays = d.coolingPeriodDays ?? 7;
   const totalPaid = payments.reduce((s, x) => s + x.amount, 0);
   const paidGross = payments.reduce((s, x) => s + x.grossAmount, 0);
   const due = Math.max(0, d.net - totalPaid), overpaid = Math.max(0, totalPaid - d.net);
@@ -356,7 +347,7 @@ async function serializePurchase(p) {
   const creator = await db.get('SELECT name FROM users WHERE id=?', [p.created_by]);
   return { id: p.id, revision: Number(p.revision), createdAt: p.created_at, createdBy: p.created_by,
     employee: creator ? creator.name : '—',
-    ...d, ccOnGpv, cashApplicable: ccOnGpv, coolingPeriodDays,
+    ...d, ccOnGpv, cashApplicable: ccOnGpv,
     dueAt: p.due_at, commitments, installments, payments, paid: totalPaid, paidGross, due, overpaid,
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Paid' : totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
     overdue };
@@ -439,7 +430,7 @@ async function addPurchase(cid, uid, body) {
     const d = calculate(body, c.settings);
     if (Array.isArray(body.installments)) {
       if (body.installments.length > 50) fail(400, 'Maximum 50 installments allowed.');
-      const ctx = { ccOnGpv: d.ccOnGpv, defaultCcPercent: d.cashPercent, coolingPeriodDays: d.coolingPeriodDays, purchaseAt: d.purchaseAt };
+      const ctx = { ccOnGpv: d.ccOnGpv, defaultCcPercent: d.cashPercent };
       const normalized = body.installments.map((item, idx) => normalizeInstallment(item, idx + 1, ctx));
       const totalInstGross = normalized.reduce((s, x) => s + x.amount, 0);
       if (totalInstGross > d.gross) fail(400, 'Total of all installments cannot exceed Gross Purchase Value (GPV).');
@@ -1008,9 +999,14 @@ async function api(req, res, url) {
     if (!Array.isArray(b.varieties) || b.varieties.length < 1 || b.varieties.length > 100) fail(400, 'Add at least one variety.');
     const existingRow = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
     const existingParsed = existingRow ? JSON.parse(existingRow.settings) : {};
+    const extraKgFeeEnabled = b.extraKgFeeEnabled !== undefined ? Boolean(b.extraKgFeeEnabled) : Boolean(existingParsed.extraKgFeeEnabled);
+    const extraKgThreshold = (extraKgFeeEnabled || b.extraKgThreshold !== undefined)
+      ? num(b.extraKgThreshold ?? existingParsed.extraKgThreshold ?? 15, 'Extra KG Threshold', 0.01, 1000)
+      : Number(existingParsed.extraKgThreshold ?? 15);
     const settings = { bagWeight: num(b.bagWeight, 'Weight per bag', .01, 1000), marketFee: num(b.marketFee ?? 23, 'MF per bag', 0, 1e5),
       cashPercent: num(b.cashPercent, 'CC', 0, 100),
-      coolingPeriodDays: num(b.coolingPeriodDays ?? existingParsed.coolingPeriodDays ?? 7, 'Cooling period', 0, 365, true),
+      extraKgFeeEnabled,
+      extraKgThreshold,
       varieties: [...new Set(b.varieties.map(x => str(x, 'Variety', 80)))] };
     if (existingParsed.pinHash) settings.pinHash = existingParsed.pinHash;
     await db.run('UPDATE companies SET name=?,settings=? WHERE id=?', [str(b.name, 'Company name'), JSON.stringify(settings), c.id]);
@@ -1105,11 +1101,10 @@ async function api(req, res, url) {
         const current = await getPurchase(id, c.id);
         const d = JSON.parse(current.details);
         const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
-        const coolingPeriodDays = d.coolingPeriodDays ?? 7;
         const existingInsts = await db.all('SELECT * FROM purchase_installments WHERE purchase_id=? ORDER BY seq, id', [id]);
         const standalone = await db.all('SELECT * FROM payments WHERE purchase_id=? AND installment_id IS NULL', [id]);
         const nextSeq = existingInsts.length ? Math.max(...existingInsts.map(x => Number(x.seq))) + 1 : 1;
-        const norm = normalizeInstallment(b, nextSeq, { ccOnGpv, defaultCcPercent: d.cashPercent ?? 1, coolingPeriodDays, purchaseAt: d.purchaseAt });
+        const norm = normalizeInstallment(b, nextSeq, { ccOnGpv, defaultCcPercent: d.cashPercent ?? 1 });
         const existingGross = existingInsts.reduce((s, x) => s + Number(x.amount || 0), 0) +
           standalone.reduce((s, x) => s + Number(x.gross_amount || x.amount || 0), 0);
         if (existingGross + norm.amount > Number(d.gross || 0)) fail(400, 'Total of all installments cannot exceed Gross Purchase Value (GPV).');
@@ -1172,7 +1167,6 @@ async function api(req, res, url) {
         const current = await getPurchase(id, c.id);
         const d = JSON.parse(current.details);
         const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
-        const coolingPeriodDays = d.coolingPeriodDays ?? 7;
         const norm = normalizeInstallment({
           amount: b.amount !== undefined ? b.amount : Number(inst.amount) / 100,
           method: b.method || inst.method,
@@ -1181,7 +1175,7 @@ async function api(req, res, url) {
           ccApplicable: b.ccApplicable !== undefined ? b.ccApplicable === true : Boolean(inst.cc_applicable),
           ccPercent: b.ccPercent !== undefined ? b.ccPercent : Number(inst.cc_percent),
           notes: b.notes !== undefined ? b.notes : inst.notes
-        }, Number(inst.seq), { ccOnGpv, defaultCcPercent: d.cashPercent ?? 1, coolingPeriodDays, purchaseAt: d.purchaseAt });
+        }, Number(inst.seq), { ccOnGpv, defaultCcPercent: d.cashPercent ?? 1 });
         const otherInsts = await db.all('SELECT * FROM purchase_installments WHERE purchase_id=? AND id<>?', [id, instParam]);
         const standalone = await db.all('SELECT * FROM payments WHERE purchase_id=? AND installment_id IS NULL', [id]);
         const otherGross = otherInsts.reduce((s, x) => s + Number(x.amount || 0), 0) +
@@ -1285,7 +1279,7 @@ async function api(req, res, url) {
         if (existingInsts.length > 0 && totalExistingGross > updated.gross) {
           fail(400, 'Total of existing installments exceeds the updated Gross Purchase Value (GPV).');
         }
-        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','ccOnGpv','cashApplicable','cashPercent','coolingPeriodDays','purchaseAt'];
+        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','extraFeeBag','feeBags','marketFee','ccOnGpv','cashApplicable','cashPercent','purchaseAt'];
         changedList = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
         await db.run('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
         await recalcPurchaseTotals(id);

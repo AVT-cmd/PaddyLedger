@@ -72,15 +72,6 @@ function parseDMYTimeToIso(dmy, hm, label = 'Date & time') {
   if (!Number.isFinite(dt.getTime())) throw Error(label + ': ' + t('Use DD/MM/YYYY date format.'));
   return dt.toISOString();
 }
-function calendarDaysDiffLocal(purchaseAtInput, instDmy) {
-  const pDate = purchaseAtInput ? new Date(purchaseAtInput) : new Date();
-  const ymd = dmyToYmd(instDmy);
-  if (!Number.isFinite(pDate.getTime()) || !ymd) return 0;
-  const pDay = Date.UTC(pDate.getFullYear(), pDate.getMonth(), pDate.getDate());
-  const [y, m, d] = ymd.split('-').map(Number);
-  const iDay = Date.UTC(y, m - 1, d);
-  return Math.floor((iDay - pDay) / 86400000);
-}
 function localInput(d = new Date()) {
   const x = new Date(d);
   return new Date(x.getTime() - x.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -514,14 +505,20 @@ function commitChips(p) {
 }
 function purchaseCalcBalancePaise(f) {
   const v = formValues(f);
+  const cfg = S.company?.settings || {};
   const mfEnabled = f.elements.feesApplicable.checked;
   const ccOnGpv = Boolean(f.elements.ccOnGpv ? f.elements.ccOnGpv.checked : f.elements.cashApplicable?.checked);
-  const kg = (+v.bags || 0) * (+v.bagWeight || 0) + (+v.extraKg || 0), gross = Math.round(kg / 100 * (+v.price || 0) * 100);
-  const marketFee = mfEnabled ? Math.round((+v.bags || 0) * (+v.marketFeeRate || 0) * 100) : 0;
+  const bags = +v.bags || 0, extraKg = +v.extraKg || 0;
+  const extraFeeEnabled = Boolean(cfg.extraKgFeeEnabled);
+  const extraThreshold = Number(cfg.extraKgThreshold ?? 15);
+  const extraFeeBag = (extraFeeEnabled && extraThreshold > 0 && extraKg >= extraThreshold) ? 1 : 0;
+  const feeBags = bags + extraFeeBag;
+  const kg = bags * (+v.bagWeight || 0) + extraKg, gross = Math.round(kg / 100 * (+v.price || 0) * 100);
+  const marketFee = mfEnabled ? Math.round(feeBags * (+v.marketFeeRate || 0) * 100) : 0;
   const gpvCash = ccOnGpv ? Math.round(gross * (+v.cashPercent || 0) / 100) : 0;
   const cash = gpvCash;
   const net = gross - marketFee - cash;
-  return { kg, gross, marketFee, gpvCash, ccOnGpv, cash, net, paid: 0, balance: Math.max(0, net) };
+  return { bags, extraKg, extraFeeBag, feeBags, kg, gross, marketFee, gpvCash, ccOnGpv, cash, net, paid: 0, balance: Math.max(0, net) };
 }
 function card(p) {
   const amountLabel = t(p.overpaid ? 'Overpaid' : 'Outstanding');
@@ -826,8 +823,7 @@ function installmentCardHtml(idx, data = {}) {
   return '<div class="inst-card ' + (status === 'PAID' ? 'inst-paid' : 'inst-due') + '" data-inst-card>' +
     '<div class="inst-card-head">' +
       '<div class="inst-card-title"><span class="inst-title">' + esc(t('Installment #{n}', { n: idx })) + '</span>' +
-      '<span class="badge inst-status-pill ' + (status === 'PAID' ? '' : 'partial') + '">' + esc(t(status)) + '</span>' +
-      '<span class="inst-cool-tag" style="display:none"></span></div>' +
+      '<span class="badge inst-status-pill ' + (status === 'PAID' ? '' : 'partial') + '">' + esc(t(status)) + '</span></div>' +
       '<div class="inst-card-right"><span class="inst-mini-calc small muted"></span>' +
       '<button type="button" class="icon-btn inst-remove" data-action="remove-installment" aria-label="' + esc(t('Remove')) + '">' + icon('close') + '</button></div>' +
     '</div>' +
@@ -861,8 +857,6 @@ function syncInstallmentsUI(form) {
   if (!form || !form.querySelectorAll) return { totalInstGross: 0, totalInstNet: 0, instCC: 0, paidNet: 0, paidGross: 0, paidCC: 0, dueNet: 0, count: 0 };
   const opLocked = Boolean(form.elements.actedBy && (form.classList ? form.classList.contains('form-locked') : !Number(form.elements.actedBy.value)));
   const ccOnGpv = Boolean(form.elements.ccOnGpv?.checked);
-  const coolingDays = Number(form.elements.coolingPeriodDays?.value ?? 7);
-  const purchaseAtVal = form.elements.purchaseAt?.value || '';
   const cards = [...form.querySelectorAll('[data-inst-card]')];
   const emptyEl = form.querySelector ? form.querySelector('#inst-empty') : null;
   if (emptyEl) emptyEl.style.display = cards.length ? 'none' : 'block';
@@ -886,14 +880,6 @@ function syncInstallmentsUI(form) {
     if (rmBtn) rmBtn.disabled = opLocked;
     const dtLabel = card.querySelector('.inst-dt-label');
     if (dtLabel) dtLabel.innerHTML = esc(t(isPaid ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span>';
-    const dmyVal = card.querySelector('.inst-date')?.value || '';
-    const daysDiff = calendarDaysDiffLocal(purchaseAtVal, dmyVal);
-    const afterCooling = coolingDays > 0 && dmyToYmd(dmyVal) && daysDiff > coolingDays;
-    const coolTag = card.querySelector('.inst-cool-tag');
-    if (coolTag) {
-      coolTag.style.display = afterCooling ? 'inline-flex' : 'none';
-      coolTag.textContent = t('After cooling period');
-    }
     const ccBox = card.querySelector('.inst-cc');
     const ccPctEl = card.querySelector('.inst-cc-pct');
     const ccNote = card.querySelector('.inst-cc-note');
@@ -903,11 +889,6 @@ function syncInstallmentsUI(form) {
         ccBox.disabled = true;
         ccPctEl.disabled = true;
         if (ccNote) ccNote.textContent = t('Disabled (CC on GPV)');
-      } else if (afterCooling) {
-        ccBox.checked = false;
-        ccBox.disabled = true;
-        ccPctEl.disabled = true;
-        if (ccNote) ccNote.textContent = t('No CC after cooling period');
       } else {
         if (ccBox.disabled && ccBox.dataset.userCc === '1') ccBox.checked = true;
         ccBox.disabled = opLocked;
@@ -917,7 +898,7 @@ function syncInstallmentsUI(form) {
     }
     const amtPaise = Math.round((+card.querySelector('.inst-amount')?.value || 0) * 100);
     const pct = Number(ccPctEl?.value ?? 1);
-    const applyCc = !ccOnGpv && !afterCooling && Boolean(ccBox?.checked);
+    const applyCc = !ccOnGpv && Boolean(ccBox?.checked);
     const ccAmt = applyCc ? Math.round(amtPaise * pct / 100) : 0;
     const netAmt = amtPaise - ccAmt;
     totalInstGross += amtPaise;
@@ -955,12 +936,14 @@ function purchaseForm(p) {
   const s = S.company.settings, d = p || {
     farmer: '', location: '', phone: '', farmerEmail: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
     variety: '', feesApplicable: true, marketFeeRate: s.marketFee ?? 23, ccOnGpv: false, cashPercent: s.cashPercent ?? 1,
-    coolingPeriodDays: s.coolingPeriodDays ?? 7, purchaseAt: new Date()
+    purchaseAt: new Date()
   };
   const marketFeeRate = d.marketFeeRate ?? (s.marketFee ?? 23);
   const ccOnGpv = p ? Boolean(d.ccOnGpv ?? d.cashApplicable) : false;
   const cashPercent = d.cashPercent ?? (s.cashPercent ?? 1);
-  const coolingPeriodDays = d.coolingPeriodDays ?? (s.coolingPeriodDays ?? 7);
+  const mfRuleNote = s.extraKgFeeEnabled
+    ? t('Extra kg ≥ {n} kg counts as +1 fee bag.', { n: count(s.extraKgThreshold ?? 15) })
+    : t('Per-bag fees exclude extra kg.');
   const editInstSummary = p && Array.isArray(p.installments) && p.installments.length
     ? '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + '</h3><span class="muted small">' + esc(t('Manage installments in Update Payment.')) + '</span></div>' +
       commitChips(p) + '</div>'
@@ -981,7 +964,7 @@ function purchaseForm(p) {
     field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1" placeholder="0"') +
     field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'min="0" step="0.001" placeholder="0"') +
     field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
-    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
+    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees')) + '</h3><span class="muted small">' + esc(mfRuleNote) + '</span></div>' +
     '<div class="fee-boxes">' +
     '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '><span>' + esc(t('Market fees')) + '</span></label>' +
     '<div id="mf-field" class="fee-inline"><input id="f-marketFeeRate" name="marketFeeRate" type="number" value="' + esc(marketFeeRate) + '" min="0" step="0.01" required aria-label="' + esc(t('MF per bag (₹)')) + '"><span class="fee-unit">₹/bag</span></div></div>' +
@@ -989,7 +972,6 @@ function purchaseForm(p) {
     '<div class="form-section"><div class="cc-global-bar">' +
       '<label class="checkline"><input type="checkbox" name="ccOnGpv" ' + (ccOnGpv ? 'checked' : '') + '><span>' + esc(t('CC on GPV')) + '</span></label>' +
       '<div class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('CC (%)')) + '"><span class="fee-unit">%</span></div>' +
-      '<div class="fee-inline cool-inline"><span class="fee-unit">' + esc(t('Cooling period')) + '</span><input id="f-coolingPeriodDays" name="coolingPeriodDays" type="number" value="' + esc(coolingPeriodDays) + '" min="0" max="365" step="1" aria-label="' + esc(t('Cooling period (days)')) + '"><span class="fee-unit">' + esc(t('days')) + '</span></div>' +
       '<span id="cc-mode-hint" class="cc-mode-hint small"></span>' +
     '</div></div>' +
     (!p ? '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + '</h3>' +
@@ -1012,12 +994,11 @@ function updateCalc() {
   if (mfField) mfField.style.display = mfEnabled ? 'inline-flex' : 'none';
   if (f.elements.marketFeeRate) f.elements.marketFeeRate.disabled = opLocked || !mfEnabled;
   if (f.elements.cashPercent) f.elements.cashPercent.disabled = opLocked;
-  if (f.elements.coolingPeriodDays) f.elements.coolingPeriodDays.disabled = opLocked;
   const hint = document.querySelector('#cc-mode-hint');
   if (hint) {
     hint.textContent = ccOnGpv
       ? t('CC applies on full GPV. Individual installment CC is disabled.')
-      : t('Individual CC applies per installment before cooling period.');
+      : t('Individual CC applies per installment.');
     hint.classList?.toggle('active', ccOnGpv);
   }
   const addBtn = f.querySelector ? f.querySelector('[data-action="add-installment"]') : null;
@@ -1025,7 +1006,7 @@ function updateCalc() {
   const instStats = syncInstallmentsUI(f);
   const editId = Number(f.dataset?.id || 0);
   const editPurchase = editId ? S.purchases.find(x => x.id === editId) : null;
-  const { kg, gross, marketFee, gpvCash } = purchaseCalcBalancePaise(f);
+  const { bags, extraKg, extraFeeBag, feeBags, kg, gross, marketFee, gpvCash } = purchaseCalcBalancePaise(f);
   const existingPaidCC = (!ccOnGpv && editPurchase && Array.isArray(editPurchase.installments))
     ? editPurchase.installments.reduce((s, x) => s + Number(x.ccAmount || 0), 0)
     : 0;
@@ -1036,10 +1017,16 @@ function updateCalc() {
   const ccLabel = ccOnGpv
     ? t('CC') + ' (GPV ' + count(f.elements.cashPercent?.value || 0) + '%)'
     : t('CC') + ' (' + t('Installments') + ')';
-  let rowsHtml = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
+  const mfLabel = mfEnabled && feeBags > 0
+    ? t('Total market fees (MF)') + ' (' + count(feeBags) + ' ' + t('bags') + ')'
+    : t('Total market fees (MF)');
+  let rowsHtml = '<div class="calc-row"><span>' + esc(t('Actual bags')) + '</span><b>' + esc(count(bags)) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Extra kg')) + '</span><b>' + esc(t('{n} kg', { n: count(extraKg) })) + '</b></div>' +
+    (mfEnabled && extraFeeBag > 0 ? '<div class="calc-row calc-info"><span>' + esc(t('Additional fee bag')) + '</span><b>' + esc(t('+1 ({n} fee bags)', { n: count(feeBags) })) + '</b></div>' : '') +
+    '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
     esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(gross) + '</b></div>' +
-    '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + '</span><b>' + money(marketFee) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(mfLabel) + '</span><b>' + money(marketFee) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(ccLabel) + '</span><b>' + money(totalCC) + '</b></div>' +
     '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(net) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Total paid')) + '</span><b>' + money(paidNet) + '</b></div>';
@@ -1077,10 +1064,6 @@ function syncSingleInstallmentForm(form) {
       b.disabled = opLocked;
     });
   }
-  const dmyVal = form.elements.dateDmy?.value || '';
-  const daysDiff = calendarDaysDiffLocal(p.purchaseAt, dmyVal);
-  const coolingDays = Number(p.coolingPeriodDays ?? 7);
-  const afterCooling = coolingDays > 0 && dmyToYmd(dmyVal) && daysDiff > coolingDays;
   const ccBox = form.elements.ccApplicable;
   const ccPctEl = form.elements.ccPercent;
   const ccNote = form.querySelector ? form.querySelector('.inst-cc-note') : null;
@@ -1088,9 +1071,6 @@ function syncSingleInstallmentForm(form) {
     if (p.ccOnGpv) {
       ccBox.checked = false; ccBox.disabled = true; ccPctEl.disabled = true;
       if (ccNote) ccNote.textContent = t('Disabled (CC on GPV)');
-    } else if (afterCooling) {
-      ccBox.checked = false; ccBox.disabled = true; ccPctEl.disabled = true;
-      if (ccNote) ccNote.textContent = t('No CC after cooling period');
     } else {
       ccBox.disabled = opLocked;
       ccPctEl.disabled = opLocked || !ccBox.checked;
@@ -1100,7 +1080,7 @@ function syncSingleInstallmentForm(form) {
   const preview = form.querySelector ? form.querySelector('.inst-single-preview') : null;
   if (preview) {
     const amt = Math.round((+form.elements.amount?.value || 0) * 100);
-    const ccAmt = (!p.ccOnGpv && !afterCooling && ccBox?.checked) ? Math.round(amt * Number(ccPctEl?.value || 0) / 100) : 0;
+    const ccAmt = (!p.ccOnGpv && ccBox?.checked) ? Math.round(amt * Number(ccPctEl?.value || 0) / 100) : 0;
     preview.textContent = amt > 0 ? t('CC') + ': ' + money(ccAmt) + ' · ' + t('Net') + ': ' + money(amt - ccAmt) : '';
   }
 }
@@ -1174,7 +1154,7 @@ function paymentForm(p, activeInstAction = null) {
     : '<p class="muted small">' + esc(t('No installments recorded yet.')) + '</p>';
   const ccModeLabel = p.ccOnGpv ? t('CC') + ' (GPV ' + count(p.cashPercent ?? 1) + '%)' : t('CC') + ' (' + t('Installments') + ')';
   modal(t('Update payment'),
-    '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + ' · ' + esc(t('Cooling period')) + ': ' + count(p.coolingPeriodDays ?? 7) + ' ' + esc(t('days')) + '</p>' +
+    '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + '</p>' +
     '<div class="calc">' +
       '<div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) + '</b></div>' +
       '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + '</span><b>' + money(mfPaise) + '</b></div>' +
@@ -1201,13 +1181,14 @@ function paymentForm(p, activeInstAction = null) {
 }
 const fieldNames = {
   farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Remarks', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
-  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', ccOnGpv: 'CC on GPV', cashApplicable: 'CC applicable',
-  cashPercent: 'CC %', coolingPeriodDays: 'Cooling period (days)', purchaseAt: 'Purchase date'
+  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', extraFeeBag: 'Additional fee bag', feeBags: 'Fee-counted bags', marketFee: 'Total market fees', ccOnGpv: 'CC on GPV', cashApplicable: 'CC applicable',
+  cashPercent: 'CC %', purchaseAt: 'Purchase date'
 };
 function changeValue(key, v) {
   if (v === null || v === undefined || v === '') return '—';
   if (key === 'purchaseAt' || key === 'dueAt') return timeText(v);
   if (['price', 'marketFeeRate'].includes(key)) return money(Number(v) * 100);
+  if (key === 'marketFee') return money(Number(v));
   if (typeof v === 'boolean') return t(v ? 'Yes' : 'No');
   return String(v);
 }
@@ -1225,6 +1206,7 @@ function detailForm(p) {
   const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
   const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Farmer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
+  ...(p.feesApplicable && Number(p.extraFeeBag || 0) > 0 ? [[t('Fee-counted bags'), t('{n} (+1 extra)', { n: count(p.feeBags ?? (p.bags + 1)) })]] : []),
   [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Gross Purchase Value (GPV)'), money(p.gross)],
   [t('Market fees (MF)'), money(mfPaise)], [t('CC'), money(p.cash)], [t('Net payable'), money(p.net)],
   [t('Paid'), money(p.paid)], [t('Outstanding'), money(p.due)], [t('Recorded by'), p.employee], ...(p.notes ? [[t('Remarks'), p.notes]] : [])];
@@ -1258,7 +1240,7 @@ function receiptForm(p) {
     '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Weight')) + '</small><b>' + count(p.bags) + ' × ' + esc(t('{n} kg', { n: count(p.bagWeight) })) +
     ' + ' + esc(t('{n} kg', { n: count(p.extraKg) })) + ' = ' + esc(t('{n} kg', { n: count(p.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(p.quintals) })) + ')</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' +
     money(p.price * 100) + '</b></div></div><div class="calc"><div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) +
-    '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + ' (' + money(mfRate * 100) + '/bag)</span><b>− ' + money(mfPaise) + '</b></div>' : '') +
+    '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + ' (' + (Number(p.extraFeeBag || 0) > 0 ? count(p.feeBags ?? (p.bags + 1)) + ' ' + esc(t('bags')) + ' · +1 · ' : '') + money(mfRate * 100) + '/bag)</span><b>− ' + money(mfPaise) + '</b></div>' : '') +
     (hasCash ? '<div class="calc-row"><span>' + ccReceiptLabel + '</span><b>− ' + money(p.cash) + '</b></div>' : '') +
     '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
     '<div class="calc-row"><span>' + esc(t('Total paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
@@ -1349,7 +1331,12 @@ function settingsCompanyPanel() {
     '</div></div><div class="form-section"><h3>' + esc(t('Market fee defaults')) + '</h3><div class="form-grid">' +
     field(t('MF per bag (₹)'), 'marketFee', s.marketFee ?? 23, 'number', 'required min="0" step="0.01"') +
     field(t('CC (%)'), 'cashPercent', s.cashPercent ?? 1, 'number', 'required min="0" max="100" step="0.01"') +
-    field(t('Cooling period (days)'), 'coolingPeriodDays', s.coolingPeriodDays ?? 7, 'number', 'required min="0" max="365" step="1"') +
+    '<div class="field full threshold-setting">' +
+      '<label class="checkline"><input type="checkbox" id="f-extraKgFeeEnabled" name="extraKgFeeEnabled"' + (s.extraKgFeeEnabled ? ' checked' : '') + '><span>' + esc(t("Extra KG's Limit for BAG")) + '</span></label>' +
+      '<div id="extra-kg-threshold-wrap" class="threshold-wrap" style="display:' + (s.extraKgFeeEnabled ? 'block' : 'none') + '">' +
+        field(t('Extra KG Threshold'), 'extraKgThreshold', s.extraKgThreshold ?? 15, 'number', (s.extraKgFeeEnabled ? 'required ' : 'disabled ') + 'min="0.01" max="1000" step="0.01"') +
+      '</div>' +
+    '</div>' +
     '</div></div><div class="form-section"><h3>' + esc(t('Paddy varieties')) + '</h3><div class="field"><label for="varieties">' + esc(t('One variety per line')) + '</label>' +
     '<textarea name="varieties" id="varieties" required>' + esc(s.varieties.join('\n')) + '</textarea></div></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">' + esc(t('Save settings')) + '</button></div></form>' +
@@ -1879,6 +1866,13 @@ document.addEventListener('keydown', e => {
 document.addEventListener('change', e => {
   const id = e.target.id;
   if (id === 'lang-select') { S.lang = setLang(e.target.value); render(); return; }
+  if (id === 'f-extraKgFeeEnabled') {
+    const wrap = document.querySelector('#extra-kg-threshold-wrap');
+    const inp = document.querySelector('#f-extraKgThreshold');
+    if (wrap) wrap.style.display = e.target.checked ? 'block' : 'none';
+    if (inp) { inp.disabled = !e.target.checked; inp.required = e.target.checked; }
+    return;
+  }
   if (id === 'f-commitCount') {
     const pf = e.target.closest('#purchase-form'), cf = e.target.closest('#commit-form');
     const container = document.querySelector('#commit-rows');
@@ -1964,7 +1958,6 @@ document.addEventListener('submit', async e => {
         v.cashApplicable = v.ccOnGpv;
         v.marketFeeRate = f.elements.marketFeeRate.value;
         v.cashPercent = f.elements.cashPercent.value;
-        v.coolingPeriodDays = f.elements.coolingPeriodDays?.value ?? 7;
         if (v.extraKg === '') v.extraKg = '0';
         v.farmerEmail = (v.farmerEmail || '').trim();
         const original = S.purchases.find(p => p.id === Number(id));
@@ -2047,6 +2040,8 @@ document.addEventListener('submit', async e => {
         await api('team/' + f.dataset.id, 'PATCH', { pin: v.pin }); dialog.close(); await refresh(); render(); toast(t('Employee PIN updated.')); break;
       case 'settings-form':
         v.varieties = v.varieties.split('\n').map(x => x.trim()).filter(Boolean);
+        v.extraKgFeeEnabled = Boolean(f.elements.extraKgFeeEnabled?.checked);
+        v.extraKgThreshold = f.elements.extraKgThreshold?.value || (S.company.settings.extraKgThreshold ?? 15);
         await api('settings', 'PUT', v); await refresh(); render(); toast(t('Settings saved.')); break;
       case 'admin-company-form':
         v.expires = iso(v.expires); v.active = f.elements.active.checked;

@@ -232,21 +232,24 @@ test('Company purchase, payments, edits and isolation', async () => {
     const a3 = await call('login','POST',{email:'a@example.com',password:'ownerreset123'},null,'10.0.0.3');
     assert.equal(a3.status, 200);
 
-    // Scenario A: Individual Installment CC + Cooling Period (₹5,00,000 farmer example)
+    // Scenario A: Individual Installment CC (manual cooling period; user controls CC per installment)
     const todayIso = new Date().toISOString();
     const tomorrowIso = new Date(Date.now() + 86400000).toISOString();
     const afterCoolingIso = new Date(Date.now() + 10 * 86400000).toISOString();
     const baseFiveLakh = {
       farmer: 'Venkatesh', location: 'Guntur', price: 2000, bags: 250, bagWeight: 100, extraKg: 0,
-      variety: 'Common', feesApplicable: false, ccOnGpv: false, cashPercent: 1, coolingPeriodDays: 7, purchaseAt: todayIso,
+      variety: 'Common', feesApplicable: false, ccOnGpv: false, cashPercent: 1, purchaseAt: todayIso,
       actorPin: '4321'
     };
-    // Reject CC after cooling period
-    const badCooling = await call('purchases', 'POST', {
+    // Manual cooling period: +10 day installment with CC checked is allowed
+    const manualCcRes = await call('purchases', 'POST', {
       ...baseFiveLakh,
       installments: [{ amount: 300000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: true, ccPercent: 1 }]
     }, a3.cookie, '10.0.0.4');
-    assert.equal(badCooling.status, 400);
+    assert.equal(manualCcRes.status, 201);
+    const manualCcPurchase = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === manualCcRes.data.id);
+    assert.equal(manualCcPurchase.installments[0].ccApplicable, true);
+    assert.equal(manualCcPurchase.installments[0].ccAmount, 300000);
     // Reject installments exceeding GPV
     const badCap = await call('purchases', 'POST', {
       ...baseFiveLakh,
@@ -325,6 +328,53 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal(pGpv.installments[1].ccAmount, 0);
     assert.equal(pGpv.paid, 10000000);
     assert.equal(pGpv.due, 39500000);
+
+    // Extra KG's Limit for BAG setting (per company) & market fee calculation
+    assert.equal((await call('data', 'GET', null, b.cookie)).data.company.settings.extraKgFeeEnabled, false);
+    assert.equal((await call('data', 'GET', null, b.cookie)).data.company.settings.extraKgThreshold, 15);
+    assert.equal((await call('settings', 'PUT', {
+      name: 'Farm A', bagWeight: 65, marketFee: 23, cashPercent: 1,
+      extraKgFeeEnabled: true, extraKgThreshold: 15, varieties: ['Common', 'Grade A']
+    }, a3.cookie, '10.0.0.6')).status, 200);
+    assert.equal((await call('data', 'GET', null, a3.cookie)).data.company.settings.extraKgFeeEnabled, true);
+    assert.equal((await call('data', 'GET', null, a3.cookie)).data.company.settings.extraKgThreshold, 15);
+    assert.equal((await call('data', 'GET', null, b.cookie)).data.company.settings.extraKgFeeEnabled, false);
+    const feeBase = { farmer: 'Satish', location: 'Kakinada', price: 2000, bags: 40, bagWeight: 65, variety: 'Common', feesApplicable: true, marketFeeRate: 23, ccOnGpv: false, actorPin: '4321' };
+    const r10 = await call('purchases', 'POST', { ...feeBase, extraKg: 10 }, a3.cookie, '10.0.0.6');
+    const r15 = await call('purchases', 'POST', { ...feeBase, extraKg: 15 }, a3.cookie, '10.0.0.6');
+    const r30 = await call('purchases', 'POST', { ...feeBase, extraKg: 30 }, a3.cookie, '10.0.0.6');
+    assert.equal(r10.status, 201); assert.equal(r15.status, 201); assert.equal(r30.status, 201);
+    const aRows = (await call('data', 'GET', null, a3.cookie)).data.purchases;
+    const p10 = aRows.find(x => x.id === r10.data.id);
+    const p15 = aRows.find(x => x.id === r15.data.id);
+    const p30 = aRows.find(x => x.id === r30.data.id);
+    assert.equal(p10.totalKg, 2610); assert.equal(p10.extraFeeBag, 0); assert.equal(p10.feeBags, 40); assert.equal(p10.marketFee, 92000);
+    assert.equal(p15.totalKg, 2615); assert.equal(p15.quintals, 26.15); assert.equal(p15.bags, 40); assert.equal(p15.extraKg, 15);
+    assert.equal(p15.extraFeeBag, 1); assert.equal(p15.feeBags, 41); assert.equal(p15.marketFee, 94300);
+    assert.equal(p30.totalKg, 2630); assert.equal(p30.bags, 40); assert.equal(p30.extraKg, 30);
+    assert.equal(p30.extraFeeBag, 1); assert.equal(p30.feeBags, 41); assert.equal(p30.marketFee, 94300);
+    // Edit 40+10 kg -> 40+15 kg and verify audit history tracks feeBags & marketFee
+    assert.equal((await call('purchases/' + p10.id, 'PATCH', { ...feeBase, extraKg: 15 }, a3.cookie, '10.0.0.6')).status, 200);
+    const p10Edited = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === p10.id);
+    assert.equal(p10Edited.extraFeeBag, 1); assert.equal(p10Edited.feeBags, 41); assert.equal(p10Edited.marketFee, 94300);
+    const p10Audit = (await call('purchases/' + p10.id + '/audit', 'GET', null, a3.cookie)).data.audit;
+    assert.ok(p10Audit.some(a => Array.isArray(a.changes) && a.changes.some(c => c.field === 'feeBags' && c.old === 40 && c.new === 41)));
+    assert.ok(p10Audit.some(a => Array.isArray(a.changes) && a.changes.some(c => c.field === 'marketFee' && c.old === 92000 && c.new === 94300)));
+    // Company B remains unaffected (setting disabled)
+    const b30 = await call('purchases', 'POST', { farmer: 'B Farmer', location: 'Eluru', price: 2000, bags: 40, bagWeight: 65, extraKg: 30, variety: 'Common', feesApplicable: true, marketFeeRate: 23, ccOnGpv: false }, b.cookie, '10.0.0.7');
+    assert.equal(b30.status, 201);
+    const pb30 = (await call('data', 'GET', null, b.cookie)).data.purchases.find(x => x.id === b30.data.id);
+    assert.equal(pb30.extraFeeBag, 0); assert.equal(pb30.feeBags, 40); assert.equal(pb30.marketFee, 92000);
+    // Change Company A threshold to 20 kg -> 15 kg no longer adds fee bag, 20 kg does
+    assert.equal((await call('settings', 'PUT', {
+      name: 'Farm A', bagWeight: 65, marketFee: 23, cashPercent: 1,
+      extraKgFeeEnabled: true, extraKgThreshold: 20, varieties: ['Common', 'Grade A']
+    }, a3.cookie, '10.0.0.6')).status, 200);
+    const r20_15 = await call('purchases', 'POST', { ...feeBase, extraKg: 15 }, a3.cookie, '10.0.0.6');
+    const r20_20 = await call('purchases', 'POST', { ...feeBase, extraKg: 20 }, a3.cookie, '10.0.0.6');
+    const aRows2 = (await call('data', 'GET', null, a3.cookie)).data.purchases;
+    assert.equal(aRows2.find(x => x.id === r20_15.data.id).feeBags, 40);
+    assert.equal(aRows2.find(x => x.id === r20_20.data.id).feeBags, 41);
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
@@ -349,11 +399,11 @@ test('Workspace screens render with sample records', () => {
   vm.runInContext(`
     S.user={id:1,companyId:1,name:'Owner',role:'owner'};
     S.company={name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),
-      settings:{bagWeight:65,marketFee:23,cashPercent:1,coolingPeriodDays:7,varieties:['Common']}};
+      settings:{bagWeight:65,marketFee:23,cashPercent:1,extraKgFeeEnabled:true,extraKgThreshold:15,varieties:['Common']}};
     S.purchases=[{id:1,revision:1,farmer:'Ramesh',location:'Village',price:2200,bags:40,bagWeight:65,
-      extraKg:30,variety:'Common',feesApplicable:true,marketFeeRate:23,marketFee:92000,ccOnGpv:false,cashApplicable:false,cash:100000,cashPercent:1,coolingPeriodDays:7,
-      purchaseAt:new Date().toISOString(),gross:5786000,fees:192000,net:5594000,paid:990000,
-      due:4604000,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
+      extraKg:30,extraFeeBag:1,feeBags:41,variety:'Common',feesApplicable:true,marketFeeRate:23,marketFee:94300,ccOnGpv:false,cashApplicable:false,cash:100000,cashPercent:1,
+      purchaseAt:new Date().toISOString(),gross:5786000,fees:194300,net:5591700,paid:990000,
+      due:4601700,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
       installments:[{id:1,seq:1,amount:1000000,ccApplicable:true,ccPercent:1,ccAmount:10000,netAmount:990000,method:'Cash',status:'PAID',scheduledAt:new Date().toISOString(),notes:'',paymentId:1,userName:'Buyer'}],
       commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:636140}]}];
     S.sales=[{id:1,revision:1,buyer:'Sri Mill',location:'Eluru',phone:'9848011223',vehicle:'AP 37 TC 1234',
@@ -388,6 +438,11 @@ test('Workspace screens render with sample records', () => {
   vm.runInContext('S.lang=setLang("en"); purchaseForm();',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('CC on GPV'));
   assert.ok(elements['#modal-content'].innerHTML.includes('Create Installment'));
+  assert.ok(!elements['#modal-content'].innerHTML.includes('f-coolingPeriodDays'));
+  assert.ok(!elements['#modal-content'].innerHTML.includes('Cooling period'));
+  vm.runInContext('S.settingsUnlocked=true; S.page="Settings"; S.settingsTab="Company"; render();',context);
+  assert.ok(elements['#app'].innerHTML.includes("Extra KG&#39;s Limit for BAG"));
+  assert.ok(elements['#app'].innerHTML.includes('Extra KG Threshold'));
   vm.runInContext('paymentForm(S.purchases[0]);',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('Gross Purchase Value (GPV)'));
   assert.ok(elements['#modal-content'].innerHTML.includes('Net payable'));
