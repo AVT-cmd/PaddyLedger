@@ -310,8 +310,7 @@ function shell() {
   }).join('');
   const companyName = S.company?.name || t('Platform administration');
   return '<div class="shell"><div class="mobile-overlay ' + (S.menu ? 'open' : '') + '" data-action="menu"></div>' +
-    '<aside class="sidebar ' + (S.menu ? 'open' : '') + '"><div class="side-top">' + brand() +
-    '<button type="button" class="icon-btn side-close" data-action="menu" aria-label="' + esc(t('Close')) + '">' + icon('close') + '</button></div>' + side +
+    '<aside class="sidebar ' + (S.menu ? 'open' : '') + '">' + brand() + side +
     '<div class="side-bottom"><div class="side-note"><b>' + esc(companyName) + '</b>' +
     esc(S.user.role === 'admin' ? t('Platform admin') : t('Company workspace')) +
     '</div><div class="profile"><div class="avatar">' + esc(initials(S.user.name)) + '</div><div class="profile-text"><b>' + esc(S.user.name) +

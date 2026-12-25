@@ -395,7 +395,6 @@ test('Workspace screens render with sample records', () => {
   // Mobile responsive markup & CSS assertions
   vm.runInContext('S.page="Overview"; render();',context);
   assert.ok(elements['#app'].innerHTML.includes('class="mobile-nav"'));
-  assert.ok(elements['#app'].innerHTML.includes('side-close'));
   assert.ok(elements['#app'].innerHTML.includes('crumb-prefix'));
   assert.ok(elements['#app'].innerHTML.includes('class="responsive-table"'));
   assert.ok(elements['#app'].innerHTML.includes('data-label="'));
