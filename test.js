@@ -229,7 +229,102 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal(compDetail.recentPurchases.length, 4);
     assert.equal(compDetail.team.length, 3);
     assert.equal((await call('admin/companies/'+compA.id+'/reset-owner-password','POST',{password:'ownerreset123'},adminLogin.cookie)).status, 200);
-    assert.equal((await call('login','POST',{email:'a@example.com',password:'ownerreset123'},null,'10.0.0.3')).status, 200);
+    const a3 = await call('login','POST',{email:'a@example.com',password:'ownerreset123'},null,'10.0.0.3');
+    assert.equal(a3.status, 200);
+
+    // Scenario A: Individual Installment CC + Cooling Period (₹5,00,000 farmer example)
+    const todayIso = new Date().toISOString();
+    const tomorrowIso = new Date(Date.now() + 86400000).toISOString();
+    const afterCoolingIso = new Date(Date.now() + 10 * 86400000).toISOString();
+    const baseFiveLakh = {
+      farmer: 'Venkatesh', location: 'Guntur', price: 2000, bags: 250, bagWeight: 100, extraKg: 0,
+      variety: 'Common', feesApplicable: false, ccOnGpv: false, cashPercent: 1, coolingPeriodDays: 7, purchaseAt: todayIso,
+      actorPin: '4321'
+    };
+    // Reject CC after cooling period
+    const badCooling = await call('purchases', 'POST', {
+      ...baseFiveLakh,
+      installments: [{ amount: 300000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: true, ccPercent: 1 }]
+    }, a3.cookie, '10.0.0.4');
+    assert.equal(badCooling.status, 400);
+    // Reject installments exceeding GPV
+    const badCap = await call('purchases', 'POST', {
+      ...baseFiveLakh,
+      installments: [{ amount: 500001, method: 'Cash', status: 'DUE', scheduledAt: todayIso, ccApplicable: false }]
+    }, a3.cookie, '10.0.0.4');
+    assert.equal(badCap.status, 400);
+    // Valid 3-installment purchase
+    const instRes = await call('purchases', 'POST', {
+      ...baseFiveLakh,
+      installments: [
+        { amount: 100000, method: 'Cash', status: 'PAID', scheduledAt: todayIso, ccApplicable: true, ccPercent: 1 },
+        { amount: 100000, method: 'UPI', status: 'DUE', scheduledAt: tomorrowIso, ccApplicable: true, ccPercent: 1 },
+        { amount: 300000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, ccPercent: 1 }
+      ]
+    }, a3.cookie, '10.0.0.4');
+    assert.equal(instRes.status, 201);
+    const pInst = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === instRes.data.id);
+    assert.equal(pInst.gross, 50000000);
+    assert.equal(pInst.ccOnGpv, false);
+    assert.equal(pInst.cash, 200000);
+    assert.equal(pInst.net, 49800000);
+    assert.equal(pInst.paid, 9900000);
+    assert.equal(pInst.due, 39900000);
+    assert.equal(pInst.status, 'Partially Paid');
+    assert.equal(pInst.installments.length, 3);
+    assert.equal(pInst.installments[0].ccAmount, 100000);
+    assert.equal(pInst.installments[0].netAmount, 9900000);
+    assert.equal(pInst.installments[1].ccAmount, 100000);
+    assert.equal(pInst.installments[2].ccAmount, 0);
+    assert.equal(pInst.installments[2].netAmount, 30000000);
+    // Prevent duplicate CC on edit
+    assert.equal((await call('purchases/' + pInst.id, 'PATCH', { ...baseFiveLakh, ccOnGpv: true }, a3.cookie, '10.0.0.4')).status, 400);
+    // Mark Installment #2 as Paid
+    const inst2Id = pInst.installments[1].id;
+    assert.equal((await call('purchases/' + pInst.id + '/installments/' + inst2Id + '/pay', 'PATCH', {
+      scheduledAt: tomorrowIso, method: 'UPI', ccApplicable: true, ccPercent: 1, actorPin: '4321'
+    }, a3.cookie, '10.0.0.4')).status, 200);
+    const pAfterPay2 = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === pInst.id);
+    assert.equal(pAfterPay2.paid, 19800000);
+    assert.equal(pAfterPay2.due, 30000000);
+    assert.equal(pAfterPay2.payments.length, 2);
+    // Refuse deleting PAID installment
+    assert.equal((await call('purchases/' + pInst.id + '/installments/' + inst2Id, 'DELETE', { actorPin: '4321' }, a3.cookie, '10.0.0.4')).status, 400);
+    // Add a DUE installment exceeding GPV -> 400
+    assert.equal((await call('purchases/' + pInst.id + '/installments', 'POST', {
+      amount: 1, method: 'Cash', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '4321'
+    }, a3.cookie, '10.0.0.4')).status, 400);
+    // Delete DUE installment #3 -> 200, then re-add it via POST -> 201
+    const inst3Id = pAfterPay2.installments[2].id;
+    assert.equal((await call('purchases/' + pInst.id + '/installments/' + inst3Id, 'DELETE', { actorPin: '4321' }, a3.cookie, '10.0.0.4')).status, 200);
+    const reAdd = await call('purchases/' + pInst.id + '/installments', 'POST', {
+      amount: 300000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '4321'
+    }, a3.cookie, '10.0.0.4');
+    assert.equal(reAdd.status, 201);
+    const pAfterReAdd = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === pInst.id);
+    assert.equal(pAfterReAdd.installments.length, 3);
+    assert.equal(pAfterReAdd.due, 30000000);
+
+    // Scenario B: CC on GPV priority (prevents duplicate CC even if payload sets installment ccApplicable: true)
+    const gpvRes = await call('purchases', 'POST', {
+      ...baseFiveLakh,
+      ccOnGpv: true,
+      installments: [
+        { amount: 100000, method: 'Cash', status: 'PAID', scheduledAt: todayIso, ccApplicable: true, ccPercent: 1 },
+        { amount: 100000, method: 'UPI', status: 'DUE', scheduledAt: tomorrowIso, ccApplicable: true, ccPercent: 1 }
+      ]
+    }, a3.cookie, '10.0.0.5');
+    assert.equal(gpvRes.status, 201);
+    const pGpv = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === gpvRes.data.id);
+    assert.equal(pGpv.ccOnGpv, true);
+    assert.equal(pGpv.cash, 500000);
+    assert.equal(pGpv.net, 49500000);
+    assert.equal(pGpv.installments[0].ccApplicable, false);
+    assert.equal(pGpv.installments[0].ccAmount, 0);
+    assert.equal(pGpv.installments[1].ccApplicable, false);
+    assert.equal(pGpv.installments[1].ccAmount, 0);
+    assert.equal(pGpv.paid, 10000000);
+    assert.equal(pGpv.due, 39500000);
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
@@ -254,12 +349,13 @@ test('Workspace screens render with sample records', () => {
   vm.runInContext(`
     S.user={id:1,companyId:1,name:'Owner',role:'owner'};
     S.company={name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),
-      settings:{bagWeight:65,marketFee:23,cashPercent:1,varieties:['Common']}};
+      settings:{bagWeight:65,marketFee:23,cashPercent:1,coolingPeriodDays:7,varieties:['Common']}};
     S.purchases=[{id:1,revision:1,farmer:'Ramesh',location:'Village',price:2200,bags:40,bagWeight:65,
-      extraKg:30,variety:'Common',feesApplicable:true,marketFeeRate:23,marketFee:92000,cashApplicable:true,cash:57860,cashPercent:1,
-      purchaseAt:new Date().toISOString(),gross:5786000,fees:149860,net:5636140,paid:4000000,
-      due:1636140,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
-      commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:636140},{dueAt:new Date(Date.now()+10*86400000).toISOString(),amount:1000000}]}];
+      extraKg:30,variety:'Common',feesApplicable:true,marketFeeRate:23,marketFee:92000,ccOnGpv:false,cashApplicable:false,cash:100000,cashPercent:1,coolingPeriodDays:7,
+      purchaseAt:new Date().toISOString(),gross:5786000,fees:192000,net:5594000,paid:990000,
+      due:4604000,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
+      installments:[{id:1,seq:1,amount:1000000,ccApplicable:true,ccPercent:1,ccAmount:10000,netAmount:990000,method:'Cash',status:'PAID',scheduledAt:new Date().toISOString(),notes:'',paymentId:1,userName:'Buyer'}],
+      commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:636140}]}];
     S.sales=[{id:1,revision:1,buyer:'Sri Mill',location:'Eluru',phone:'9848011223',vehicle:'AP 37 TC 1234',
       price:2350,bags:20,bagWeight:65,extraKg:0,variety:'Common',transport:500,saleAt:new Date().toISOString(),
       gross:3055000,expenses:50000,net:3005000,received:2000000,due:1005000,overpaid:0,totalKg:1300,quintals:13,
@@ -289,7 +385,13 @@ test('Workspace screens render with sample records', () => {
     vm.runInContext('purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]); notificationsModal(); adminEmailModal();',context);
     assert.ok(!elements['#modal-content'].innerHTML.includes('undefined'),lang+':modals');
   }
-  vm.runInContext('S.lang=setLang("en"); purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]);',context);
+  vm.runInContext('S.lang=setLang("en"); purchaseForm();',context);
+  assert.ok(elements['#modal-content'].innerHTML.includes('CC on GPV'));
+  assert.ok(elements['#modal-content'].innerHTML.includes('Create Installment'));
+  vm.runInContext('paymentForm(S.purchases[0]);',context);
+  assert.ok(elements['#modal-content'].innerHTML.includes('Gross Purchase Value (GPV)'));
+  assert.ok(elements['#modal-content'].innerHTML.includes('Net payable'));
+  vm.runInContext('detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]);',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('Record mill receipt'));
   vm.runInContext("S.user={id:99,role:'admin',name:'Admin'};",context);
   for (const lang of ['en','te','hi']) {

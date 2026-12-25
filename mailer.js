@@ -364,11 +364,23 @@ function purchaseRows(p) {
     { labelEn: 'Farmer', labelTe: 'రైతు', labelHi: 'किसान', value: p.farmer + ' (' + p.location + ')' },
     { labelEn: 'Variety & Quantity', labelTe: 'రకం & పరిమాణం', labelHi: 'किस्म और मात्रा', value: p.variety + ' · ' + fmtNum(p.bags) + ' bags + ' + fmtNum(p.extraKg) + ' kg (' + fmtNum(p.quintals) + ' qtl)' },
     { labelEn: 'Rate / Quintal', labelTe: 'ధర / క్వింటాల్', labelHi: 'भाव / क्विंटल', value: inr(Math.round(p.price * 100)) },
+    { labelEn: 'Gross Purchase Value (GPV)', labelTe: 'మొత్తం కొనుగోలు విలువ (GPV)', labelHi: 'सकल खरीद मूल्य (GPV)', value: inr(p.gross) },
+    ...(Number(p.cash || 0) > 0 ? [{
+      labelEn: p.ccOnGpv ? 'CC (on GPV)' : 'CC (Installments)',
+      labelTe: p.ccOnGpv ? 'CC (GPV పై)' : 'CC (విడతలు)',
+      labelHi: p.ccOnGpv ? 'CC (GPV पर)' : 'CC (किस्तें)',
+      value: inr(p.cash)
+    }] : []),
     { labelEn: 'Net Payable', labelTe: 'నికర చెల్లింపు', labelHi: 'शुद्ध देय राशि', value: inr(p.net) },
     { labelEn: 'Paid So Far', labelTe: 'చెల్లించిన మొత్తం', labelHi: 'अब तक भुगतान', value: inr(p.paid) },
     { labelEn: 'Balance Due', labelTe: 'మిగిలిన బకాయి', labelHi: 'शेष राशि', value: inr(p.due) }
   ];
-  if (Array.isArray(p.commitments) && p.commitments.length) {
+  if (Array.isArray(p.installments) && p.installments.length) {
+    rows.push({
+      labelEn: 'Installments', labelTe: 'విడతలు', labelHi: 'किस्तें',
+      value: p.installments.map(i => '#' + i.seq + ' ' + i.status + ' ' + fmtDate(i.scheduledAt) + ': ' + inr(i.amount) + (i.ccApplicable ? ' (CC ' + fmtNum(i.ccPercent) + '%)' : '')).join(' | ')
+    });
+  } else if (Array.isArray(p.commitments) && p.commitments.length) {
     rows.push({
       labelEn: 'Scheduled Settlements', labelTe: 'గడువు విడతలు', labelHi: 'निर्धारित किस्तें',
       value: p.commitments.map(c => fmtDate(c.dueAt) + ': ' + inr(c.amount)).join(' | ')

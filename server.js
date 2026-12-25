@@ -32,7 +32,7 @@ const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 3000);
 const dataDir = db.dataDir;
 const now = () => new Date().toISOString();
-const defaults = () => ({ bagWeight: 65, marketFee: 23, cashPercent: 1, varieties: ['Common', 'Grade A', 'Basmati'] });
+const defaults = () => ({ bagWeight: 65, marketFee: 23, cashPercent: 1, coolingPeriodDays: 7, varieties: ['Common', 'Grade A', 'Basmati'] });
 function fail(status, message) { const e = Error(message); e.status = status; throw e; }
 const transaction = fn => db.tx(fn);
 let initReady = null;
@@ -129,7 +129,7 @@ async function company(id) {
   if (!c) return null;
   const parsed = JSON.parse(c.settings);
   const { pinHash, ...rest } = parsed;
-  const settings = { ...rest, marketFee: rest.marketFee ?? 23, cashPercent: rest.cashPercent ?? 1 };
+  const settings = { ...rest, marketFee: rest.marketFee ?? 23, cashPercent: rest.cashPercent ?? 1, coolingPeriodDays: rest.coolingPeriodDays ?? 7 };
   return { ...c, settings, hasSettingsPin: Boolean(pinHash), active: !!c.active };
 }
 function optStr(v, max = 160) {
@@ -137,7 +137,39 @@ function optStr(v, max = 160) {
   if (typeof v !== 'string') fail(400, 'Invalid text value.');
   return v.trim().slice(0, max);
 }
+function istDayNumber(iso) {
+  return Math.floor((Date.parse(iso) + 5.5 * 3600000) / 86400000);
+}
+function isAfterCoolingPeriod(purchaseAtIso, scheduledAtIso, coolingPeriodDays) {
+  const days = Number(coolingPeriodDays || 0);
+  if (days <= 0) return false;
+  return (istDayNumber(scheduledAtIso) - istDayNumber(purchaseAtIso)) > days;
+}
+function normalizeInstallment(item, seq, ctx) {
+  const amount = cents(num(item?.amount, 'Installment #' + seq + ' amount', 0.01, 1e8));
+  const method = str(item?.method || 'Cash', 'Payment method', 40);
+  const status = String(item?.status || 'DUE').trim().toUpperCase();
+  if (status !== 'PAID' && status !== 'DUE') fail(400, 'Installment status must be PAID or DUE.');
+  const scheduledAt = timestamp(item?.scheduledAt || item?.paidAt || item?.dueAt || now(), status === 'PAID' ? 'Paid On date & time' : 'Due Date & time');
+  const notes = optStr(item?.notes, 500);
+  const ccPercent = num(item?.ccPercent ?? ctx.defaultCcPercent ?? 1, 'Installment #' + seq + ' CC %', 0, 100);
+  const afterCooling = isAfterCoolingPeriod(ctx.purchaseAt, scheduledAt, ctx.coolingPeriodDays);
+  let ccApplicable = false, ccAmount = 0;
+  if (ctx.ccOnGpv === true) {
+    ccApplicable = false;
+    ccAmount = 0;
+  } else {
+    ccApplicable = item?.ccApplicable === true;
+    if (ccApplicable && afterCooling) fail(400, 'Installment #' + seq + ' is after the cooling period and cannot have CC applied.');
+    ccAmount = ccApplicable ? Math.round(amount * ccPercent / 100) : 0;
+  }
+  const netAmount = amount - ccAmount;
+  return { seq, amount, ccApplicable, ccPercent, ccAmount, netAmount, method, status, scheduledAt, notes };
+}
 function calculate(body, settings) {
+  const ccOnGpv = body.ccOnGpv !== undefined
+    ? body.ccOnGpv === true
+    : (body.cashApplicable === undefined ? (body.feesApplicable === true) : body.cashApplicable === true);
   const d = {
     farmer: str(body.farmer, 'Farmer name'),
     location: str(body.location, 'Farmer location'),
@@ -151,8 +183,10 @@ function calculate(body, settings) {
     variety: str(body.variety, 'Variety'),
     feesApplicable: body.feesApplicable === true,
     marketFeeRate: num(body.marketFeeRate ?? settings.marketFee ?? 23, 'MF per bag', 0, 1e5),
-    cashApplicable: body.cashApplicable === undefined ? (body.feesApplicable === true) : body.cashApplicable === true,
+    ccOnGpv,
+    cashApplicable: ccOnGpv,
     cashPercent: num(body.cashPercent ?? settings.cashPercent ?? 1, 'CC percentage', 0, 100),
+    coolingPeriodDays: num(body.coolingPeriodDays ?? settings.coolingPeriodDays ?? 7, 'Cooling period', 0, 365, true),
     purchaseAt: timestamp(body.purchaseAt || now(), 'Purchase date')
   };
   if (!settings.varieties.includes(d.variety)) fail(400, 'Choose a variety from company settings.');
@@ -161,10 +195,53 @@ function calculate(body, settings) {
   d.quintals = d.totalKg / 100;
   d.gross = cents(d.quintals * d.price);
   d.marketFee = d.feesApplicable ? cents(d.bags * d.marketFeeRate) : 0;
-  d.cash = d.cashApplicable ? Math.round(d.gross * d.cashPercent / 100) : 0;
+  d.gpvCash = d.ccOnGpv ? Math.round(d.gross * d.cashPercent / 100) : 0;
+  d.installmentCash = 0;
+  d.cash = d.gpvCash;
   d.fees = d.marketFee + d.cash;
   d.net = d.gross - d.fees;
-  if (d.net < 0) fail(400, 'Market fees exceed the purchase value.');
+  if (d.net < 0) fail(400, 'Market fees and CC exceed the Gross Purchase Value.');
+  return d;
+}
+async function recalcPurchaseTotals(purchaseId) {
+  const p = await db.get('SELECT * FROM purchases WHERE id=?', [purchaseId]);
+  if (!p) fail(404, 'Purchase not found.');
+  const insts = await db.all('SELECT * FROM purchase_installments WHERE purchase_id=? ORDER BY seq, id', [purchaseId]);
+  const standalone = await db.all('SELECT * FROM payments WHERE purchase_id=? AND installment_id IS NULL', [purchaseId]);
+  const d = JSON.parse(p.details);
+  const ccOnGpv = d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0));
+  d.ccOnGpv = Boolean(ccOnGpv);
+  d.cashApplicable = d.ccOnGpv;
+  d.coolingPeriodDays = d.coolingPeriodDays ?? 7;
+  d.gpvCash = d.ccOnGpv ? Math.round(Number(d.gross || 0) * Number(d.cashPercent ?? 1) / 100) : 0;
+  d.installmentCash = d.ccOnGpv ? 0 : (
+    insts.reduce((s, x) => s + Number(x.cc_amount || 0), 0) +
+    standalone.reduce((s, x) => s + Number(x.cc_amount || 0), 0)
+  );
+  d.cash = d.ccOnGpv ? d.gpvCash : d.installmentCash;
+  d.fees = Number(d.marketFee ?? ((d.daduvai || 0) + (d.labour || 0))) + d.cash;
+  d.net = Number(d.gross || 0) - d.fees;
+  if (d.net < 0) fail(400, 'Market fees and CC exceed the Gross Purchase Value.');
+  if (insts.length > 0) {
+    const dueCommitments = insts
+      .filter(x => x.status === 'DUE')
+      .sort((a, b) => Date.parse(a.scheduled_at) - Date.parse(b.scheduled_at))
+      .map(x => ({
+        dueAt: x.scheduled_at,
+        amount: Number(x.net_amount || 0),
+        grossAmount: Number(x.amount || 0),
+        ccApplicable: Boolean(x.cc_applicable),
+        ccPercent: Number(x.cc_percent || 0),
+        ccAmount: Number(x.cc_amount || 0),
+        method: x.method,
+        installmentId: x.id
+      }));
+    const dueAt = dueCommitments.length ? dueCommitments[0].dueAt : null;
+    await db.run('UPDATE purchases SET details=?, due_at=?, commitments=? WHERE id=?',
+      [JSON.stringify(d), dueAt, JSON.stringify(dueCommitments), purchaseId]);
+  } else {
+    await db.run('UPDATE purchases SET details=? WHERE id=?', [JSON.stringify(d), purchaseId]);
+  }
   return d;
 }
 function calculateSale(body, settings) {
@@ -227,16 +304,46 @@ function parseCommitments(body, maxPaise) {
 async function serializePurchase(p) {
   const rawPayments = await db.all(`SELECT p.*, u.name AS "userName" FROM payments p JOIN users u ON u.id=p.user_id
     WHERE purchase_id=? ORDER BY paid_at, p.id`, [p.id]);
-  const payments = rawPayments.map(x => ({ ...x, amount: Number(x.amount || 0) }));
+  const payments = rawPayments.map(x => ({
+    ...x,
+    amount: Number(x.amount || 0),
+    grossAmount: Number(x.gross_amount || x.amount || 0),
+    ccApplicable: Boolean(x.cc_applicable),
+    ccPercent: Number(x.cc_percent || 0),
+    ccAmount: Number(x.cc_amount || 0),
+    installmentId: x.installment_id || null
+  }));
+  const rawInsts = await db.all(`SELECT i.*, u.name AS "userName" FROM purchase_installments i LEFT JOIN users u ON u.id=i.created_by
+    WHERE purchase_id=? ORDER BY seq, i.id`, [p.id]);
+  const installments = rawInsts.map(x => ({
+    id: x.id,
+    seq: Number(x.seq),
+    amount: Number(x.amount || 0),
+    ccApplicable: Boolean(x.cc_applicable),
+    ccPercent: Number(x.cc_percent || 0),
+    ccAmount: Number(x.cc_amount || 0),
+    netAmount: Number(x.net_amount || 0),
+    method: x.method,
+    status: x.status,
+    scheduledAt: x.scheduled_at,
+    notes: x.notes || '',
+    paymentId: x.payment_id || null,
+    userName: x.userName || ''
+  }));
   const d = JSON.parse(p.details);
+  const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
+  const coolingPeriodDays = d.coolingPeriodDays ?? 7;
   const totalPaid = payments.reduce((s, x) => s + x.amount, 0);
+  const paidGross = payments.reduce((s, x) => s + x.grossAmount, 0);
   const due = Math.max(0, d.net - totalPaid), overpaid = Math.max(0, totalPaid - d.net);
   let commitments = [];
   try { commitments = JSON.parse(p.commitments || '[]'); } catch { commitments = []; }
   if (!Array.isArray(commitments)) commitments = [];
   let overdue = false;
   if (due > 0) {
-    if (commitments.length) {
+    if (installments.length > 0) {
+      overdue = installments.some(i => i.status === 'DUE' && Date.parse(i.scheduledAt) < Date.now());
+    } else if (commitments.length) {
       let remPaid = totalPaid;
       for (const c of commitments) {
         if (remPaid >= c.amount) remPaid -= c.amount;
@@ -249,7 +356,8 @@ async function serializePurchase(p) {
   const creator = await db.get('SELECT name FROM users WHERE id=?', [p.created_by]);
   return { id: p.id, revision: Number(p.revision), createdAt: p.created_at, createdBy: p.created_by,
     employee: creator ? creator.name : '—',
-    ...d, dueAt: p.due_at, commitments, payments, paid: totalPaid, due, overpaid,
+    ...d, ccOnGpv, cashApplicable: ccOnGpv, coolingPeriodDays,
+    dueAt: p.due_at, commitments, installments, payments, paid: totalPaid, paidGross, due, overpaid,
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Paid' : totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
     overdue };
 }
@@ -329,6 +437,50 @@ async function addPurchase(cid, uid, body) {
     if (existing) return existing.purchase_id;
     const c = await company(cid);
     const d = calculate(body, c.settings);
+    if (Array.isArray(body.installments)) {
+      if (body.installments.length > 50) fail(400, 'Maximum 50 installments allowed.');
+      const ctx = { ccOnGpv: d.ccOnGpv, defaultCcPercent: d.cashPercent, coolingPeriodDays: d.coolingPeriodDays, purchaseAt: d.purchaseAt };
+      const normalized = body.installments.map((item, idx) => normalizeInstallment(item, idx + 1, ctx));
+      const totalInstGross = normalized.reduce((s, x) => s + x.amount, 0);
+      if (totalInstGross > d.gross) fail(400, 'Total of all installments cannot exceed Gross Purchase Value (GPV).');
+      const instCash = d.ccOnGpv ? 0 : normalized.reduce((s, x) => s + x.ccAmount, 0);
+      d.installmentCash = instCash;
+      d.cash = d.ccOnGpv ? d.gpvCash : instCash;
+      d.fees = d.marketFee + d.cash;
+      d.net = d.gross - d.fees;
+      if (d.net < 0) fail(400, 'Market fees and CC exceed the Gross Purchase Value.');
+      const totalInstNet = normalized.reduce((s, x) => s + x.netAmount, 0);
+      if (totalInstNet > d.net) fail(400, 'Total installments exceed the Net payable amount.');
+      const stamp = now();
+      const newId = await db.insert('INSERT INTO purchases(company_id,created_by,created_at,details,due_at,commitments) VALUES(?,?,?,?,?,?)',
+        [cid, uid, stamp, JSON.stringify(d), null, '[]']);
+      await audit(newId, uid, 'Created purchase', {});
+      if (key) await db.run('INSERT INTO purchase_requests(company_id,request_key,purchase_id) VALUES(?,?,?)', [cid, key, newId]);
+      const actorName = (await db.get('SELECT name FROM users WHERE id=?', [uid]))?.name || '—';
+      for (const inst of normalized) {
+        const instId = await db.insert(
+          `INSERT INTO purchase_installments(purchase_id,seq,amount,cc_applicable,cc_percent,cc_amount,net_amount,method,status,scheduled_at,notes,payment_id,created_by,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [newId, inst.seq, inst.amount, inst.ccApplicable ? 1 : 0, inst.ccPercent, inst.ccAmount, inst.netAmount, inst.method, inst.status, inst.scheduledAt, inst.notes, null, uid, stamp, stamp]
+        );
+        if (inst.status === 'PAID') {
+          const payNotes = inst.notes || ('Installment #' + inst.seq + (inst.ccApplicable ? ' · CC ' + inst.ccPercent + '%' : ''));
+          const payId = await db.insert(
+            `INSERT INTO payments(purchase_id,user_id,amount,paid_at,method,notes,request_key,gross_amount,cc_applicable,cc_percent,cc_amount,installment_id)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [newId, uid, inst.netAmount, inst.scheduledAt, inst.method, payNotes, 'inst-' + instId, inst.amount, inst.ccApplicable ? 1 : 0, inst.ccPercent, inst.ccAmount, instId]
+          );
+          await db.run('UPDATE purchase_installments SET payment_id=? WHERE id=?', [payId, instId]);
+          await audit(newId, uid, 'Recorded payment', { amount: inst.netAmount, grossAmount: inst.amount, ccAmount: inst.ccAmount, paidAt: inst.scheduledAt, method: inst.method });
+          await notify(cid, 'payment', 'Payment recorded',
+            inr(inst.netAmount) + ' paid to ' + d.farmer + ' (' + inst.method + ') by ' + actorName + (inst.ccAmount ? ' · CC ' + inr(inst.ccAmount) : ''),
+            'purchase', newId);
+        }
+      }
+      await recalcPurchaseTotals(newId);
+      result = { c, p: await serializePurchase(await getPurchase(newId, cid)) };
+      return newId;
+    }
     const initialPaise = Number(body.initialPaid) > 0 ? cents(num(body.initialPaid, 'Payment amount', 0.01, 1e8)) : 0;
     const remainingDue = Math.max(0, d.net - initialPaise);
     const { commitments, dueAt } = parseCommitments(body, remainingDue);
@@ -858,6 +1010,7 @@ async function api(req, res, url) {
     const existingParsed = existingRow ? JSON.parse(existingRow.settings) : {};
     const settings = { bagWeight: num(b.bagWeight, 'Weight per bag', .01, 1000), marketFee: num(b.marketFee ?? 23, 'MF per bag', 0, 1e5),
       cashPercent: num(b.cashPercent, 'CC', 0, 100),
+      coolingPeriodDays: num(b.coolingPeriodDays ?? existingParsed.coolingPeriodDays ?? 7, 'Cooling period', 0, 365, true),
       varieties: [...new Set(b.varieties.map(x => str(x, 'Variety', 80)))] };
     if (existingParsed.pinHash) settings.pinHash = existingParsed.pinHash;
     await db.run('UPDATE companies SET name=?,settings=? WHERE id=?', [str(b.name, 'Company name'), JSON.stringify(settings), c.id]);
@@ -941,9 +1094,146 @@ async function api(req, res, url) {
     const id = await addPurchase(c.id, actor.id, b);
     return json(res, 201, { id });
   }
-  const m = /^\/api\/purchases\/(\d+)(?:\/(payments|audit|commitment))?$/.exec(route);
+  const m = /^\/api\/purchases\/(\d+)(?:\/(payments|audit|commitment|installments)(?:\/(\d+)(?:\/(pay))?)?)?$/.exec(route);
   if (m) {
-    const id = Number(m[1]), p = await getPurchase(id, c.id), sub = m[2];
+    const id = Number(m[1]), p = await getPurchase(id, c.id), sub = m[2], instParam = m[3] ? Number(m[3]) : null, instAct = m[4] || '';
+    if (sub === 'installments' && !instParam && method === 'POST') {
+      const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
+      let createdInst;
+      const instId = await transaction(async () => {
+        const current = await getPurchase(id, c.id);
+        const d = JSON.parse(current.details);
+        const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
+        const coolingPeriodDays = d.coolingPeriodDays ?? 7;
+        const existingInsts = await db.all('SELECT * FROM purchase_installments WHERE purchase_id=? ORDER BY seq, id', [id]);
+        const standalone = await db.all('SELECT * FROM payments WHERE purchase_id=? AND installment_id IS NULL', [id]);
+        const nextSeq = existingInsts.length ? Math.max(...existingInsts.map(x => Number(x.seq))) + 1 : 1;
+        const norm = normalizeInstallment(b, nextSeq, { ccOnGpv, defaultCcPercent: d.cashPercent ?? 1, coolingPeriodDays, purchaseAt: d.purchaseAt });
+        const existingGross = existingInsts.reduce((s, x) => s + Number(x.amount || 0), 0) +
+          standalone.reduce((s, x) => s + Number(x.gross_amount || x.amount || 0), 0);
+        if (existingGross + norm.amount > Number(d.gross || 0)) fail(400, 'Total of all installments cannot exceed Gross Purchase Value (GPV).');
+        const totalCC = ccOnGpv
+          ? Math.round(Number(d.gross || 0) * Number(d.cashPercent ?? 1) / 100)
+          : (existingInsts.reduce((s, x) => s + Number(x.cc_amount || 0), 0) + standalone.reduce((s, x) => s + Number(x.cc_amount || 0), 0) + norm.ccAmount);
+        const mf = Number(d.marketFee ?? ((d.daduvai || 0) + (d.labour || 0)));
+        const projectedNet = Number(d.gross || 0) - mf - totalCC;
+        const existingNet = existingInsts.reduce((s, x) => s + Number(x.net_amount || 0), 0) +
+          standalone.reduce((s, x) => s + Number(x.amount || 0), 0);
+        if (existingNet + norm.netAmount > projectedNet) fail(400, 'Total installments exceed the Net payable amount.');
+        const stamp = now();
+        const newInstId = await db.insert(
+          `INSERT INTO purchase_installments(purchase_id,seq,amount,cc_applicable,cc_percent,cc_amount,net_amount,method,status,scheduled_at,notes,payment_id,created_by,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [id, norm.seq, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, norm.netAmount, norm.method, norm.status, norm.scheduledAt, norm.notes, null, actor.id, stamp, stamp]
+        );
+        if (norm.status === 'PAID') {
+          const reqKey = b.requestKey ? str(b.requestKey, 'Payment reference', 100) : ('inst-' + newInstId);
+          const payNotes = norm.notes || ('Installment #' + norm.seq + (norm.ccApplicable ? ' · CC ' + norm.ccPercent + '%' : ''));
+          const payId = await db.insert(
+            `INSERT INTO payments(purchase_id,user_id,amount,paid_at,method,notes,request_key,gross_amount,cc_applicable,cc_percent,cc_amount,installment_id)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [id, actor.id, norm.netAmount, norm.scheduledAt, norm.method, payNotes, reqKey, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, newInstId]
+          );
+          await db.run('UPDATE purchase_installments SET payment_id=? WHERE id=?', [payId, newInstId]);
+          await audit(id, actor.id, 'Recorded payment', { amount: norm.netAmount, grossAmount: norm.amount, ccAmount: norm.ccAmount, paidAt: norm.scheduledAt, method: norm.method });
+          await notify(c.id, 'payment', 'Payment recorded',
+            inr(norm.netAmount) + ' paid to ' + d.farmer + ' (' + norm.method + ') by ' + actor.name + (norm.ccAmount ? ' · CC ' + inr(norm.ccAmount) : ''),
+            'purchase', id);
+        } else {
+          await audit(id, actor.id, 'Added installment', { seq: norm.seq, amount: norm.amount, ccAmount: norm.ccAmount, scheduledAt: norm.scheduledAt });
+          await notify(c.id, 'reminder', 'Installment scheduled',
+            d.farmer + ' · Installment #' + norm.seq + ' · ' + inr(norm.netAmount) + ' by ' + actor.name,
+            'purchase', id);
+        }
+        await recalcPurchaseTotals(id);
+        createdInst = norm;
+        return newInstId;
+      });
+      const fullAfter = await serializePurchase(await getPurchase(id, c.id));
+      await dispatchEmail({
+        companyId: c.id,
+        eventType: createdInst.status === 'PAID' ? 'payment_recorded' : 'commitment_updated',
+        recipients: await purchaseRecipients(c.id, fullAfter.farmerEmail, actor.id),
+        build: (viewUrl, sender) => createdInst.status === 'PAID'
+          ? mailer.paymentRecordedEmail(fullAfter, { amount: createdInst.netAmount, method: createdInst.method }, actor.name, c.name, viewUrl, sender)
+          : mailer.commitmentUpdatedEmail(fullAfter, actor.name, c.name, viewUrl, sender)
+      });
+      return json(res, 201, { ok: true, id: instId });
+    }
+    if (sub === 'installments' && instParam && instAct === 'pay' && method === 'PATCH') {
+      const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
+      let paidNorm;
+      await transaction(async () => {
+        const inst = await db.get('SELECT * FROM purchase_installments WHERE id=? AND purchase_id=?', [instParam, id]);
+        if (!inst) fail(404, 'Installment not found.');
+        if (inst.status === 'PAID') fail(400, 'Installment is already paid.');
+        const current = await getPurchase(id, c.id);
+        const d = JSON.parse(current.details);
+        const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
+        const coolingPeriodDays = d.coolingPeriodDays ?? 7;
+        const norm = normalizeInstallment({
+          amount: b.amount !== undefined ? b.amount : Number(inst.amount) / 100,
+          method: b.method || inst.method,
+          status: 'PAID',
+          scheduledAt: b.scheduledAt || b.paidAt || now(),
+          ccApplicable: b.ccApplicable !== undefined ? b.ccApplicable === true : Boolean(inst.cc_applicable),
+          ccPercent: b.ccPercent !== undefined ? b.ccPercent : Number(inst.cc_percent),
+          notes: b.notes !== undefined ? b.notes : inst.notes
+        }, Number(inst.seq), { ccOnGpv, defaultCcPercent: d.cashPercent ?? 1, coolingPeriodDays, purchaseAt: d.purchaseAt });
+        const otherInsts = await db.all('SELECT * FROM purchase_installments WHERE purchase_id=? AND id<>?', [id, instParam]);
+        const standalone = await db.all('SELECT * FROM payments WHERE purchase_id=? AND installment_id IS NULL', [id]);
+        const otherGross = otherInsts.reduce((s, x) => s + Number(x.amount || 0), 0) +
+          standalone.reduce((s, x) => s + Number(x.gross_amount || x.amount || 0), 0);
+        if (otherGross + norm.amount > Number(d.gross || 0)) fail(400, 'Total of all installments cannot exceed Gross Purchase Value (GPV).');
+        const totalCC = ccOnGpv
+          ? Math.round(Number(d.gross || 0) * Number(d.cashPercent ?? 1) / 100)
+          : (otherInsts.reduce((s, x) => s + Number(x.cc_amount || 0), 0) + standalone.reduce((s, x) => s + Number(x.cc_amount || 0), 0) + norm.ccAmount);
+        const mf = Number(d.marketFee ?? ((d.daduvai || 0) + (d.labour || 0)));
+        const projectedNet = Number(d.gross || 0) - mf - totalCC;
+        const otherNet = otherInsts.reduce((s, x) => s + Number(x.net_amount || 0), 0) +
+          standalone.reduce((s, x) => s + Number(x.amount || 0), 0);
+        if (otherNet + norm.netAmount > projectedNet) fail(400, 'Total installments exceed the Net payable amount.');
+        const reqKey = b.requestKey ? str(b.requestKey, 'Payment reference', 100) : ('inst-pay-' + instParam);
+        const payNotes = norm.notes || ('Installment #' + norm.seq + (norm.ccApplicable ? ' · CC ' + norm.ccPercent + '%' : ''));
+        const payId = await db.insert(
+          `INSERT INTO payments(purchase_id,user_id,amount,paid_at,method,notes,request_key,gross_amount,cc_applicable,cc_percent,cc_amount,installment_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [id, actor.id, norm.netAmount, norm.scheduledAt, norm.method, payNotes, reqKey, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, instParam]
+        );
+        await db.run(
+          `UPDATE purchase_installments SET amount=?, cc_applicable=?, cc_percent=?, cc_amount=?, net_amount=?, method=?, status='PAID', scheduled_at=?, notes=?, payment_id=?, updated_at=? WHERE id=?`,
+          [norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, norm.netAmount, norm.method, norm.scheduledAt, norm.notes, payId, now(), instParam]
+        );
+        await recalcPurchaseTotals(id);
+        await audit(id, actor.id, 'Recorded payment', { amount: norm.netAmount, grossAmount: norm.amount, ccAmount: norm.ccAmount, paidAt: norm.scheduledAt, method: norm.method });
+        await notify(c.id, 'payment', 'Payment recorded',
+          inr(norm.netAmount) + ' paid to ' + d.farmer + ' (' + norm.method + ') by ' + actor.name + (norm.ccAmount ? ' · CC ' + inr(norm.ccAmount) : ''),
+          'purchase', id);
+        paidNorm = norm;
+      });
+      const fullAfter = await serializePurchase(await getPurchase(id, c.id));
+      await dispatchEmail({
+        companyId: c.id, eventType: 'payment_recorded',
+        recipients: await purchaseRecipients(c.id, fullAfter.farmerEmail, actor.id),
+        build: (viewUrl, sender) => mailer.paymentRecordedEmail(fullAfter, { amount: paidNorm.netAmount, method: paidNorm.method }, actor.name, c.name, viewUrl, sender)
+      });
+      return json(res, 200, { ok: true });
+    }
+    if (sub === 'installments' && instParam && !instAct && method === 'DELETE') {
+      const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
+      await transaction(async () => {
+        const inst = await db.get('SELECT * FROM purchase_installments WHERE id=? AND purchase_id=?', [instParam, id]);
+        if (!inst) fail(404, 'Installment not found.');
+        if (inst.status === 'PAID') fail(400, 'Paid installments cannot be deleted.');
+        await db.run('DELETE FROM purchase_installments WHERE id=?', [instParam]);
+        await recalcPurchaseTotals(id);
+        await audit(id, actor.id, 'Deleted installment', { seq: inst.seq, amount: Number(inst.amount || 0) });
+      });
+      return json(res, 200, { ok: true });
+    }
     if (sub === 'audit' && method === 'GET') {
       const rows = await db.all('SELECT a.*, u.name AS "userName" FROM audit a JOIN users u ON u.id=a.user_id WHERE purchase_id=? ORDER BY a.id DESC', [id]);
       return json(res, 200, { audit: rows.map(x => ({ ...x, changes: JSON.parse(x.changes) })) });
@@ -982,9 +1272,23 @@ async function api(req, res, url) {
         const old = JSON.parse(current.details);
         const settings = { ...c.settings, varieties: [...new Set([...c.settings.varieties, old.variety])] };
         const updated = calculate(b, settings);
-        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','cashApplicable','cashPercent','purchaseAt'];
+        const existingInsts = await db.all('SELECT * FROM purchase_installments WHERE purchase_id=?', [id]);
+        const standalone = await db.all('SELECT * FROM payments WHERE purchase_id=? AND installment_id IS NULL', [id]);
+        if (updated.ccOnGpv) {
+          const hasPaidCc = existingInsts.some(x => x.status === 'PAID' && Number(x.cc_amount || 0) > 0) ||
+            standalone.some(x => Number(x.cc_amount || 0) > 0);
+          if (hasPaidCc) fail(400, 'Individual CC was already deducted on a paid installment. Cannot enable CC on GPV to avoid duplicate deduction.');
+          await db.run("UPDATE purchase_installments SET cc_applicable=0, cc_amount=0, net_amount=amount, updated_at=? WHERE purchase_id=? AND status='DUE'", [now(), id]);
+        }
+        const totalExistingGross = existingInsts.reduce((s, x) => s + Number(x.amount || 0), 0) +
+          standalone.reduce((s, x) => s + Number(x.gross_amount || x.amount || 0), 0);
+        if (existingInsts.length > 0 && totalExistingGross > updated.gross) {
+          fail(400, 'Total of existing installments exceeds the updated Gross Purchase Value (GPV).');
+        }
+        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','ccOnGpv','cashApplicable','cashPercent','coolingPeriodDays','purchaseAt'];
         changedList = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
         await db.run('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
+        await recalcPurchaseTotals(id);
         if (changedList.length) await audit(id, actor.id, 'Edited purchase', changedList);
       });
       if (changedList.length) {
@@ -1051,10 +1355,13 @@ async function runAutomatedReminders(force = false, opts = {}) {
     const purchases = await Promise.all(pRows.map(serializePurchase));
     for (const p of purchases) {
       if (!(p.due > 0)) continue;
-      const list = p.commitments.length ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
-      let remPaid = Number(p.paid || 0);
+      const hasInst = Array.isArray(p.installments) && p.installments.length > 0;
+      const list = hasInst
+        ? p.installments.filter(i => i.status === 'DUE').map(i => ({ dueAt: i.scheduledAt, amount: i.netAmount }))
+        : (p.commitments.length ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []));
+      let remPaid = hasInst ? 0 : Number(p.paid || 0);
       for (const s of list) {
-        if (remPaid >= s.amount) { remPaid -= s.amount; continue; }
+        if (!hasInst && remPaid >= s.amount) { remPaid -= s.amount; continue; }
         const dueMs = Date.parse(s.dueAt);
         if (dueMs > soonMs) continue;
         const overdue = dueMs < nowMs;

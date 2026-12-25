@@ -93,7 +93,35 @@ const PG_DDL = [
     method TEXT NOT NULL,
     notes TEXT NOT NULL,
     request_key TEXT NOT NULL,
+    gross_amount BIGINT NOT NULL DEFAULT 0,
+    cc_applicable INTEGER NOT NULL DEFAULT 0,
+    cc_percent DOUBLE PRECISION NOT NULL DEFAULT 0,
+    cc_amount BIGINT NOT NULL DEFAULT 0,
+    installment_id INTEGER,
     UNIQUE(purchase_id, request_key)
+  )`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS gross_amount BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS cc_applicable INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS cc_percent DOUBLE PRECISION NOT NULL DEFAULT 0`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS cc_amount BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS installment_id INTEGER`,
+  `CREATE TABLE IF NOT EXISTS purchase_installments (
+    id SERIAL PRIMARY KEY,
+    purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+    seq INTEGER NOT NULL,
+    amount BIGINT NOT NULL,
+    cc_applicable INTEGER NOT NULL DEFAULT 0,
+    cc_percent DOUBLE PRECISION NOT NULL DEFAULT 1,
+    cc_amount BIGINT NOT NULL DEFAULT 0,
+    net_amount BIGINT NOT NULL,
+    method TEXT NOT NULL,
+    status TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    payment_id INTEGER REFERENCES payments(id),
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS purchase_requests (
     company_id INTEGER NOT NULL REFERENCES companies(id),
@@ -188,6 +216,7 @@ const PG_DDL = [
   `INSERT INTO plans(name, price, months) VALUES ('Monthly', 0, 1), ('Yearly', 0, 12) ON CONFLICT (name) DO NOTHING`,
   `CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id)`,
   `CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id)`,
+  `CREATE INDEX IF NOT EXISTS installments_purchase ON purchase_installments(purchase_id)`,
   `CREATE INDEX IF NOT EXISTS audit_purchase ON audit(purchase_id)`,
   `CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id)`,
   `CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id)`,
@@ -219,7 +248,30 @@ const SQLITE_DDL = `
     id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id),
     user_id INTEGER NOT NULL REFERENCES users(id), amount INTEGER NOT NULL,
     paid_at TEXT NOT NULL, method TEXT NOT NULL, notes TEXT NOT NULL, request_key TEXT NOT NULL,
+    gross_amount INTEGER NOT NULL DEFAULT 0,
+    cc_applicable INTEGER NOT NULL DEFAULT 0,
+    cc_percent REAL NOT NULL DEFAULT 0,
+    cc_amount INTEGER NOT NULL DEFAULT 0,
+    installment_id INTEGER,
     UNIQUE(purchase_id, request_key)
+  );
+  CREATE TABLE IF NOT EXISTS purchase_installments (
+    id INTEGER PRIMARY KEY,
+    purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+    seq INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    cc_applicable INTEGER NOT NULL DEFAULT 0,
+    cc_percent REAL NOT NULL DEFAULT 1,
+    cc_amount INTEGER NOT NULL DEFAULT 0,
+    net_amount INTEGER NOT NULL,
+    method TEXT NOT NULL,
+    status TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    payment_id INTEGER REFERENCES payments(id),
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS purchase_requests (
     company_id INTEGER NOT NULL REFERENCES companies(id), request_key TEXT NOT NULL,
@@ -289,6 +341,7 @@ const SQLITE_DDL = `
   INSERT INTO plans(name, price, months) VALUES ('Monthly', 0, 1), ('Yearly', 0, 12) ON CONFLICT(name) DO NOTHING;
   CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id);
   CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id);
+  CREATE INDEX IF NOT EXISTS installments_purchase ON purchase_installments(purchase_id);
   CREATE INDEX IF NOT EXISTS audit_purchase ON audit(purchase_id);
   CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id);
   CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id);
@@ -374,6 +427,12 @@ function createSqliteAdapter() {
         sqliteDb.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
       if (!sqliteDb.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
         sqliteDb.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
+      const payCols = sqliteDb.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
+      if (!payCols.includes('gross_amount')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN gross_amount INTEGER NOT NULL DEFAULT 0');
+      if (!payCols.includes('cc_applicable')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN cc_applicable INTEGER NOT NULL DEFAULT 0');
+      if (!payCols.includes('cc_percent')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN cc_percent REAL NOT NULL DEFAULT 0');
+      if (!payCols.includes('cc_amount')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN cc_amount INTEGER NOT NULL DEFAULT 0');
+      if (!payCols.includes('installment_id')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN installment_id INTEGER');
     },
     async get(sql, params = []) {
       return sqliteDb.prepare(sql).get(...params) || null;
@@ -466,6 +525,12 @@ function createBlobSqliteAdapter(blobClient, opts = {}) {
       conn.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
     if (!conn.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
       conn.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
+    const payCols = conn.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
+    if (!payCols.includes('gross_amount')) conn.exec('ALTER TABLE payments ADD COLUMN gross_amount INTEGER NOT NULL DEFAULT 0');
+    if (!payCols.includes('cc_applicable')) conn.exec('ALTER TABLE payments ADD COLUMN cc_applicable INTEGER NOT NULL DEFAULT 0');
+    if (!payCols.includes('cc_percent')) conn.exec('ALTER TABLE payments ADD COLUMN cc_percent REAL NOT NULL DEFAULT 0');
+    if (!payCols.includes('cc_amount')) conn.exec('ALTER TABLE payments ADD COLUMN cc_amount INTEGER NOT NULL DEFAULT 0');
+    if (!payCols.includes('installment_id')) conn.exec('ALTER TABLE payments ADD COLUMN installment_id INTEGER');
   }
 
   function openConn() {

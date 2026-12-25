@@ -35,6 +35,52 @@ const compact = c => {
 const count = n => Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 3 });
 const dateText = d => d ? new Date(d).toLocaleDateString(getLocale(), { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
 const timeText = d => d ? new Date(d).toLocaleString(getLocale(), { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—';
+const pad2 = n => String(n).padStart(2, '0');
+function formatDateDMY(d = new Date()) {
+  const x = new Date(d);
+  return pad2(x.getDate()) + '/' + pad2(x.getMonth() + 1) + '/' + x.getFullYear();
+}
+function formatTime24(d = new Date()) {
+  const x = new Date(d);
+  return pad2(x.getHours()) + ':' + pad2(x.getMinutes());
+}
+function formatDateTime24(d) {
+  return d ? formatDateDMY(d) + ' ' + formatTime24(d) : '—';
+}
+function dmyToYmd(dmy) {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(dmy || '').trim());
+  if (!m) return '';
+  const dd = Number(m[1]), mm = Number(m[2]), yyyy = Number(m[3]);
+  const dt = new Date(yyyy, mm - 1, dd);
+  if (dt.getFullYear() !== yyyy || dt.getMonth() !== mm - 1 || dt.getDate() !== dd) return '';
+  return yyyy + '-' + pad2(mm) + '-' + pad2(dd);
+}
+function ymdToDmy(ymd) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+  if (!m) return '';
+  return m[3] + '/' + m[2] + '/' + m[1];
+}
+function parseDMYTimeToIso(dmy, hm, label = 'Date & time') {
+  const ymd = dmyToYmd(dmy);
+  if (!ymd) throw Error(label + ': ' + t('Use DD/MM/YYYY date format.'));
+  const tm = /^(\d{2}):(\d{2})$/.exec(String(hm || '').trim());
+  if (!tm) throw Error(label + ': ' + t('Use 24-hour HH:MM time format.'));
+  const hh = Number(tm[1]), mi = Number(tm[2]);
+  if (hh < 0 || hh > 23 || mi < 0 || mi > 59) throw Error(label + ': ' + t('Use 24-hour HH:MM time format.'));
+  const [yyyy, mm, dd] = ymd.split('-').map(Number);
+  const dt = new Date(yyyy, mm - 1, dd, hh, mi, 0, 0);
+  if (!Number.isFinite(dt.getTime())) throw Error(label + ': ' + t('Use DD/MM/YYYY date format.'));
+  return dt.toISOString();
+}
+function calendarDaysDiffLocal(purchaseAtInput, instDmy) {
+  const pDate = purchaseAtInput ? new Date(purchaseAtInput) : new Date();
+  const ymd = dmyToYmd(instDmy);
+  if (!Number.isFinite(pDate.getTime()) || !ymd) return 0;
+  const pDay = Date.UTC(pDate.getFullYear(), pDate.getMonth(), pDate.getDate());
+  const [y, m, d] = ymd.split('-').map(Number);
+  const iDay = Date.UTC(y, m - 1, d);
+  return Math.floor((iDay - pDay) / 86400000);
+}
 function localInput(d = new Date()) {
   const x = new Date(d);
   return new Date(x.getTime() - x.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -95,21 +141,24 @@ function liveReminders() {
   }
   for (const p of (S.purchases || [])) {
     if (!(p.due > 0)) continue;
-    const list = Array.isArray(p.commitments) && p.commitments.length ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
-    let remPaid = Number(p.paid || 0);
+    const hasInst = Array.isArray(p.installments) && p.installments.length > 0;
+    const list = hasInst
+      ? p.installments.filter(i => i.status === 'DUE').map(i => ({ dueAt: i.scheduledAt, amount: i.netAmount }))
+      : (Array.isArray(p.commitments) && p.commitments.length ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []));
+    let remPaid = hasInst ? 0 : Number(p.paid || 0);
     for (const c of list) {
-      if (remPaid >= c.amount) { remPaid -= c.amount; continue; }
+      if (!hasInst && remPaid >= c.amount) { remPaid -= c.amount; continue; }
       const dueMs = Date.parse(c.dueAt);
       if (dueMs < nowMs) {
         out.push({
           kind: 'urgent', category: 'reminder', title: t('Overdue settlement'),
-          body: p.farmer + ' · ' + t('Purchase #{id}', { id: p.id }) + ' · ' + t('Due {date} · {amount}', { date: dateText(c.dueAt), amount: money(c.amount) }),
+          body: p.farmer + ' · ' + t('Purchase #{id}', { id: p.id }) + ' · ' + t('Due {date} · {amount}', { date: formatDateTime24(c.dueAt), amount: money(c.amount) }),
           action: 'notif-purchase', id: p.id
         });
       } else if (dueMs <= soonMs) {
         out.push({
           kind: 'soon', category: 'reminder', title: t('Upcoming reminder'),
-          body: p.farmer + ' · ' + t('Purchase #{id}', { id: p.id }) + ' · ' + t('Due {date} · {amount}', { date: dateText(c.dueAt), amount: money(c.amount) }),
+          body: p.farmer + ' · ' + t('Purchase #{id}', { id: p.id }) + ' · ' + t('Due {date} · {amount}', { date: formatDateTime24(c.dueAt), amount: money(c.amount) }),
           action: 'notif-purchase', id: p.id
         });
       }
@@ -311,7 +360,7 @@ function badge(p) {
 }
 function recentTable(rows) {
   if (!rows.length) return empty(t('No purchases yet'), t('Create a purchase to see it here.'));
-  return '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Purchase value')) + '</th><th>' + esc(t('Status')) + '</th><th></th></tr></thead><tbody>' +
+  return '<div class="table-wrap"><table><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Variety')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Gross Purchase Value (GPV)')) + '</th><th>' + esc(t('Status')) + '</th><th></th></tr></thead><tbody>' +
     rows.slice(0, 5).map(p => '<tr><td><div class="farmer-cell"><span class="initial">' + esc(initials(p.farmer)) +
       '</span><div><div class="cell-main">' + esc(p.farmer) + '</div><div class="cell-sub">' + esc(p.location) + '</div></div></div></td><td>' +
       esc(p.variety) + '</td><td>' + esc(t('{n} bags', { n: count(p.bags) })) + '</td><td class="cell-main">' + esc(compact(p.gross)) + '</td><td>' + badge(p) +
@@ -335,7 +384,7 @@ function overview() {
     '</div>';
   return head(t('Trading overview'), t('Your paddy buying activity at a glance.'), btn(t('New purchase'), 'new')) +
     '<div class="section-line"><h2>' + esc(t('Business snapshot')) + '</h2>' + segments + '</div><div class="stats">' +
-    stat(t('Purchase value'), compact(sum(rows, 'gross')), t('{n} purchases {period}', { n: rows.length, period: label }), 'coins', 'green') +
+    stat(t('Gross Purchase Value (GPV)'), compact(sum(rows, 'gross')), t('{n} purchases {period}', { n: rows.length, period: label }), 'coins', 'green') +
     stat(t('Paddy purchased'), t('{n} qtl', { n: count(sum(rows, 'quintals')) }), t('{n} bags {period}', { n: count(totalBags), period: label }), 'grain', 'blue') +
     splitCard +
     stat(t('Outstanding dues'), compact(sum(rows, 'due')), t('{n} pending purchases', { n: rows.filter(p => p.due > 0).length }), 'wallet', 'rose') +
@@ -415,6 +464,15 @@ function readCommitmentsFromForm(form) {
   return list;
 }
 function commitChips(p) {
+  const insts = Array.isArray(p.installments) ? p.installments : [];
+  if (insts.length) {
+    return '<div class="commit-list">' + insts.map(i => {
+      const done = i.status === 'PAID';
+      const late = !done && Date.parse(i.scheduledAt) < Date.now();
+      return '<span class="commit-chip ' + (done ? 'done' : late ? 'late' : '') + '">#' + i.seq + ' · ' + esc(t(i.status)) + ' · ' +
+        esc(formatDateTime24(i.scheduledAt)) + ' · ' + money(i.netAmount) + (i.ccApplicable ? ' (CC ' + count(i.ccPercent) + '%)' : '') + '</span>';
+    }).join('') + '</div>';
+  }
   const list = Array.isArray(p.commitments) ? p.commitments : [];
   if (list.length) {
     let remPaid = Number(p.paid || 0);
@@ -432,13 +490,13 @@ function commitChips(p) {
 function purchaseCalcBalancePaise(f) {
   const v = formValues(f);
   const mfEnabled = f.elements.feesApplicable.checked;
-  const cashEnabled = f.elements.cashApplicable.checked;
+  const ccOnGpv = Boolean(f.elements.ccOnGpv ? f.elements.ccOnGpv.checked : f.elements.cashApplicable?.checked);
   const kg = (+v.bags || 0) * (+v.bagWeight || 0) + (+v.extraKg || 0), gross = Math.round(kg / 100 * (+v.price || 0) * 100);
   const marketFee = mfEnabled ? Math.round((+v.bags || 0) * (+v.marketFeeRate || 0) * 100) : 0;
-  const cash = cashEnabled ? Math.round(gross * (+v.cashPercent || 0) / 100) : 0;
+  const gpvCash = ccOnGpv ? Math.round(gross * (+v.cashPercent || 0) / 100) : 0;
+  const cash = gpvCash;
   const net = gross - marketFee - cash;
-  const paid = f.elements.initialPaid ? Math.round((+v.initialPaid || 0) * 100) : 0;
-  return { kg, gross, marketFee, cash, net, paid, balance: Math.max(0, net - paid) };
+  return { kg, gross, marketFee, gpvCash, ccOnGpv, cash, net, paid: 0, balance: Math.max(0, net) };
 }
 function card(p) {
   const amountLabel = t(p.overpaid ? 'Overpaid' : 'Outstanding');
@@ -446,7 +504,7 @@ function card(p) {
     esc(p.farmer) + '</h3><div class="muted small">' + esc(p.location) + ' · ' + esc(timeText(p.purchaseAt)) + '</div></div>' + badge(p) +
     '</div><div class="detail-grid"><div><small>' + esc(t('Quantity')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(p.bags), extra: count(p.extraKg) })) + '</b></div>' +
     '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Price / quintal')) + '</small><b>' + money(p.price * 100) +
-    '</b></div><div><small>' + esc(t('Purchase value')) + '</small><b>' + money(p.gross) + '</b></div><div><small>' + esc(t('Market fees')) + '</small><b>' +
+    '</b></div><div><small>' + esc(t('Gross Purchase Value (GPV)')) + '</small><b>' + money(p.gross) + '</b></div><div><small>' + esc(t('Market fees')) + '</small><b>' +
     money(p.fees) + '</b></div><div><small>' + esc(t('Recorded by')) + '</small><b>' + esc(p.employee) + '</b></div></div>' +
     '<div class="balance-box"><span class="muted small">' + esc(amountLabel) + '</span><b>' + money(p.overpaid || p.due) + '</b></div>' +
     (p.due > 0 ? commitChips(p) : '') +
@@ -578,7 +636,7 @@ function analyticsResult() {
   const groupPanel = (title, key) => '<section class="panel"><div class="panel-head"><h2>' + esc(title) + '</h2></div><div class="panel-body">' +
     (groups(key).map(([n, v]) => '<div class="calc-row"><span>' + esc(n) + '</span><b>' + money(v) + '</b></div>').join('') || empty(t('No data'), t('Adjust the filters.'))) +
     '</div></section>';
-  return '<div class="stats">' + stat(t('Purchase value'), compact(gross), t('{n} purchases', { n: rows.length }), 'coins', 'green') +
+  return '<div class="stats">' + stat(t('Gross Purchase Value (GPV)'), compact(gross), t('{n} purchases', { n: rows.length }), 'coins', 'green') +
     stat(t('Paddy purchased'), t('{n} qtl', { n: count(q) }), t('{n} kg', { n: count(sum(rows, 'totalKg')) }), 'grain', 'blue') +
     stat(t('Average price'), money(q ? Math.round(gross / q) : 0), t('Per quintal, weighted'), 'chart', 'gold') +
     stat(t('Outstanding'), compact(sum(rows, 'due')), t('{amount} market fees', { amount: money(sum(rows, 'fees')) }), 'wallet', 'rose') + '</div>' +
@@ -703,6 +761,7 @@ function syncOperatorPin(form) {
           : t('Enter PIN and click Verify to unlock form fields.');
   }
   if (isVerified && form.id === 'purchase-form') updateCalc();
+  if (isVerified && (form.id === 'add-inst-form' || form.id === 'pay-inst-form')) syncSingleInstallmentForm(form);
 }
 async function verifyOperator(form) {
   if (!form || !form.elements || !form.elements.actedBy || !form.elements.actorPin) return;
@@ -729,14 +788,158 @@ async function verifyOperator(form) {
     }
   }
 }
+function installmentCardHtml(idx, data = {}) {
+  const status = String(data.status || 'DUE').toUpperCase() === 'PAID' ? 'PAID' : 'DUE';
+  const method = data.method || 'Cash';
+  const ccPct = data.ccPercent ?? (S.company?.settings?.cashPercent ?? 1);
+  const ccChecked = Boolean(data.ccApplicable);
+  const dt = data.scheduledAt ? new Date(data.scheduledAt) : new Date();
+  const dmy = data.dmy || formatDateDMY(dt);
+  const ymd = dmyToYmd(dmy) || localInput(dt).slice(0, 10);
+  const hm = data.hm || formatTime24(dt);
+  const methods = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Other'];
+  return '<div class="inst-card ' + (status === 'PAID' ? 'inst-paid' : 'inst-due') + '" data-inst-card>' +
+    '<div class="inst-card-head">' +
+      '<div class="inst-card-title"><span class="inst-title">' + esc(t('Installment #{n}', { n: idx })) + '</span>' +
+      '<span class="badge inst-status-pill ' + (status === 'PAID' ? '' : 'partial') + '">' + esc(t(status)) + '</span>' +
+      '<span class="inst-cool-tag" style="display:none"></span></div>' +
+      '<div class="inst-card-right"><span class="inst-mini-calc small muted"></span>' +
+      '<button type="button" class="icon-btn inst-remove" data-action="remove-installment" aria-label="' + esc(t('Remove')) + '">' + icon('close') + '</button></div>' +
+    '</div>' +
+    '<div class="inst-grid">' +
+      '<div class="field"><label>' + esc(t('Amount (₹)')) + '<span class="req" aria-hidden="true">*</span></label>' +
+      '<input type="number" class="inst-amount" value="' + esc(data.amount ?? '') + '" min="0.01" step="0.01" placeholder="0.00" required></div>' +
+      '<div class="field"><label>' + esc(t('Payment method')) + '</label>' +
+      '<select class="inst-method">' + methods.map(m => '<option value="' + esc(m) + '"' + (m === method ? ' selected' : '') + '>' + esc(t(m)) + '</option>').join('') + '</select></div>' +
+      '<div class="field"><label>' + esc(t('Payment status')) + '</label>' +
+      '<input type="hidden" class="inst-status" value="' + status + '">' +
+      '<div class="status-toggle">' +
+        '<button type="button" data-inst-status="PAID" class="' + (status === 'PAID' ? 'active-paid' : '') + '">' + esc(t('PAID')) + '</button>' +
+        '<button type="button" data-inst-status="DUE" class="' + (status === 'DUE' ? 'active-due' : '') + '">' + esc(t('DUE')) + '</button>' +
+      '</div></div>' +
+      '<div class="field"><label class="inst-dt-label">' + esc(t(status === 'PAID' ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span></label>' +
+      '<div class="dt-input-wrap">' +
+        '<input type="text" class="inst-date" value="' + esc(dmy) + '" placeholder="DD/MM/YYYY" maxlength="10" inputmode="numeric" required>' +
+        '<input type="date" class="inst-date-picker" value="' + esc(ymd) + '" tabindex="-1" aria-label="' + esc(t('Pick date')) + '">' +
+      '</div></div>' +
+      '<div class="field"><label>' + esc(t('Time (HH:MM)')) + '<span class="req" aria-hidden="true">*</span></label>' +
+      '<input type="text" class="inst-time" value="' + esc(hm) + '" placeholder="HH:MM" maxlength="5" inputmode="numeric" required></div>' +
+      '<div class="field"><label>' + esc(t('CC')) + '</label>' +
+      '<div class="inst-cc-box">' +
+        '<label class="checkline inst-cc-label"><input type="checkbox" class="inst-cc" data-user-cc="' + (ccChecked ? '1' : '0') + '"' + (ccChecked ? ' checked' : '') + '><span>' + esc(t('CC')) + '</span></label>' +
+        '<div class="fee-inline"><input type="number" class="inst-cc-pct" value="' + esc(ccPct) + '" min="0" max="100" step="0.01"><span class="fee-unit">%</span></div>' +
+      '</div><div class="inst-cc-note small muted"></div></div>' +
+    '</div>' +
+  '</div>';
+}
+function syncInstallmentsUI(form) {
+  if (!form || !form.querySelectorAll) return { totalInstGross: 0, totalInstNet: 0, instCC: 0, paidNet: 0, paidGross: 0, paidCC: 0, dueNet: 0, count: 0 };
+  const opLocked = Boolean(form.elements.actedBy && (form.classList ? form.classList.contains('form-locked') : !Number(form.elements.actedBy.value)));
+  const ccOnGpv = Boolean(form.elements.ccOnGpv?.checked);
+  const coolingDays = Number(form.elements.coolingPeriodDays?.value ?? 7);
+  const purchaseAtVal = form.elements.purchaseAt?.value || '';
+  const cards = [...form.querySelectorAll('[data-inst-card]')];
+  const emptyEl = form.querySelector ? form.querySelector('#inst-empty') : null;
+  if (emptyEl) emptyEl.style.display = cards.length ? 'none' : 'block';
+  let totalInstGross = 0, totalInstNet = 0, instCC = 0, paidNet = 0, paidGross = 0, paidCC = 0, dueNet = 0;
+  cards.forEach((card, i) => {
+    const titleEl = card.querySelector('.inst-title');
+    if (titleEl) titleEl.textContent = t('Installment #{n}', { n: i + 1 });
+    const status = (card.querySelector('.inst-status')?.value || 'DUE').toUpperCase();
+    const isPaid = status === 'PAID';
+    card.classList?.toggle('inst-paid', isPaid);
+    card.classList?.toggle('inst-due', !isPaid);
+    const pill = card.querySelector('.inst-status-pill');
+    if (pill) { pill.textContent = t(status); pill.classList?.toggle('partial', !isPaid); }
+    card.querySelectorAll('[data-inst-status]').forEach(b => {
+      const sv = b.getAttribute('data-inst-status');
+      b.classList?.toggle('active-paid', sv === 'PAID' && isPaid);
+      b.classList?.toggle('active-due', sv === 'DUE' && !isPaid);
+      b.disabled = opLocked;
+    });
+    const rmBtn = card.querySelector('.inst-remove');
+    if (rmBtn) rmBtn.disabled = opLocked;
+    const dtLabel = card.querySelector('.inst-dt-label');
+    if (dtLabel) dtLabel.innerHTML = esc(t(isPaid ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span>';
+    const dmyVal = card.querySelector('.inst-date')?.value || '';
+    const daysDiff = calendarDaysDiffLocal(purchaseAtVal, dmyVal);
+    const afterCooling = coolingDays > 0 && dmyToYmd(dmyVal) && daysDiff > coolingDays;
+    const coolTag = card.querySelector('.inst-cool-tag');
+    if (coolTag) {
+      coolTag.style.display = afterCooling ? 'inline-flex' : 'none';
+      coolTag.textContent = t('After cooling period');
+    }
+    const ccBox = card.querySelector('.inst-cc');
+    const ccPctEl = card.querySelector('.inst-cc-pct');
+    const ccNote = card.querySelector('.inst-cc-note');
+    if (ccBox && ccPctEl) {
+      if (ccOnGpv) {
+        ccBox.checked = false;
+        ccBox.disabled = true;
+        ccPctEl.disabled = true;
+        if (ccNote) ccNote.textContent = t('Disabled (CC on GPV)');
+      } else if (afterCooling) {
+        ccBox.checked = false;
+        ccBox.disabled = true;
+        ccPctEl.disabled = true;
+        if (ccNote) ccNote.textContent = t('No CC after cooling period');
+      } else {
+        if (ccBox.disabled && ccBox.dataset.userCc === '1') ccBox.checked = true;
+        ccBox.disabled = opLocked;
+        ccPctEl.disabled = opLocked || !ccBox.checked;
+        if (ccNote) ccNote.textContent = '';
+      }
+    }
+    const amtPaise = Math.round((+card.querySelector('.inst-amount')?.value || 0) * 100);
+    const pct = Number(ccPctEl?.value ?? 1);
+    const applyCc = !ccOnGpv && !afterCooling && Boolean(ccBox?.checked);
+    const ccAmt = applyCc ? Math.round(amtPaise * pct / 100) : 0;
+    const netAmt = amtPaise - ccAmt;
+    totalInstGross += amtPaise;
+    totalInstNet += netAmt;
+    instCC += ccAmt;
+    if (isPaid) { paidNet += netAmt; paidGross += amtPaise; paidCC += ccAmt; }
+    else dueNet += netAmt;
+    const mini = card.querySelector('.inst-mini-calc');
+    if (mini) {
+      mini.textContent = amtPaise > 0
+        ? (ccAmt > 0 ? t('CC') + ': −' + money(ccAmt) + ' · ' : '') + t('Net') + ': ' + money(netAmt)
+        : '';
+    }
+  });
+  return { totalInstGross, totalInstNet, instCC, paidNet, paidGross, paidCC, dueNet, count: cards.length };
+}
+function readInstallmentsFromForm(form) {
+  const cards = form.querySelectorAll ? [...form.querySelectorAll('[data-inst-card]')] : [];
+  return cards.map((card, i) => {
+    const seq = i + 1;
+    const amount = Number(card.querySelector('.inst-amount')?.value);
+    if (!Number.isFinite(amount) || amount <= 0) throw Error(t('Installment #{n}', { n: seq }) + ': ' + t('Amount (₹)'));
+    const status = (card.querySelector('.inst-status')?.value || 'DUE').toUpperCase();
+    const dmy = card.querySelector('.inst-date')?.value || '';
+    const hm = card.querySelector('.inst-time')?.value || '';
+    const scheduledAt = parseDMYTimeToIso(dmy, hm, t('Installment #{n}', { n: seq }));
+    const ccOnGpv = Boolean(form.elements.ccOnGpv?.checked);
+    const ccApplicable = !ccOnGpv && Boolean(card.querySelector('.inst-cc')?.checked);
+    const ccPercent = Number(card.querySelector('.inst-cc-pct')?.value ?? 1);
+    const method = card.querySelector('.inst-method')?.value || 'Cash';
+    return { amount, method, status, scheduledAt, ccApplicable, ccPercent };
+  });
+}
 function purchaseForm(p) {
   const s = S.company.settings, d = p || {
     farmer: '', location: '', phone: '', farmerEmail: '', notes: '', price: '', bags: '', bagWeight: s.bagWeight, extraKg: 0,
-    variety: '', feesApplicable: true, marketFeeRate: s.marketFee ?? 23, cashApplicable: true, cashPercent: s.cashPercent ?? 1, purchaseAt: new Date()
+    variety: '', feesApplicable: true, marketFeeRate: s.marketFee ?? 23, ccOnGpv: false, cashPercent: s.cashPercent ?? 1,
+    coolingPeriodDays: s.coolingPeriodDays ?? 7, purchaseAt: new Date()
   };
   const marketFeeRate = d.marketFeeRate ?? (s.marketFee ?? 23);
-  const cashApplicable = d.cashApplicable ?? (d.cash > 0 || d.feesApplicable);
+  const ccOnGpv = p ? Boolean(d.ccOnGpv ?? d.cashApplicable) : false;
   const cashPercent = d.cashPercent ?? (s.cashPercent ?? 1);
+  const coolingPeriodDays = d.coolingPeriodDays ?? (s.coolingPeriodDays ?? 7);
+  const editInstSummary = p && Array.isArray(p.installments) && p.installments.length
+    ? '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + '</h3><span class="muted small">' + esc(t('Manage installments in Update Payment.')) + '</span></div>' +
+      commitChips(p) + '</div>'
+    : '';
   modal(t(p ? 'Edit purchase details' : 'New purchase'),
     '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
     '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-4">' +
@@ -753,18 +956,21 @@ function purchaseForm(p) {
     field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1" placeholder="0"') +
     field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'min="0" step="0.001" placeholder="0"') +
     field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
-    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees & CC')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
+    '</div></div><div class="form-section"><div class="fee-head"><h3>' + esc(t('Market fees')) + '</h3><span class="muted small">' + esc(t('Per-bag fees exclude extra kg.')) + '</span></div>' +
     '<div class="fee-boxes">' +
     '<div class="fee-box"><label class="checkline"><input type="checkbox" name="feesApplicable" ' + (d.feesApplicable ? 'checked' : '') + '><span>' + esc(t('Market fees')) + '</span></label>' +
     '<div id="mf-field" class="fee-inline"><input id="f-marketFeeRate" name="marketFeeRate" type="number" value="' + esc(marketFeeRate) + '" min="0" step="0.01" required aria-label="' + esc(t('MF per bag (₹)')) + '"><span class="fee-unit">₹/bag</span></div></div>' +
-    '<div class="fee-box"><label class="checkline"><input type="checkbox" name="cashApplicable" ' + (cashApplicable ? 'checked' : '') + '><span>' + esc(t('CC')) + '</span></label>' +
-    '<div id="cash-field" class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('CC (%)')) + '"><span class="fee-unit">%</span></div></div>' +
     '</div></div>' +
-    (!p ? '<div class="form-section"><h3>' + esc(t('Payment details')) + '</h3><div class="form-grid cols-4">' +
-      field(t('Paid now (₹)'), 'initialPaid', 0, 'number', 'min="0" step="0.01" placeholder="0.00"') +
-      selectField(t('Method'), 'method', ['Cash', 'UPI', 'Bank Transfer', 'Other'], 'Cash', true) +
-      field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local') +
-      commitCountSelect(0) + '</div><div id="commit-rows"></div></div>' : '') +
+    '<div class="form-section"><div class="cc-global-bar">' +
+      '<label class="checkline"><input type="checkbox" name="ccOnGpv" ' + (ccOnGpv ? 'checked' : '') + '><span>' + esc(t('CC on GPV')) + '</span></label>' +
+      '<div class="fee-inline"><input id="f-cashPercent" name="cashPercent" type="number" value="' + esc(cashPercent) + '" min="0" max="100" step="0.01" required aria-label="' + esc(t('CC (%)')) + '"><span class="fee-unit">%</span></div>' +
+      '<div class="fee-inline cool-inline"><span class="fee-unit">' + esc(t('Cooling period')) + '</span><input id="f-coolingPeriodDays" name="coolingPeriodDays" type="number" value="' + esc(coolingPeriodDays) + '" min="0" max="365" step="1" aria-label="' + esc(t('Cooling period (days)')) + '"><span class="fee-unit">' + esc(t('days')) + '</span></div>' +
+      '<span id="cc-mode-hint" class="cc-mode-hint small"></span>' +
+    '</div></div>' +
+    (!p ? '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + '</h3>' +
+      '<button type="button" class="secondary inst-add-btn" data-action="add-installment">' + icon('plus') + esc(t('Create Installment')) + '</button></div>' +
+      '<p id="inst-empty" class="small muted" style="margin:6px 0 0">' + esc(t('No installments added yet. Click + Create Installment to record Paid or Due payments.')) + '</p>' +
+      '<div id="installments-list" class="inst-list"></div></div>' : editInstSummary) +
     '</div><div class="purchase-side">' + operatorFields('purchase') + '<div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
     '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true, 'purchase-modal');
@@ -775,56 +981,203 @@ function formValues(form) { return Object.fromEntries(new FormData(form)); }
 function updateCalc() {
   const f = document.querySelector('#purchase-form'); if (!f) return;
   const mfEnabled = f.elements.feesApplicable.checked;
-  const cashEnabled = f.elements.cashApplicable.checked;
+  const ccOnGpv = Boolean(f.elements.ccOnGpv?.checked);
   const opLocked = Boolean(f.elements.actedBy && (f.classList ? f.classList.contains('form-locked') : !Number(f.elements.actedBy.value)));
-  document.querySelector('#mf-field').style.display = mfEnabled ? 'inline-flex' : 'none';
-  document.querySelector('#cash-field').style.display = cashEnabled ? 'inline-flex' : 'none';
-  f.elements.marketFeeRate.disabled = opLocked || !mfEnabled;
-  f.elements.cashPercent.disabled = opLocked || !cashEnabled;
-  const { kg, gross, marketFee, cash, net, paid, balance } = purchaseCalcBalancePaise(f);
-  const cCount = Number(f.elements.commitCount?.value || 0);
-  let commitRow = '';
-  if (cCount > 0) {
-    let cSum = 0;
-    for (let i = 1; i <= cCount; i++) cSum += Math.round((+f.elements['commitAmt_' + i]?.value || 0) * 100);
-    const diff = balance - cSum;
-    commitRow = '<div class="calc-row"><span>' + esc(t('Committed total')) + '</span><b>' + money(cSum) + '</b></div>' +
-      (diff !== 0 ? '<div class="calc-row" style="color:' + (diff < 0 ? 'var(--red)' : 'var(--muted)') + '"><span>' +
-        esc(t(diff < 0 ? 'Exceeds balance' : 'Unscheduled')) + '</span><b>' + money(Math.abs(diff)) + '</b></div>' : '');
+  const mfField = document.querySelector('#mf-field');
+  if (mfField) mfField.style.display = mfEnabled ? 'inline-flex' : 'none';
+  if (f.elements.marketFeeRate) f.elements.marketFeeRate.disabled = opLocked || !mfEnabled;
+  if (f.elements.cashPercent) f.elements.cashPercent.disabled = opLocked;
+  if (f.elements.coolingPeriodDays) f.elements.coolingPeriodDays.disabled = opLocked;
+  const hint = document.querySelector('#cc-mode-hint');
+  if (hint) {
+    hint.textContent = ccOnGpv
+      ? t('CC applies on full GPV. Individual installment CC is disabled.')
+      : t('Individual CC applies per installment before cooling period.');
+    hint.classList?.toggle('active', ccOnGpv);
   }
-  const paidRow = f.elements.initialPaid ?
-    '<div class="calc-row"><span>' + esc(t('Paid now')) + '</span><b>' + money(paid) + '</b></div>' +
-    '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(balance) + '</b></div>' + commitRow : '';
-  document.querySelector('#live-calc').innerHTML = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
-    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' + [['Purchase value', gross], ['Market fees (MF)', marketFee], ['CC', cash]]
-      .map(([l, n]) => '<div class="calc-row"><span>' + esc(t(l)) + '</span><b>' + money(n) + '</b></div>').join('') +
-    '<div class="calc-row total"><span>' + esc(t('Net payment to farmer')) + '</span><b>' + money(net) + '</b></div>' + paidRow;
+  const addBtn = f.querySelector ? f.querySelector('[data-action="add-installment"]') : null;
+  if (addBtn) addBtn.disabled = opLocked;
+  const instStats = syncInstallmentsUI(f);
+  const editId = Number(f.dataset?.id || 0);
+  const editPurchase = editId ? S.purchases.find(x => x.id === editId) : null;
+  const { kg, gross, marketFee, gpvCash } = purchaseCalcBalancePaise(f);
+  const existingPaidCC = (!ccOnGpv && editPurchase && Array.isArray(editPurchase.installments))
+    ? editPurchase.installments.reduce((s, x) => s + Number(x.ccAmount || 0), 0)
+    : 0;
+  const totalCC = ccOnGpv ? gpvCash : (editPurchase ? existingPaidCC : instStats.instCC);
+  const net = gross - marketFee - totalCC;
+  const paidNet = editPurchase ? Number(editPurchase.paid || 0) : instStats.paidNet;
+  const dueNet = editPurchase ? Math.max(0, net - paidNet) : Math.max(0, net - paidNet);
+  const ccLabel = ccOnGpv
+    ? t('CC') + ' (GPV ' + count(f.elements.cashPercent?.value || 0) + '%)'
+    : t('CC') + ' (' + t('Installments') + ')';
+  let rowsHtml = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
+    esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(gross) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + '</span><b>' + money(marketFee) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(ccLabel) + '</span><b>' + money(totalCC) + '</b></div>' +
+    '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(net) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Total paid')) + '</span><b>' + money(paidNet) + '</b></div>';
+  if (!editPurchase && instStats.dueNet > 0) {
+    rowsHtml += '<div class="calc-row"><span>' + esc(t('Scheduled due')) + '</span><b>' + money(instStats.dueNet) + '</b></div>';
+  }
+  rowsHtml += '<div class="calc-row"><span>' + esc(t('Outstanding due')) + '</span><b>' + money(dueNet) + '</b></div>';
+  if (!editPurchase && instStats.count > 0) {
+    if (instStats.totalInstGross > gross) {
+      rowsHtml += '<div class="calc-row calc-warn"><span>' + esc(t('Exceeds GPV')) + '</span><b>' + money(instStats.totalInstGross - gross) + '</b></div>';
+    } else if (instStats.totalInstNet > net) {
+      rowsHtml += '<div class="calc-row calc-warn"><span>' + esc(t('Exceeds Net payable')) + '</span><b>' + money(instStats.totalInstNet - net) + '</b></div>';
+    } else if (net - instStats.totalInstNet > 0) {
+      rowsHtml += '<div class="calc-row calc-muted"><span>' + esc(t('Unallocated')) + '</span><b>' + money(net - instStats.totalInstNet) + '</b></div>';
+    }
+  }
+  const calcEl = document.querySelector('#live-calc');
+  if (calcEl) calcEl.innerHTML = rowsHtml;
 }
-function paymentForm(p) {
+function syncSingleInstallmentForm(form) {
+  if (!form || !form.elements) return;
+  const p = S.purchases.find(x => x.id === Number(form.dataset?.id));
+  if (!p) return;
+  const opLocked = Boolean(form.elements.actedBy && (form.classList ? form.classList.contains('form-locked') : !Number(form.elements.actedBy.value)));
+  const statusEl = form.elements.status;
+  const status = statusEl ? String(statusEl.value || 'DUE').toUpperCase() : 'PAID';
+  const isPaid = status === 'PAID';
+  const dtLabel = form.querySelector ? form.querySelector('.inst-dt-label') : null;
+  if (dtLabel) dtLabel.innerHTML = esc(t(isPaid ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span>';
+  if (form.querySelectorAll) {
+    form.querySelectorAll('[data-single-status]').forEach(b => {
+      const sv = b.getAttribute('data-single-status');
+      b.classList?.toggle('active-paid', sv === 'PAID' && isPaid);
+      b.classList?.toggle('active-due', sv === 'DUE' && !isPaid);
+      b.disabled = opLocked;
+    });
+  }
+  const dmyVal = form.elements.dateDmy?.value || '';
+  const daysDiff = calendarDaysDiffLocal(p.purchaseAt, dmyVal);
+  const coolingDays = Number(p.coolingPeriodDays ?? 7);
+  const afterCooling = coolingDays > 0 && dmyToYmd(dmyVal) && daysDiff > coolingDays;
+  const ccBox = form.elements.ccApplicable;
+  const ccPctEl = form.elements.ccPercent;
+  const ccNote = form.querySelector ? form.querySelector('.inst-cc-note') : null;
+  if (ccBox && ccPctEl) {
+    if (p.ccOnGpv) {
+      ccBox.checked = false; ccBox.disabled = true; ccPctEl.disabled = true;
+      if (ccNote) ccNote.textContent = t('Disabled (CC on GPV)');
+    } else if (afterCooling) {
+      ccBox.checked = false; ccBox.disabled = true; ccPctEl.disabled = true;
+      if (ccNote) ccNote.textContent = t('No CC after cooling period');
+    } else {
+      ccBox.disabled = opLocked;
+      ccPctEl.disabled = opLocked || !ccBox.checked;
+      if (ccNote) ccNote.textContent = '';
+    }
+  }
+  const preview = form.querySelector ? form.querySelector('.inst-single-preview') : null;
+  if (preview) {
+    const amt = Math.round((+form.elements.amount?.value || 0) * 100);
+    const ccAmt = (!p.ccOnGpv && !afterCooling && ccBox?.checked) ? Math.round(amt * Number(ccPctEl?.value || 0) / 100) : 0;
+    preview.textContent = amt > 0 ? t('CC') + ': ' + money(ccAmt) + ' · ' + t('Net') + ': ' + money(amt - ccAmt) : '';
+  }
+}
+function singleInstallmentFields(p, opts = {}) {
+  const isPayOnly = Boolean(opts.payOnly);
+  const status = isPayOnly ? 'PAID' : (opts.status || 'DUE');
+  const dt = opts.scheduledAt ? new Date(opts.scheduledAt) : new Date();
+  const dmy = formatDateDMY(dt), ymd = localInput(dt).slice(0, 10), hm = formatTime24(dt);
+  const ccPct = opts.ccPercent ?? (p.cashPercent ?? 1);
+  const ccChecked = !p.ccOnGpv && Boolean(opts.ccApplicable);
+  const methods = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Other'];
+  const curMethod = opts.method || 'Cash';
+  return '<div class="inst-grid" style="margin-top:10px">' +
+    '<div class="field"><label>' + esc(t('Amount (₹)')) + '<span class="req" aria-hidden="true">*</span></label>' +
+    '<input type="number" name="amount" value="' + esc(opts.amount ?? '') + '" min="0.01" step="0.01" placeholder="0.00" required></div>' +
+    '<div class="field"><label>' + esc(t('Payment method')) + '</label>' +
+    '<select name="method">' + methods.map(m => '<option value="' + esc(m) + '"' + (m === curMethod ? ' selected' : '') + '>' + esc(t(m)) + '</option>').join('') + '</select></div>' +
+    (isPayOnly
+      ? '<input type="hidden" name="status" value="PAID">'
+      : '<div class="field"><label>' + esc(t('Payment status')) + '</label><input type="hidden" name="status" value="' + status + '">' +
+        '<div class="status-toggle">' +
+        '<button type="button" data-single-status="PAID" class="' + (status === 'PAID' ? 'active-paid' : '') + '">' + esc(t('PAID')) + '</button>' +
+        '<button type="button" data-single-status="DUE" class="' + (status === 'DUE' ? 'active-due' : '') + '">' + esc(t('DUE')) + '</button></div></div>') +
+    '<div class="field"><label class="inst-dt-label">' + esc(t(status === 'PAID' ? 'Paid On' : 'Due Date')) + '<span class="req" aria-hidden="true">*</span></label>' +
+    '<div class="dt-input-wrap"><input type="text" name="dateDmy" value="' + esc(dmy) + '" placeholder="DD/MM/YYYY" maxlength="10" inputmode="numeric" required>' +
+    '<input type="date" class="inst-date-picker" value="' + esc(ymd) + '" tabindex="-1" aria-label="' + esc(t('Pick date')) + '"></div></div>' +
+    '<div class="field"><label>' + esc(t('Time (HH:MM)')) + '<span class="req" aria-hidden="true">*</span></label>' +
+    '<input type="text" name="timeHm" value="' + esc(hm) + '" placeholder="HH:MM" maxlength="5" inputmode="numeric" required></div>' +
+    '<div class="field"><label>' + esc(t('CC')) + '</label>' +
+    '<div class="inst-cc-box"><label class="checkline inst-cc-label"><input type="checkbox" name="ccApplicable"' + (ccChecked ? ' checked' : '') + '><span>' + esc(t('CC')) + '</span></label>' +
+    '<div class="fee-inline"><input type="number" name="ccPercent" value="' + esc(ccPct) + '" min="0" max="100" step="0.01"><span class="fee-unit">%</span></div></div>' +
+    '<div class="inst-cc-note small muted"></div></div>' +
+    '<div class="field full"><label>' + esc(t('Notes (optional)')) + '</label><input type="text" name="notes" value="' + esc(opts.notes || '') + '" maxlength="500"></div>' +
+    '</div><div class="inst-single-preview small muted" style="margin-top:8px"></div>';
+}
+function paymentForm(p, activeInstAction = null) {
+  const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
+  const insts = Array.isArray(p.installments) ? p.installments : [];
   const existingCommits = (Array.isArray(p.commitments) && p.commitments.length) ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
+  const instCardsHtml = insts.length
+    ? '<div class="inst-list">' + insts.map(i => {
+      const done = i.status === 'PAID';
+      const late = !done && Date.parse(i.scheduledAt) < Date.now();
+      const actionBox = (activeInstAction?.type === 'pay' && activeInstAction.instId === i.id)
+        ? '<form id="pay-inst-form" class="inst-inline-form" data-id="' + p.id + '" data-inst-id="' + i.id + '">' +
+            '<h4>' + esc(t('Mark Installment #{n} as Paid', { n: i.seq })) + '</h4>' +
+            operatorFields('payinst') +
+            singleInstallmentFields(p, { payOnly: true, amount: (i.amount / 100).toFixed(2), method: i.method, ccApplicable: i.ccApplicable, ccPercent: i.ccPercent, scheduledAt: new Date(), notes: i.notes }) +
+            formEnd(t('Confirm payment'))
+        : (activeInstAction?.type === 'delete' && activeInstAction.instId === i.id)
+          ? '<form id="delete-inst-form" class="inst-inline-form" data-id="' + p.id + '" data-inst-id="' + i.id + '">' +
+              '<h4>' + esc(t('Delete Installment #{n}', { n: i.seq })) + '</h4>' +
+              operatorFields('delinst') +
+              '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
+              '<button type="submit" class="danger">' + esc(t('Delete')) + '</button></div></form>'
+          : '';
+      return '<div class="inst-card ' + (done ? 'inst-paid' : late ? 'inst-overdue' : 'inst-due') + '">' +
+        '<div class="inst-card-head"><div class="inst-card-title"><span class="inst-title">' + esc(t('Installment #{n}', { n: i.seq })) + '</span>' +
+        '<span class="badge ' + (done ? '' : late ? 'overdue' : 'partial') + '">' + esc(t(done ? 'PAID' : late ? 'Overdue' : 'DUE')) + '</span>' +
+        '<span class="small muted">' + esc(t(i.method)) + '</span></div>' +
+        '<div class="inst-card-right">' + (!done ? '<button type="button" class="primary" style="min-height:30px;padding:4px 10px;font-size:12px" data-action="open-pay-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Mark as Paid')) + '</button>' +
+          '<button type="button" class="ghost" style="min-height:30px;padding:4px 10px;font-size:12px" data-action="open-del-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Delete')) + '</button>' : '') +
+        '</div></div>' +
+        '<div class="detail-grid" style="margin:8px 0 0;grid-template-columns:repeat(4,minmax(0,1fr))">' +
+          '<div><small>' + esc(t('Amount')) + '</small><b>' + money(i.amount) + '</b></div>' +
+          '<div><small>' + esc(t('CC')) + '</small><b>' + (i.ccApplicable ? '− ' + money(i.ccAmount) + ' (' + count(i.ccPercent) + '%)' : esc(t('No CC'))) + '</b></div>' +
+          '<div><small>' + esc(t('Net amount')) + '</small><b>' + money(i.netAmount) + '</b></div>' +
+          '<div><small>' + esc(t(done ? 'Paid On' : 'Due Date')) + '</small><b>' + esc(formatDateTime24(i.scheduledAt)) + '</b></div>' +
+        '</div>' + (i.notes ? '<div class="small muted" style="margin-top:4px">' + esc(i.notes) + '</div>' : '') + actionBox + '</div>';
+    }).join('') + '</div>'
+    : '<p class="muted small">' + esc(t('No installments recorded yet.')) + '</p>';
+  const ccModeLabel = p.ccOnGpv ? t('CC') + ' (GPV ' + count(p.cashPercent ?? 1) + '%)' : t('CC') + ' (' + t('Installments') + ')';
   modal(t('Update payment'),
-    '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + '</p><div class="calc"><div class="calc-row"><span>' + esc(t('Net payable')) + '</span><b>' +
-    money(p.net) + '</b></div><div class="calc-row"><span>' + esc(t('Already paid')) + '</span><b>' + money(p.paid) +
-    '</b></div><div class="calc-row total"><span>' + esc(t('Outstanding')) + '</span><b>' + money(p.due) + '</b></div></div>' +
-    (p.due > 0 ? '<form id="payment-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Record a payment')) + '</h3>' + operatorFields('payment') + '<div class="form-grid" style="margin-top:10px">' +
-      field(t('Amount paid (₹)'), 'amount', '', 'number', 'required min="0.01" max="' + p.due / 100 + '" step="0.01"') +
-      field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local', 'required') +
-      selectField(t('Payment method'), 'method', ['Cash', 'UPI', 'Bank Transfer', 'Other'], 'Cash', true) +
-      field(t('Notes (optional)'), 'notes', '', 'text', 'maxlength="500"') + '</div></div>' + formEnd(t('Record payment')) : '') +
-    '<form id="commit-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Payment commitment')) + '</h3>' + operatorFields('commit') + '<div class="form-grid" style="margin-top:10px">' +
-    commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div></div>' + formEnd(t('Save commitment')) +
+    '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + ' · ' + esc(t('Cooling period')) + ': ' + count(p.coolingPeriodDays ?? 7) + ' ' + esc(t('days')) + '</p>' +
+    '<div class="calc">' +
+      '<div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + '</span><b>' + money(mfPaise) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(ccModeLabel) + '</span><b>' + money(p.cash) + '</b></div>' +
+      '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(t('Total paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(t('Outstanding due')) + '</span><b>' + money(p.due) + '</b></div>' +
+    '</div>' +
+    '<div class="form-section"><h3>' + esc(t('Installments')) + ' (' + insts.length + ')</h3>' + instCardsHtml + '</div>' +
+    (p.due > 0 ? '<form id="add-inst-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Add Installment')) + '</h3>' +
+      operatorFields('addinst') + singleInstallmentFields(p, { status: 'PAID' }) + '</div>' + formEnd(t('Save installment')) : '') +
+    (!insts.length ? '<form id="commit-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Payment commitment')) + '</h3>' + operatorFields('commit') + '<div class="form-grid" style="margin-top:10px">' +
+      commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div></div>' + formEnd(t('Save commitment')) : '') +
     '<div class="form-section"><h3>' + esc(t('Payment history')) + '</h3>' + (p.payments.length ? p.payments.map(x =>
       '<div class="history-item"><b>' + money(x.amount) + '</b> · ' + esc(t(x.method)) +
-      '<div class="muted small">' + esc(timeText(x.paid_at)) + ' · ' + esc(x.userName) + '</div></div>').join('') :
-      '<p class="muted small">' + esc(t('No payments recorded.')) + '</p>') + '</div>');
-  renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
-  syncOperatorPin(document.querySelector('#payment-form'));
+      (x.ccAmount > 0 ? ' <span class="small muted">(' + esc(t('Gross')) + ': ' + money(x.grossAmount) + ', ' + esc(t('CC')) + ': −' + money(x.ccAmount) + ')</span>' : '') +
+      '<div class="muted small">' + esc(formatDateTime24(x.paid_at)) + ' · ' + esc(x.userName) + (x.notes ? ' · ' + esc(x.notes) : '') + '</div></div>').join('') :
+      '<p class="muted small">' + esc(t('No payments recorded.')) + '</p>') + '</div>', true);
+  if (!insts.length) renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
+  syncOperatorPin(document.querySelector('#add-inst-form'));
+  syncOperatorPin(document.querySelector('#pay-inst-form'));
+  syncOperatorPin(document.querySelector('#delete-inst-form'));
   syncOperatorPin(document.querySelector('#commit-form'));
 }
 const fieldNames = {
   farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Remarks', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
-  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', cashApplicable: 'CC applicable',
-  cashPercent: 'CC %', purchaseAt: 'Purchase date'
+  extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', ccOnGpv: 'CC on GPV', cashApplicable: 'CC applicable',
+  cashPercent: 'CC %', coolingPeriodDays: 'Cooling period (days)', purchaseAt: 'Purchase date'
 };
 function changeValue(key, v) {
   if (v === null || v === undefined || v === '') return '—';
@@ -847,12 +1200,14 @@ function detailForm(p) {
   const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
   const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Farmer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
-  [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Purchase value'), money(p.gross)],
+  [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Gross Purchase Value (GPV)'), money(p.gross)],
   [t('Market fees (MF)'), money(mfPaise)], [t('CC'), money(p.cash)], [t('Net payable'), money(p.net)],
   [t('Paid'), money(p.paid)], [t('Outstanding'), money(p.due)], [t('Recorded by'), p.employee], ...(p.notes ? [[t('Remarks'), p.notes]] : [])];
+  const instList = Array.isArray(p.installments) ? p.installments : [];
   modal(p.farmer + ' · #' + p.id, '<div class="detail-grid">' + entries.map(([k, v]) => '<div><small>' + esc(k) + '</small><b>' + esc(v) +
     '</b></div>').join('') + '</div>' + badge(p) +
-    (p.commitments?.length ? '<div class="form-section"><h3>' + esc(t('Committed settlements')) + '</h3>' + commitChips(p) + '</div>' : '') +
+    (instList.length ? '<div class="form-section"><h3>' + esc(t('Installments')) + '</h3>' + commitChips(p) + '</div>'
+      : p.commitments?.length ? '<div class="form-section"><h3>' + esc(t('Committed settlements')) + '</h3>' + commitChips(p) + '</div>' : '') +
     '<div class="card-actions">' +
     btn(t('Update Payment'), 'payment', 'wallet', 'primary', 'data-id="' + p.id + '"') +
     btn(t('Receipt'), 'receipt', 'printer', 'secondary', 'data-id="' + p.id + '"') +
@@ -862,7 +1217,14 @@ function detailForm(p) {
 function receiptForm(p) {
   const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
   const mfRate = p.marketFeeRate ?? 23;
-  const hasCash = p.cashApplicable ?? (p.cash > 0);
+  const hasCash = Number(p.cash || 0) > 0;
+  const instList = Array.isArray(p.installments) ? p.installments : [];
+  const ccReceiptLabel = p.ccOnGpv ? esc(t('CC')) + ' (GPV ' + count(p.cashPercent) + '%)' : esc(t('CC')) + ' (' + esc(t('Installments')) + ')';
+  const instTable = instList.length
+    ? '<div class="form-section"><h3>' + esc(t('Installments')) + '</h3><div class="table-wrap"><table><thead><tr><th>#</th><th>' + esc(t('Payment status')) + '</th><th>' + esc(t('Payment method')) + '</th><th>' + esc(t('Paid On')) + ' / ' + esc(t('Due Date')) + '</th><th>' + esc(t('Amount')) + '</th><th>' + esc(t('CC')) + '</th><th>' + esc(t('Net amount')) + '</th></tr></thead><tbody>' +
+      instList.map(i => '<tr><td>#' + i.seq + '</td><td>' + esc(t(i.status)) + '</td><td>' + esc(t(i.method)) + '</td><td>' + esc(formatDateTime24(i.scheduledAt)) + '</td><td>' + money(i.amount) + '</td><td>' + (i.ccApplicable ? '−' + money(i.ccAmount) : '—') + '</td><td>' + money(i.netAmount) + '</td></tr>').join('') +
+      '</tbody></table></div></div>'
+    : '';
   modal(t('Purchase slip · #{id}', { id: p.id }),
     '<div class="receipt-sheet"><div class="receipt-head"><div><h3>' + esc(S.company.name) + '</h3><div class="small muted">' + esc(t('Paddy Purchase Slip #{id}', { id: p.id })) +
     '</div></div><div class="small muted" style="text-align:right">' + esc(timeText(p.purchaseAt)) + '</div></div>' +
@@ -870,12 +1232,13 @@ function receiptForm(p) {
     '</b></div>' + (p.phone ? '<div><small>' + esc(t('Phone')) + '</small><b>' + esc(p.phone) + '</b></div>' : '') +
     '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Weight')) + '</small><b>' + count(p.bags) + ' × ' + esc(t('{n} kg', { n: count(p.bagWeight) })) +
     ' + ' + esc(t('{n} kg', { n: count(p.extraKg) })) + ' = ' + esc(t('{n} kg', { n: count(p.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(p.quintals) })) + ')</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' +
-    money(p.price * 100) + '</b></div></div><div class="calc"><div class="calc-row"><span>' + esc(t('Gross purchase value')) + '</span><b>' + money(p.gross) +
+    money(p.price * 100) + '</b></div></div><div class="calc"><div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) +
     '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + ' (' + money(mfRate * 100) + '/bag)</span><b>− ' + money(mfPaise) + '</b></div>' : '') +
-    (hasCash ? '<div class="calc-row"><span>' + esc(t('CC')) + ' (' + count(p.cashPercent) + '%)</span><b>− ' + money(p.cash) + '</b></div>' : '') +
+    (hasCash ? '<div class="calc-row"><span>' + ccReceiptLabel + '</span><b>− ' + money(p.cash) + '</b></div>' : '') +
     '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
-    '<div class="calc-row"><span>' + esc(t('Amount paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
-    '<div class="calc-row"><span>' + esc(t('Balance due')) + '</span><b>' + money(p.due) + '</b></div></div>' +
+    '<div class="calc-row"><span>' + esc(t('Total paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
+    '<div class="calc-row"><span>' + esc(t('Outstanding due')) + '</span><b>' + money(p.due) + '</b></div></div>' +
+    instTable +
     (p.notes ? '<p class="small muted" style="margin-top:8px">' + esc(t('Notes: {notes}', { notes: p.notes })) + '</p>' : '') +
     '<div class="receipt-foot small muted"><span>' + esc(t('Recorded by: {name}', { name: p.employee })) + '</span><span>' + esc(t('Farmer signature: _______________')) + '</span></div></div>' +
     '<div class="form-actions no-print"><button type="button" class="ghost" data-action="close">' + esc(t('Close')) + '</button>' +
@@ -961,6 +1324,7 @@ function settingsCompanyPanel() {
     '</div></div><div class="form-section"><h3>' + esc(t('Market fee defaults')) + '</h3><div class="form-grid">' +
     field(t('MF per bag (₹)'), 'marketFee', s.marketFee ?? 23, 'number', 'required min="0" step="0.01"') +
     field(t('CC (%)'), 'cashPercent', s.cashPercent ?? 1, 'number', 'required min="0" max="100" step="0.01"') +
+    field(t('Cooling period (days)'), 'coolingPeriodDays', s.coolingPeriodDays ?? 7, 'number', 'required min="0" max="365" step="1"') +
     '</div></div><div class="form-section"><h3>' + esc(t('Paddy varieties')) + '</h3><div class="field"><label for="varieties">' + esc(t('One variety per line')) + '</label>' +
     '<textarea name="varieties" id="varieties" required>' + esc(s.varieties.join('\n')) + '</textarea></div></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button class="primary" type="submit">' + esc(t('Save settings')) + '</button></div></form>' +
@@ -1321,6 +1685,24 @@ document.addEventListener('click', async e => {
     });
     return;
   }
+  const instStatusBtn = e.target.closest('[data-inst-status]');
+  if (instStatusBtn) {
+    const card = instStatusBtn.closest('[data-inst-card]');
+    if (card && !instStatusBtn.disabled) {
+      card.querySelector('.inst-status').value = instStatusBtn.getAttribute('data-inst-status');
+      updateCalc();
+    }
+    return;
+  }
+  const singleStatusBtn = e.target.closest('[data-single-status]');
+  if (singleStatusBtn) {
+    const form = singleStatusBtn.closest('form');
+    if (form && !singleStatusBtn.disabled) {
+      form.elements.status.value = singleStatusBtn.getAttribute('data-single-status');
+      syncSingleInstallmentForm(form);
+    }
+    return;
+  }
   const el = e.target.closest('[data-action]'); if (!el) return;
   const a = el.dataset.action, id = Number(el.dataset.id), p = S.purchases.find(x => x.id === id);
   try {
@@ -1331,6 +1713,26 @@ document.addEventListener('click', async e => {
       case 'new': purchaseForm(); break;
       case 'edit': if (p) purchaseForm(p); break;
       case 'payment': if (p) paymentForm(p); break;
+      case 'add-installment': {
+        const pf = document.querySelector('#purchase-form');
+        const list = document.querySelector('#installments-list');
+        if (pf && list) {
+          const nextIdx = list.querySelectorAll('[data-inst-card]').length + 1;
+          const wrap = document.createElement('div');
+          wrap.innerHTML = installmentCardHtml(nextIdx, { status: nextIdx === 1 ? 'PAID' : 'DUE', ccApplicable: !pf.elements.ccOnGpv?.checked, ccPercent: pf.elements.cashPercent?.value || 1 });
+          list.appendChild(wrap.firstElementChild);
+          updateCalc();
+        }
+        break;
+      }
+      case 'remove-installment': {
+        const card = el.closest('[data-inst-card]');
+        if (card) { card.remove(); updateCalc(); }
+        break;
+      }
+      case 'open-pay-inst': if (p) paymentForm(p, { type: 'pay', instId: Number(el.dataset.instId) }); break;
+      case 'open-del-inst': if (p) paymentForm(p, { type: 'delete', instId: Number(el.dataset.instId) }); break;
+      case 'cancel-inst-action': if (p) paymentForm(p); break;
       case 'receipt': if (p) receiptForm(p); break;
       case 'print-receipt': window.print(); break;
       case 'audit': if (p) await auditForm(p); break;
@@ -1340,8 +1742,8 @@ document.addEventListener('click', async e => {
       case 'edit-sale': { const s = S.sales.find(x => x.id === id); if (s) saleForm(s); break; }
       case 'sale-payment': { const s = S.sales.find(x => x.id === id); if (s) salePaymentForm(s); break; }
       case 'export-purchases':
-        exportCsv('paddy-purchases.csv', ['ID', 'Date', 'Farmer', 'Location', 'Phone', 'Variety', 'Bags', 'Bag kg', 'Extra kg', 'Total kg', 'Price/qtl', 'Gross', 'Fees', 'Net', 'Paid', 'Due', 'Status', 'Employee', 'Notes'],
-          filteredRows().map(x => [x.id, timeText(x.purchaseAt), x.farmer, x.location, x.phone || '', x.variety, x.bags, x.bagWeight, x.extraKg, x.totalKg, x.price, x.gross / 100, x.fees / 100, x.net / 100, x.paid / 100, x.due / 100, x.status, x.employee, x.notes || '']));
+        exportCsv('paddy-purchases.csv', ['ID', 'Date', 'Farmer', 'Location', 'Phone', 'Variety', 'Bags', 'Bag kg', 'Extra kg', 'Total kg', 'Price/qtl', 'Gross Purchase Value (GPV)', 'MF', 'CC', 'Net payable', 'Paid', 'Due', 'Status', 'Employee', 'Notes'],
+          filteredRows().map(x => [x.id, formatDateTime24(x.purchaseAt), x.farmer, x.location, x.phone || '', x.variety, x.bags, x.bagWeight, x.extraKg, x.totalKg, x.price, x.gross / 100, (x.marketFee ?? 0) / 100, (x.cash ?? 0) / 100, x.net / 100, x.paid / 100, x.due / 100, x.status, x.employee, x.notes || '']));
         toast(t('Purchases exported to CSV.')); break;
       case 'export-farmers':
         exportCsv('farmer-ledger.csv', ['Farmer', 'Location', 'Phone', 'Purchases', 'Bags', 'Quintals', 'Net Payable', 'Paid', 'Outstanding'],
@@ -1433,7 +1835,13 @@ document.addEventListener('input', e => {
     e.target.form.dataset.verifiedActor = '';
     syncOperatorPin(e.target.form);
   }
+  if (e.target.matches?.('.inst-date, [name="dateDmy"]')) {
+    const picker = e.target.parentElement?.querySelector('.inst-date-picker');
+    const ymd = dmyToYmd(e.target.value);
+    if (picker && ymd) picker.value = ymd;
+  }
   if (e.target.closest('#purchase-form')) updateCalc();
+  if (e.target.closest('#add-inst-form') || e.target.closest('#pay-inst-form')) syncSingleInstallmentForm(e.target.closest('form'));
   if (e.target.closest('#sale-form')) updateSaleCalc();
   if (e.target.id === 'search') { S.query = e.target.value; resultsOnly(); }
 });
@@ -1479,6 +1887,18 @@ document.addEventListener('change', e => {
     syncOperatorPin(e.target.form);
     if (e.target.form.elements.actorPin && !e.target.form.elements.actorPin.disabled) e.target.form.elements.actorPin.focus();
   }
+  if (e.target.matches?.('.inst-date-picker')) {
+    const dmyInput = e.target.parentElement?.querySelector('.inst-date, [name="dateDmy"]');
+    if (dmyInput && e.target.value) dmyInput.value = ymdToDmy(e.target.value);
+    const pf = e.target.closest('#purchase-form');
+    if (pf) updateCalc();
+    else syncSingleInstallmentForm(e.target.closest('form'));
+    return;
+  }
+  if (e.target.matches?.('.inst-cc')) {
+    e.target.dataset.userCc = e.target.checked ? '1' : '0';
+  }
+  if (e.target.closest('#add-inst-form') || e.target.closest('#pay-inst-form')) syncSingleInstallmentForm(e.target.closest('form'));
   if (e.target.closest('#purchase-form')) updateCalc();
 });
 document.addEventListener('submit', async e => {
@@ -1515,22 +1935,65 @@ document.addEventListener('submit', async e => {
       case 'purchase-form': {
         const id = f.dataset.id;
         v.feesApplicable = f.elements.feesApplicable.checked;
-        v.cashApplicable = f.elements.cashApplicable.checked;
+        v.ccOnGpv = Boolean(f.elements.ccOnGpv?.checked);
+        v.cashApplicable = v.ccOnGpv;
         v.marketFeeRate = f.elements.marketFeeRate.value;
         v.cashPercent = f.elements.cashPercent.value;
+        v.coolingPeriodDays = f.elements.coolingPeriodDays?.value ?? 7;
         if (v.extraKg === '') v.extraKg = '0';
         v.farmerEmail = (v.farmerEmail || '').trim();
         const original = S.purchases.find(p => p.id === Number(id));
         if (original) v.revision = original.revision;
         v.purchaseAt = original && localInput(original.purchaseAt) === v.purchaseAt ? original.purchaseAt : iso(v.purchaseAt);
-        if (v.paidAt) v.paidAt = iso(v.paidAt);
         if (!id) {
-          v.commitments = readCommitmentsFromForm(f);
-          for (const k of Object.keys(v)) { if (k === 'commitCount' || k.startsWith('commitDate_') || k.startsWith('commitAmt_')) delete v[k]; }
+          const insts = readInstallmentsFromForm(f);
+          const { gross, marketFee, gpvCash } = purchaseCalcBalancePaise(f);
+          const instGross = insts.reduce((s, x) => s + Math.round(x.amount * 100), 0);
+          if (instGross > gross) throw Error(t('Total of all installments cannot exceed Gross Purchase Value (GPV).'));
+          const instCC = v.ccOnGpv ? 0 : insts.reduce((s, x) => s + (x.ccApplicable ? Math.round(x.amount * 100 * x.ccPercent / 100) : 0), 0);
+          const net = gross - marketFee - (v.ccOnGpv ? gpvCash : instCC);
+          const instNet = insts.reduce((s, x) => s + (Math.round(x.amount * 100) - ((!v.ccOnGpv && x.ccApplicable) ? Math.round(x.amount * 100 * x.ccPercent / 100) : 0)), 0);
+          if (instNet > net) throw Error(t('Total installments exceed the Net payable amount.'));
+          v.installments = insts;
           f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;
         }
         await api('purchases' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', v);
         dialog.close(); await refresh(); render(); toast(t(id ? 'Purchase updated.' : 'Purchase saved.')); break;
+      }
+      case 'add-inst-form': {
+        const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, t('Installment'));
+        const payload = {
+          actedBy: v.actedBy, actorPin: v.actorPin,
+          amount: v.amount, method: v.method, status: v.status, scheduledAt,
+          ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
+          ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''
+        };
+        await api('purchases/' + f.dataset.id + '/installments', 'POST', payload);
+        await refresh();
+        const updated = S.purchases.find(x => x.id === Number(f.dataset.id));
+        if (updated) paymentForm(updated); else dialog.close();
+        render(); toast(t('Installment saved.')); break;
+      }
+      case 'pay-inst-form': {
+        const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, t('Paid On'));
+        const payload = {
+          actedBy: v.actedBy, actorPin: v.actorPin,
+          amount: v.amount, method: v.method, scheduledAt,
+          ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
+          ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''
+        };
+        await api('purchases/' + f.dataset.id + '/installments/' + f.dataset.instId + '/pay', 'PATCH', payload);
+        await refresh();
+        const updated = S.purchases.find(x => x.id === Number(f.dataset.id));
+        if (updated) paymentForm(updated); else dialog.close();
+        render(); toast(t('Payment recorded.')); break;
+      }
+      case 'delete-inst-form': {
+        await api('purchases/' + f.dataset.id + '/installments/' + f.dataset.instId, 'DELETE', { actedBy: v.actedBy, actorPin: v.actorPin });
+        await refresh();
+        const updated = S.purchases.find(x => x.id === Number(f.dataset.id));
+        if (updated) paymentForm(updated); else dialog.close();
+        render(); toast(t('Installment deleted.')); break;
       }
       case 'payment-form':
         v.paidAt = iso(v.paidAt); f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;

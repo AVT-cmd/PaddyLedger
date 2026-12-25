@@ -195,6 +195,41 @@ dialog.purchase-modal .fee-box{padding:5px 10px;gap:10px;border-radius:9px;min-h
 .fee-inline{display:inline-flex;align-items:center;gap:5px;flex:none}
 .fee-inline input{width:60px;min-height:28px;height:28px;padding:3px 6px;font-size:13px;border-radius:7px;text-align:right}
 .fee-unit{font-size:11.5px;font-weight:650;color:var(--muted);white-space:nowrap}
+.cc-global-bar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;background:#f3f7ec;border:1px solid #d5e2c4;border-radius:11px;padding:9px 12px}
+.cool-inline input{width:54px}
+.cc-mode-hint{color:#4e634e;font-weight:600;padding:3px 9px;border-radius:999px;background:#e7efdb}
+.cc-mode-hint.active{background:#183e30;color:#e6f1df}
+.inst-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.inst-section-head h3{margin:0}
+.inst-add-btn{min-height:34px;padding:6px 12px;font-size:12.5px}
+.inst-list{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.inst-card{background:#fff;border:1px solid var(--line);border-left:4px solid #c48a28;border-radius:12px;padding:12px 14px;box-shadow:0 2px 6px #20362b0b}
+.inst-card.inst-paid{border-left-color:#365e32;background:#fafcf7}
+.inst-card.inst-overdue{border-left-color:var(--red);background:#fdf7f5}
+.inst-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.inst-card-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.inst-title{font-weight:750;font-size:13.5px;color:var(--forest)}
+.inst-card-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.inst-mini-calc{font-weight:650;color:#365e32}
+.inst-cool-tag{font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:#fbe5de;color:#963e2b}
+.inst-remove{width:28px;height:28px;border-radius:8px;background:#f7f2f0;color:var(--red);border-color:#efd6ce}
+.inst-remove .icon{width:14px;height:14px}
+.inst-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px 11px;align-items:start}
+.status-toggle{display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:3px;border-radius:9px;background:#e9eee3;height:36px}
+.status-toggle button{border-radius:7px;background:transparent;color:#55665a;font-size:12px;font-weight:750;padding:0 8px}
+.status-toggle button.active-paid{background:#183e30;color:#fff}
+.status-toggle button.active-due{background:#d4972a;color:#fff}
+.dt-input-wrap{position:relative;display:flex;align-items:center}
+.dt-input-wrap input[type="text"]{padding-right:34px;font-variant-numeric:tabular-nums}
+.inst-date-picker{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:26px!important;min-height:26px!important;height:26px!important;padding:0!important;border:0!important;background:transparent!important;cursor:pointer;opacity:.75}
+.inst-cc-box{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#f8faf5;border:1px solid var(--line);border-radius:8px;padding:3px 8px;height:36px}
+.inst-cc-note{min-height:14px;color:var(--red);font-size:11px}
+.inst-inline-form{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line)}
+.inst-inline-form h4{margin:0 0 8px;font-size:13.5px;color:var(--forest)}
+.calc-row.calc-warn{color:var(--red);font-weight:700}
+.calc-row.calc-muted{color:var(--muted)}
+@media(max-width:960px){.inst-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:620px){.inst-grid{grid-template-columns:1fr}.cc-global-bar{gap:8px}}
 .purchase-layout{display:grid;grid-template-columns:minmax(0,1.95fr) minmax(250px,.85fr);gap:18px;align-items:start}
 .purchase-side{display:flex;flex-direction:column;gap:10px}
 .purchase-side .calc{margin-top:0;padding:12px 14px}
@@ -271,7 +306,7 @@ dialog:not(.wide) .commit-grid{grid-template-columns:1fr}
 .op-lock-hint.verified{color:#2f5c2c;background:#e8f4df;border-color:#c6dfa9}
 .op-lock-hint.err{color:#963e2b;background:#fbece6;border-color:#efc4b6}
 .form-locked .operator-box{border-color:var(--forest);box-shadow:0 0 0 2px #183e301a}
-.form-locked .purchase-main,.form-locked .form-grid,.form-locked #commit-rows{opacity:.52;transition:opacity .15s}
+.form-locked .purchase-main,.form-locked .form-grid,.form-locked .inst-grid,.form-locked #commit-rows{opacity:.52;transition:opacity .15s}
 input:disabled,select:disabled,textarea:disabled{cursor:not-allowed;background:#f3f5f0}
 @media(max-width:480px){.operator-box{grid-template-columns:1fr}}
 .mobile-overlay{display:none}
