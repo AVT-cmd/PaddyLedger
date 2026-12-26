@@ -522,8 +522,22 @@ function purchaseCalcBalancePaise(f) {
   const net = gross - marketFee - cash;
   return { bags, extraKg, extraFeeBag, feeBags, kg, gross, marketFee, gpvCash, ccOnGpv, cash, net, paid: 0, balance: Math.max(0, net) };
 }
-function farmerDetailsFilled(f) {
-  return Boolean(f?.elements?.farmer?.value?.trim() && f?.elements?.location?.value?.trim());
+function firstMissingInstallmentPrereq(f) {
+  const el = f?.elements;
+  if (!el) return null;
+  if (!el.farmer?.value?.trim()) return el.farmer;
+  if (!el.location?.value?.trim()) return el.location;
+  if (!el.variety?.value?.trim()) return el.variety;
+  if (!el.purchaseAt?.value?.trim()) return el.purchaseAt;
+  if (el.bagWeight?.value?.trim() === '' || !(Number(el.bagWeight?.value) > 0)) return el.bagWeight;
+  if (el.price?.value?.trim() === '' || !(Number(el.price?.value) > 0)) return el.price;
+  if (el.bags?.value?.trim() === '' || !Number.isFinite(Number(el.bags?.value)) || Number(el.bags?.value) < 0) return el.bags;
+  const totalKg = Number(el.bags.value) * Number(el.bagWeight.value) + (+el.extraKg?.value || 0);
+  if (!(totalKg > 0)) return el.bags;
+  return null;
+}
+function installmentPrerequisitesMet(f) {
+  return Boolean(f?.elements) && !firstMissingInstallmentPrereq(f);
 }
 function card(p) {
   const amountLabel = t(p.overpaid ? 'Overpaid' : 'Outstanding');
@@ -996,7 +1010,7 @@ function purchaseForm(p) {
     '</div><div id="cc-mode-hint" class="cc-mode-hint small" style="margin-top:7px;display:inline-block"></div></div>' +
     (!p ? '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + '</h3>' +
       '<button type="button" class="secondary inst-add-btn" data-action="add-installment">' + icon('plus') + esc(t('Create Installment')) + '</button></div>' +
-      '<p id="inst-farmer-hint" class="inst-farmer-hint small" style="display:none">' + esc(t('Fill required Farmer details (Farmer name & Location) before creating installments.')) + '</p>' +
+      '<p id="inst-farmer-hint" class="inst-farmer-hint small" style="display:none">' + esc(t('Fill all required Farmer details and Purchase details before creating installments.')) + '</p>' +
       '<p id="inst-empty" class="small muted" style="margin:6px 0 0">' + esc(t('No installments added yet. Click + Create Installment to record Paid or Due payments.')) + '</p>' +
       '<div id="installments-list" class="inst-list"></div></div>' : editInstSummary) +
     '</div><div class="purchase-side">' + operatorFields('purchase') + '<div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
@@ -1022,11 +1036,11 @@ function updateCalc() {
       : t('Individual CC applies per installment.');
     hint.classList?.toggle('active', ccOnGpv);
   }
-  const farmerReady = farmerDetailsFilled(f);
+  const prereqsReady = installmentPrerequisitesMet(f);
   const addBtn = f.querySelector ? f.querySelector('[data-action="add-installment"]') : null;
-  if (addBtn) addBtn.disabled = opLocked || !farmerReady;
+  if (addBtn) addBtn.disabled = opLocked || !prereqsReady;
   const farmerHint = f.querySelector ? f.querySelector('#inst-farmer-hint') : null;
-  if (farmerHint) farmerHint.style.display = (!opLocked && !farmerReady) ? 'block' : 'none';
+  if (farmerHint) farmerHint.style.display = (!opLocked && !prereqsReady) ? 'block' : 'none';
   const instStats = syncInstallmentsUI(f);
   const editId = Number(f.dataset?.id || 0);
   const editPurchase = editId ? S.purchases.find(x => x.id === editId) : null;
@@ -1759,10 +1773,10 @@ document.addEventListener('click', async e => {
         const pf = document.querySelector('#purchase-form');
         const list = document.querySelector('#installments-list');
         if (pf && list) {
-          if (!farmerDetailsFilled(pf)) {
-            toast(t('Please fill Farmer name and Location before creating installments.'));
-            const missing = !pf.elements.farmer?.value?.trim() ? pf.elements.farmer : pf.elements.location;
-            if (missing?.focus) missing.focus();
+          const missing = firstMissingInstallmentPrereq(pf);
+          if (missing) {
+            toast(t('Please fill all required Farmer details and Purchase details before creating installments.'));
+            if (missing.focus) missing.focus();
             break;
           }
           const nextIdx = list.querySelectorAll('[data-inst-card]').length + 1;

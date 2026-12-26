@@ -448,6 +448,18 @@ test('Workspace screens render with sample records', () => {
   assert.ok(pfHtml.includes('No. of bags'));
   assert.ok(pfHtml.includes('Extra kgs'));
   assert.ok(pfHtml.includes('inst-farmer-hint'));
+  assert.ok(pfHtml.includes('Fill all required Farmer details and Purchase details before creating installments.'));
+  // Prerequisite check for Farmer details & Purchase details
+  const makeForm = vals => ({ elements: Object.fromEntries(Object.entries(vals).map(([k, v]) => [k, { value: String(v ?? '') }])) });
+  const complete = { farmer: 'Ramesh', location: 'Kothapeta', variety: 'Common', purchaseAt: '2026-12-26T10:00', bagWeight: '65', price: '2200', bags: '40', extraKg: '' };
+  assert.equal(context.installmentPrerequisitesMet(makeForm(complete)), true);
+  assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, extraKg: '0' })), true);
+  for (const key of ['farmer', 'location', 'variety', 'purchaseAt', 'bagWeight', 'price', 'bags']) {
+    assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, [key]: '' })), false, 'Missing ' + key);
+  }
+  assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, bags: '0', extraKg: '0' })), false, 'Zero total weight');
+  assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, bagWeight: '0' })), false, 'Zero bagWeight');
+  assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, price: '0' })), false, 'Zero price');
   assert.ok(!pfHtml.includes('f-coolingPeriodDays'));
   assert.ok(!pfHtml.includes('Cooling period'));
   const idx = name => pfHtml.indexOf('name="' + name + '"');
