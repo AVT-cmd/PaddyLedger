@@ -548,9 +548,35 @@ function festivalEmail(festival, companyName, viewUrl, senderEmail) {
   });
 }
 
+function passwordResetEmail(userName, code, companyName, viewUrl, senderEmail) {
+  const rows = [
+    { labelEn: 'Verification Code (OTP)', labelTe: 'ధృవీకరణ కోడ్ (OTP)', labelHi: 'सत्यापन कोड (OTP)', value: String(code) },
+    { labelEn: 'Valid For', labelTe: 'చెల్లుబాటు సమయం', labelHi: 'वैधता समय', value: '15 minutes' }
+  ];
+  return buildTrilingualEmail({
+    companyName: companyName || 'PaddyLedger Security', viewUrl, senderEmail,
+    en: {
+      subject: 'Password Reset Verification Code',
+      title: 'Verify your password reset',
+      message: 'Hello ' + userName + ', use this 6-digit verification code to reset your PaddyLedger password: ' + code + '. This code expires in 15 minutes. If you did not request this, ignore this email.'
+    },
+    te: {
+      subject: 'పాస్‌వర్డ్ రీసెట్ ధృవీకరణ కోడ్',
+      title: 'మీ పాస్‌వర్డ్ రీసెట్‌ను ధృవీకరించండి',
+      message: 'నమస్కారం ' + userName + ', మీ PaddyLedger పాస్‌వర్డ్‌ను రీసెట్ చేయడానికి ఈ 6 అంకెల కోడ్ ఉపయోగించండి: ' + code + '. ఈ కోడ్ 15 నిమిషాల్లో గడువు ముగుస్తుంది.'
+    },
+    hi: {
+      subject: 'पासवर्ड रीसेट सत्यापन कोड',
+      title: 'अपना पासवर्ड रीसेट सत्यापित करें',
+      message: 'नमस्ते ' + userName + ', अपना PaddyLedger पासवर्ड रीसेट करने के लिए इस 6 अंकों के कोड का उपयोग करें: ' + code + '। यह कोड 15 मिनट में समाप्त हो जाएगा।'
+    },
+    rows
+  });
+}
+
 module.exports = {
   COMPANY_DEFAULT_EMAIL, FESTIVALS, istDateParts, getTodayFestival, sendSmtpEmail,
   buildTrilingualEmail, purchaseCreatedEmail, purchaseUpdatedEmail, paymentRecordedEmail,
   commitmentUpdatedEmail, paymentReminderEmail, saleUpdateEmail, subscriptionUpdateEmail,
-  adminNoticeEmail, welcomeEmail, festivalEmail
+  adminNoticeEmail, welcomeEmail, festivalEmail, passwordResetEmail
 };

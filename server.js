@@ -2,8 +2,14 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
+const { performance } = require('node:perf_hooks');
 const db = require('./db');
 const mailer = require('./mailer');
+const logger = require('./lib/logger');
+const security = require('./lib/security');
+const cache = require('./lib/cache');
+const metrics = require('./lib/metrics');
 
 let waitUntil;
 try { ({ waitUntil } = require('@vercel/functions')); } catch {}
@@ -50,15 +56,11 @@ async function ensureInit() {
   }
   return initReady;
 }
-function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  return salt + ':' + crypto.scryptSync(password, salt, 64).toString('hex');
+async function hashPassword(pw) {
+  return security.hashPasswordAsync(pw);
 }
-function verifyPassword(password, stored) {
-  const [salt, hash] = stored.split(':');
-  const expected = Buffer.from(hash, 'hex');
-  const actual = crypto.scryptSync(password, salt, 64);
-  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+async function verifyPassword(pw, stored) {
+  return security.verifyPasswordAsync(pw, stored);
 }
 function str(v, label, max = 160) {
   if (typeof v !== 'string' || !v.trim() || v.trim().length > max) fail(400, label + ' is required (max ' + max + ' characters).');
@@ -94,9 +96,9 @@ function pinCode(v) {
 }
 async function makeUser(companyId, name, mail, pass, role, pin = '') {
   if (await db.get('SELECT id FROM users WHERE email=?', [mail])) fail(409, 'This email is already registered.');
-  const pinHash = pin ? hashPassword(pinCode(pin)) : '';
+  const pinHash = pin ? await hashPassword(pinCode(pin)) : '';
   return db.insert('INSERT INTO users(company_id,name,email,password,role,pin_hash) VALUES(?,?,?,?,?,?)',
-    [companyId, name, mail, hashPassword(pass), role, pinHash]);
+    [companyId, name, mail, await hashPassword(pass), role, pinHash]);
 }
 async function resolveActor(req, cid, currentUser, body) {
   const actorId = body && body.actedBy ? Number(body.actedBy) : currentUser.id;
@@ -114,8 +116,9 @@ async function resolveActor(req, cid, currentUser, body) {
       fail(400, 'Enter PIN for ' + actor.name + '.');
     }
     const cleanPin = pinCode(String(rawPin));
-    if (!verifyPassword(cleanPin, expectedHash)) {
-      throttle(req);
+    if (!await verifyPassword(cleanPin, expectedHash)) {
+      await checkRateLimit(req, 'pin_fail', 15, 60000);
+      metrics.recordAuth('pin', 'failure');
       fail(401, 'Incorrect PIN for ' + actor.name + '.');
     }
   } else if (actor.id !== currentUser.id) {
@@ -293,9 +296,12 @@ function parseCommitments(body, maxPaise) {
   }
   return { commitments: [], dueAt: body.dueAt ? timestamp(body.dueAt, 'Committed date') : null };
 }
-async function serializePurchase(p) {
-  const rawPayments = await db.all(`SELECT p.*, u.name AS "userName" FROM payments p JOIN users u ON u.id=p.user_id
-    WHERE purchase_id=? ORDER BY paid_at, p.id`, [p.id]);
+function chunkArray(arr, size = 400) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+function formatSerializedPurchase(p, rawPayments, rawInsts, creatorName) {
   const payments = rawPayments.map(x => ({
     ...x,
     amount: Number(x.amount || 0),
@@ -305,8 +311,6 @@ async function serializePurchase(p) {
     ccAmount: Number(x.cc_amount || 0),
     installmentId: x.installment_id || null
   }));
-  const rawInsts = await db.all(`SELECT i.*, u.name AS "userName" FROM purchase_installments i LEFT JOIN users u ON u.id=i.created_by
-    WHERE purchase_id=? ORDER BY seq, i.id`, [p.id]);
   const installments = rawInsts.map(x => ({
     id: x.id,
     seq: Number(x.seq),
@@ -344,13 +348,46 @@ async function serializePurchase(p) {
       overdue = !!p.due_at && Date.parse(p.due_at) < Date.now();
     }
   }
-  const creator = await db.get('SELECT name FROM users WHERE id=?', [p.created_by]);
-  return { id: p.id, revision: Number(p.revision), createdAt: p.created_at, createdBy: p.created_by,
-    employee: creator ? creator.name : '—',
+  return {
+    id: p.id, revision: Number(p.revision), createdAt: p.created_at, createdBy: p.created_by,
+    employee: creatorName || '—',
     ...d, ccOnGpv, cashApplicable: ccOnGpv,
     dueAt: p.due_at, commitments, installments, payments, paid: totalPaid, paidGross, due, overpaid,
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Paid' : totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
-    overdue };
+    overdue
+  };
+}
+async function serializePurchasesBatch(pRows) {
+  if (!pRows || !pRows.length) return [];
+  const ids = pRows.map(p => p.id);
+  const creatorIds = [...new Set(pRows.map(p => p.created_by).filter(Boolean))];
+  const payMap = new Map();
+  const instMap = new Map();
+  const userMap = new Map();
+  for (const chunk of chunkArray(ids, 400)) {
+    const ph = chunk.map(() => '?').join(',');
+    const [pays, insts] = await Promise.all([
+      db.all(`SELECT p.*, u.name AS "userName" FROM payments p JOIN users u ON u.id=p.user_id WHERE purchase_id IN (${ph}) ORDER BY paid_at, p.id`, chunk),
+      db.all(`SELECT i.*, u.name AS "userName" FROM purchase_installments i LEFT JOIN users u ON u.id=i.created_by WHERE purchase_id IN (${ph}) ORDER BY seq, i.id`, chunk)
+    ]);
+    for (const x of pays) {
+      if (!payMap.has(x.purchase_id)) payMap.set(x.purchase_id, []);
+      payMap.get(x.purchase_id).push(x);
+    }
+    for (const x of insts) {
+      if (!instMap.has(x.purchase_id)) instMap.set(x.purchase_id, []);
+      instMap.get(x.purchase_id).push(x);
+    }
+  }
+  for (const chunk of chunkArray(creatorIds, 400)) {
+    const ph = chunk.map(() => '?').join(',');
+    const users = await db.all(`SELECT id, name FROM users WHERE id IN (${ph})`, chunk);
+    for (const u of users) userMap.set(u.id, u.name);
+  }
+  return pRows.map(p => formatSerializedPurchase(p, payMap.get(p.id) || [], instMap.get(p.id) || [], userMap.get(p.created_by)));
+}
+async function serializePurchase(p) {
+  return (await serializePurchasesBatch([p]))[0];
 }
 async function getEmailSettings() {
   let saved = {};
@@ -363,7 +400,7 @@ async function getEmailSettings() {
     smtpHost: saved.smtpHost || process.env.SMTP_HOST || 'smtp.gmail.com',
     smtpPort: Number(saved.smtpPort || process.env.SMTP_PORT || 465),
     smtpUser: saved.smtpUser || process.env.SMTP_USER || mailer.COMPANY_DEFAULT_EMAIL,
-    smtpPass: saved.smtpPass || process.env.SMTP_PASS || '',
+    smtpPass: security.decryptSecret(saved.smtpPass || process.env.SMTP_PASS || ''),
     autoPaymentAlerts: saved.autoPaymentAlerts !== false,
     autoFestivalGreetings: saved.autoFestivalGreetings !== false,
     publicUrl: saved.publicUrl || process.env.PUBLIC_URL || ''
@@ -390,9 +427,55 @@ async function purchaseRecipients(cid, farmerEmail, actorId) {
   const actor = actorId ? (await db.get('SELECT email FROM users WHERE id=?', [actorId]))?.email : '';
   return [...new Set([farmerEmail, ...owners, actor, ...(await adminEmails())].filter(Boolean).map(x => String(x).toLowerCase()))];
 }
-async function dispatchEmail({ companyId, eventType, recipients, build }) {
+async function attemptEmailDelivery(logId, cfg, { to, subject, html }, currentAttempts = 0, maxAttempts = 3) {
+  const nextAttempts = Number(currentAttempts || 0) + 1;
+  try {
+    await mailer.sendSmtpEmail(cfg, { to, subject, html });
+    await db.run("UPDATE email_logs SET status='sent', attempts=?, next_retry_at=NULL, sent_at=?, error='' WHERE id=?", [nextAttempts, now(), logId]);
+    metrics.recordEmail('sent');
+    return 'sent';
+  } catch (err) {
+    const errMsg = String(err.message || err).slice(0, 300);
+    if (nextAttempts < maxAttempts) {
+      const delayMs = 60000 * Math.pow(3, nextAttempts - 1);
+      const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+      await db.run("UPDATE email_logs SET status='retry', attempts=?, next_retry_at=?, error=? WHERE id=?", [nextAttempts, nextRetryAt, errMsg, logId]);
+      metrics.recordEmail('retry');
+      logger.warn('Email delivery scheduled for retry', { logId, attempt: nextAttempts, nextRetryAt, error: errMsg });
+      return 'retry';
+    }
+    await db.run("UPDATE email_logs SET status='failed', attempts=?, next_retry_at=NULL, error=? WHERE id=?", [nextAttempts, errMsg, logId]);
+    metrics.recordEmail('failed');
+    logger.error('Email delivery failed permanently', { logId, attempt: nextAttempts, error: errMsg });
+    return 'failed';
+  }
+}
+async function processEmailQueue(limit = 20) {
+  if (process.env.DISABLE_SMTP === '1') return { processed: 0, sent: 0, retried: 0, failed: 0 };
+  const cfg = await getEmailSettings();
+  if (!cfg.smtpPass) return { processed: 0, sent: 0, retried: 0, failed: 0 };
+  const dueRows = await db.all(
+    "SELECT id, recipients, subject, html, attempts, max_attempts FROM email_logs WHERE status='retry' AND next_retry_at IS NOT NULL AND next_retry_at <= ? ORDER BY id LIMIT ?",
+    [now(), Math.max(1, Math.min(100, Number(limit || 20)))]
+  );
+  let sent = 0, retried = 0, failed = 0;
+  for (const row of dueRows) {
+    const to = String(row.recipients || '').split(',').map(x => x.trim()).filter(Boolean);
+    const outcome = await attemptEmailDelivery(row.id, cfg, { to, subject: row.subject, html: row.html }, row.attempts, row.max_attempts || 3);
+    if (outcome === 'sent') sent++;
+    else if (outcome === 'retry') retried++;
+    else failed++;
+  }
+  return { processed: dueRows.length, sent, retried, failed };
+}
+async function dispatchEmail({ companyId, eventType, recipients, build, idempotencyKey = '' }) {
   const to = [...new Set((recipients || []).filter(Boolean).map(x => String(x).trim().toLowerCase()))];
   if (!to.length) return null;
+  const cleanKey = idempotencyKey ? String(idempotencyKey).slice(0, 160) : '';
+  if (cleanKey) {
+    const existing = await db.get('SELECT id, view_token, status FROM email_logs WHERE idempotency_key=?', [cleanKey]);
+    if (existing) return { id: existing.id, viewToken: existing.view_token, status: existing.status, deduplicated: true, delivery: Promise.resolve() };
+  }
   const cfg = await getEmailSettings();
   const token = crypto.randomBytes(12).toString('hex');
   const baseUrl = (cfg.publicUrl ||
@@ -404,16 +487,12 @@ async function dispatchEmail({ companyId, eventType, recipients, build }) {
   const canSend = Boolean(cfg.smtpPass) && process.env.DISABLE_SMTP !== '1';
   const status = canSend ? 'sending' : 'queued';
   const logId = await db.insert(
-    'INSERT INTO email_logs(company_id,view_token,event_type,recipients,subject,html,status,error,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-    [companyId ?? null, token, eventType, to.join(', '), String(subject).slice(0, 300), html, status, '', now()]
+    'INSERT INTO email_logs(company_id,view_token,event_type,recipients,subject,html,status,error,created_at,attempts,max_attempts,idempotency_key) VALUES(?,?,?,?,?,?,?,?,?,0,3,?)',
+    [companyId ?? null, token, eventType, to.join(', '), String(subject).slice(0, 300), html, status, '', now(), cleanKey]
   );
   let delivery = Promise.resolve();
   if (canSend) {
-    delivery = mailer.sendSmtpEmail(cfg, { to, subject, html }).then(async () => {
-      await db.run("UPDATE email_logs SET status='sent', sent_at=?, error='' WHERE id=?", [now(), logId]);
-    }).catch(async err => {
-      await db.run("UPDATE email_logs SET status='failed', error=? WHERE id=?", [String(err.message || err).slice(0, 300), logId]);
-    });
+    delivery = attemptEmailDelivery(logId, cfg, { to, subject, html }, 0, 3);
     if (isVercel && typeof waitUntil === 'function') {
       try { waitUntil(delivery); } catch {}
     }
@@ -503,18 +582,40 @@ async function saleReceived(id) {
   const row = await db.get('SELECT COALESCE(SUM(amount),0) AS n FROM sale_payments WHERE sale_id=?', [id]);
   return Number(row?.n || 0);
 }
+async function serializeSalesBatch(sRows) {
+  if (!sRows || !sRows.length) return [];
+  const ids = sRows.map(s => s.id);
+  const creatorIds = [...new Set(sRows.map(s => s.created_by).filter(Boolean))];
+  const payMap = new Map();
+  const userMap = new Map();
+  for (const chunk of chunkArray(ids, 400)) {
+    const ph = chunk.map(() => '?').join(',');
+    const pays = await db.all(`SELECT p.*, u.name AS "userName" FROM sale_payments p JOIN users u ON u.id=p.user_id WHERE sale_id IN (${ph}) ORDER BY paid_at, p.id`, chunk);
+    for (const x of pays) {
+      if (!payMap.has(x.sale_id)) payMap.set(x.sale_id, []);
+      payMap.get(x.sale_id).push({ ...x, amount: Number(x.amount || 0) });
+    }
+  }
+  for (const chunk of chunkArray(creatorIds, 400)) {
+    const ph = chunk.map(() => '?').join(',');
+    const users = await db.all(`SELECT id, name FROM users WHERE id IN (${ph})`, chunk);
+    for (const u of users) userMap.set(u.id, u.name);
+  }
+  return sRows.map(s => {
+    const payments = payMap.get(s.id) || [];
+    const d = JSON.parse(s.details);
+    const received = payments.reduce((sum, x) => sum + x.amount, 0);
+    const due = Math.max(0, d.net - received), overpaid = Math.max(0, received - d.net);
+    return {
+      id: s.id, revision: Number(s.revision), createdAt: s.created_at, createdBy: s.created_by,
+      employee: userMap.get(s.created_by) || '—',
+      ...d, payments, received, due, overpaid,
+      status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Received' : received > 0 ? 'Partially Received' : 'Pending'
+    };
+  });
+}
 async function serializeSale(s) {
-  const rawPayments = await db.all(`SELECT p.*, u.name AS "userName" FROM sale_payments p JOIN users u ON u.id=p.user_id
-    WHERE sale_id=? ORDER BY paid_at, p.id`, [s.id]);
-  const payments = rawPayments.map(x => ({ ...x, amount: Number(x.amount || 0) }));
-  const d = JSON.parse(s.details);
-  const received = payments.reduce((sum, x) => sum + x.amount, 0);
-  const due = Math.max(0, d.net - received), overpaid = Math.max(0, received - d.net);
-  const creator = await db.get('SELECT name FROM users WHERE id=?', [s.created_by]);
-  return { id: s.id, revision: Number(s.revision), createdAt: s.created_at, createdBy: s.created_by,
-    employee: creator ? creator.name : '—',
-    ...d, payments, received, due, overpaid,
-    status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Received' : received > 0 ? 'Partially Received' : 'Pending' };
+  return (await serializeSalesBatch([s]))[0];
 }
 async function writeSalePayment(id, uid, body, opts = {}) {
   const key = str(body.requestKey, 'Payment reference', 100);
@@ -601,13 +702,13 @@ async function writePayment(id, uid, body, opts = {}) {
 async function session(res, uid) {
   const token = crypto.randomBytes(32).toString('hex');
   await db.run('DELETE FROM sessions WHERE expires < ?', [Date.now()]);
-  await db.run('INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)', [crypto.createHash('sha256').update(token).digest('hex'), uid, Date.now() + 7 * 86400000]);
+  await db.run('INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)', [security.hashToken(token), uid, Date.now() + 7 * 86400000]);
   res.setHeader('Set-Cookie', 'paddy_session=' + token + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
 }
 async function sessionUser(req) {
   const token = /(?:^|;\s*)paddy_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
   if (!token) return null;
-  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const hash = security.hashToken(token);
   const q = `SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
     WHERE s.token=? AND s.expires>? AND u.active=1`;
   let u = await db.get(q, [hash, Date.now()]);
@@ -637,21 +738,76 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
+function maybeCompressAndSend(req, res, status, headers, payloadBuf) {
+  const accept = String(req?.headers?.['accept-encoding'] || '');
+  const canGzip = !isVercel && payloadBuf.length >= 1024 && /\bgzip\b/.test(accept);
+  if (canGzip) {
+    const gz = zlib.gzipSync(payloadBuf);
+    res.writeHead(status, { ...headers, 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding', 'Content-Length': gz.length });
+    res.end(req?.method === 'HEAD' ? undefined : gz);
+  } else {
+    res.writeHead(status, { ...headers, 'Content-Length': payloadBuf.length });
+    res.end(req?.method === 'HEAD' ? undefined : payloadBuf);
+  }
+}
 function json(res, status, value) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-  res.end(JSON.stringify(value));
+  const buf = Buffer.from(JSON.stringify(value), 'utf8');
+  maybeCompressAndSend(res._req, res, status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  }, buf);
 }
 function owner(u) { if (u.role !== 'owner') fail(403, 'Owner access required.'); }
 function admin(u) { if (u.role !== 'admin') fail(403, 'Platform admin access required.'); }
 const attempts = new Map();
-function throttle(req) {
+function clientIp(req) {
   const fwd = req.headers['x-forwarded-for'];
-  const ip = (fwd ? String(fwd).split(',')[0].trim() : '') || req.socket?.remoteAddress || 'unknown';
+  return (fwd ? String(fwd).split(',')[0].trim() : '') || req.socket?.remoteAddress || 'unknown';
+}
+function memoryRateLimit(bucket, max, windowMs) {
   const t = Date.now();
-  const entry = attempts.get(ip) || { start: t, count: 0 };
-  if (t - entry.start > 60000) { entry.start = t; entry.count = 0; }
-  entry.count++; attempts.set(ip, entry);
-  if (entry.count > 25) fail(429, 'Too many attempts. Try again in a minute.');
+  if (attempts.size > 5000) {
+    for (const [k, v] of attempts.entries()) {
+      if (t >= v.resetAt) attempts.delete(k);
+    }
+    if (attempts.size > 5000) attempts.clear();
+  }
+  const entry = attempts.get(bucket);
+  if (!entry || t >= entry.resetAt) {
+    attempts.set(bucket, { count: 1, resetAt: t + windowMs });
+    return;
+  }
+  entry.count++;
+  if (entry.count > max) fail(429, 'Too many attempts. Try again in a minute.');
+}
+async function checkRateLimit(req, scope, max = 25, windowMs = 60000, keySuffix = '') {
+  const ip = clientIp(req);
+  const bucket = (scope + ':' + ip + (keySuffix ? ':' + keySuffix : '')).slice(0, 180);
+  const t = Date.now();
+  const resetAt = t + windowMs;
+  try {
+    if (Math.random() < 0.02) {
+      await db.run('DELETE FROM rate_limits WHERE reset_at < ?', [t]);
+    }
+    const existing = await db.get('SELECT count, reset_at FROM rate_limits WHERE bucket=?', [bucket]);
+    if (!existing || Number(existing.reset_at) <= t) {
+      await db.run(
+        'INSERT INTO rate_limits(bucket, count, reset_at) VALUES(?, 1, ?) ON CONFLICT(bucket) DO UPDATE SET count=1, reset_at=EXCLUDED.reset_at',
+        [bucket, resetAt]
+      );
+      return;
+    }
+    const nextCount = Number(existing.count) + 1;
+    await db.run('UPDATE rate_limits SET count=? WHERE bucket=?', [nextCount, bucket]);
+    if (nextCount > max) fail(429, 'Too many attempts. Try again later.');
+  } catch (err) {
+    if (err && err.status === 429) throw err;
+    memoryRateLimit(bucket, max, windowMs);
+  }
+}
+function throttle(req) {
+  memoryRateLimit('legacy:' + clientIp(req), 25, 60000);
 }
 async function api(req, res, url) {
   const route = url.pathname, method = req.method;
@@ -665,10 +821,32 @@ async function api(req, res, url) {
     }
     if (!req.headers['content-type']?.startsWith('application/json')) fail(415, 'JSON required.');
   }
+  if (route === '/api/health' && method === 'GET') {
+    const dbHealth = await db.healthCheck();
+    const mem = process.memoryUsage();
+    return json(res, dbHealth.ok ? 200 : 503, {
+      status: dbHealth.ok ? 'ok' : 'degraded',
+      uptimeSec: Math.floor(process.uptime()),
+      storage: dbHealth.engine,
+      persistent: dbHealth.persistent,
+      concurrencySafe: dbHealth.concurrencySafe,
+      dbLatencyMs: dbHealth.latencyMs,
+      memoryMb: Math.round((mem.rss / 1048576) * 100) / 100,
+      timestamp: now()
+    });
+  }
+  if (route === '/api/ready' && method === 'GET') {
+    const dbHealth = await db.healthCheck();
+    return json(res, dbHealth.ok ? 200 : 503, { ready: dbHealth.ok, engine: dbHealth.engine });
+  }
   if (route === '/api/meta' && method === 'GET') {
     if (db.engine === 'blob-sqlite') await db.sync();
+    const cached = await cache.get('meta');
+    if (cached) return json(res, 200, cached);
     const hasAdmin = !!await db.get("SELECT id FROM users WHERE role='admin'");
-    return json(res, 200, { ok: true, hasAdmin, storage: db.engine, persistent: db.isPersistent });
+    const payload = { ok: true, hasAdmin, storage: db.engine, persistent: db.isPersistent };
+    await cache.set('meta', payload, 10000);
+    return json(res, 200, payload);
   }
   if (route === '/api/cron/daily-automation' && method === 'GET') {
     const cronSecret = process.env.CRON_SECRET;
@@ -679,40 +857,98 @@ async function api(req, res, url) {
     return json(res, 200, result);
   }
   if (route === '/api/admin/setup' && method === 'POST') {
-    throttle(req);
+    await checkRateLimit(req, 'admin_setup', 5, 60000);
     if (await db.get("SELECT id FROM users WHERE role='admin'")) fail(409, 'Platform admin already exists. Please sign in.');
     const b = await readBody(req), name = str(b.name, 'Name'), mail = email(b.email), pass = password(b.password);
     const uid = await transaction(async () => makeUser(null, name, mail, pass, 'admin'));
     const u = await db.get('SELECT * FROM users WHERE id=?', [uid]);
+    cache.del('meta');
+    metrics.recordAuth('admin_setup', 'success');
     await session(res, uid);
     return json(res, 201, { user: publicUser(u) });
   }
   if (route === '/api/login' && method === 'POST') {
-    throttle(req);
+    await checkRateLimit(req, 'login_ip', 15, 60000);
     const b = await readBody(req), mail = email(b.email);
+    await checkRateLimit(req, 'login_email', 10, 60000, mail);
     let u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
     if (!u && db.engine === 'blob-sqlite') {
       await db.sync();
       u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
     }
-    if (typeof b.password !== 'string' || b.password.length > 200 || !u || !verifyPassword(b.password, u.password)) fail(401, 'Incorrect email or password.');
-    if (b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
+    if (typeof b.password !== 'string' || b.password.length > 200 || !u || !await verifyPassword(b.password, u.password)) {
+      metrics.recordAuth('login', 'failure');
+      fail(401, 'Incorrect email or password.');
+    }
+    if (b.portal === 'admin' && u.role !== 'admin') {
+      metrics.recordAuth('admin_login', 'failure');
+      fail(403, 'Platform admin account required for the Admin Portal.');
+    }
+    metrics.recordAuth(b.portal === 'admin' ? 'admin_login' : 'login', 'success');
     await session(res, u.id); return json(res, 200, { user: publicUser(u) });
   }
+  if (route === '/api/recover/request' && method === 'POST') {
+    await checkRateLimit(req, 'recover_req', 5, 15 * 60000);
+    const b = await readBody(req), mail = email(b.email);
+    const u = await db.get('SELECT id, company_id, name, email, role FROM users WHERE email=? AND active=1', [mail]);
+    if (u && b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
+    const genericMsg = 'If an active account exists for this email, a 6-digit verification code has been sent.';
+    if (u) {
+      const code = security.generateOtp(6);
+      const codeHash = security.hashToken(code);
+      const expiresAt = Date.now() + 15 * 60000;
+      await transaction(async () => {
+        await db.run('UPDATE password_resets SET used=1 WHERE user_id=? AND used=0', [u.id]);
+        await db.run(
+          'INSERT INTO password_resets(user_id, email, code_hash, expires, attempts, used, created_at) VALUES(?,?,?,?,0,0,?)',
+          [u.id, u.email, codeHash, expiresAt, now()]
+        );
+      });
+      const compName = u.company_id ? ((await db.get('SELECT name FROM companies WHERE id=?', [u.company_id]))?.name || 'PaddyLedger') : 'PaddyLedger Admin';
+      await dispatchEmail({
+        companyId: u.company_id ?? null,
+        eventType: 'password_reset_otp',
+        recipients: [u.email],
+        build: (viewUrl, sender) => mailer.passwordResetEmail(u.name, code, compName, viewUrl, sender)
+      });
+      metrics.recordAuth('recover_request', 'success');
+    }
+    return json(res, 200, { ok: true, message: genericMsg });
+  }
   if (route === '/api/recover' && method === 'POST') {
-    throttle(req);
+    await checkRateLimit(req, 'recover_verify', 10, 15 * 60000);
     const b = await readBody(req), mail = email(b.email), pass = password(b.password);
+    const rawCode = typeof b.code === 'string' ? b.code.trim() : '';
+    if (!/^\d{6}$/.test(rawCode)) fail(400, 'Enter the 6-digit verification code sent to your email.');
     const u = await db.get('SELECT id, role FROM users WHERE email=? AND active=1', [mail]);
-    if (!u) fail(404, 'No active account found with this email.');
+    if (!u) fail(400, 'Verification code is invalid or expired. Request a new code.');
     if (b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
+    const resetRow = await db.get(
+      'SELECT * FROM password_resets WHERE user_id=? AND used=0 ORDER BY id DESC LIMIT 1',
+      [u.id]
+    );
+    if (!resetRow || Number(resetRow.expires) < Date.now()) {
+      fail(400, 'Verification code is invalid or expired. Request a new code.');
+    }
+    if (Number(resetRow.attempts || 0) >= 5) {
+      fail(429, 'Too many invalid attempts. Request a new code.');
+    }
+    if (!security.timingSafeEqualHex(security.hashToken(rawCode), resetRow.code_hash)) {
+      await db.run('UPDATE password_resets SET attempts=attempts+1 WHERE id=?', [resetRow.id]);
+      metrics.recordAuth('recover', 'failure');
+      fail(401, 'Verification code is incorrect.');
+    }
+    const newHash = await hashPassword(pass);
     await transaction(async () => {
-      await db.run('UPDATE users SET password=? WHERE id=?', [hashPassword(pass), u.id]);
+      await db.run('UPDATE users SET password=? WHERE id=?', [newHash, u.id]);
+      await db.run('UPDATE password_resets SET used=1 WHERE user_id=? AND used=0', [u.id]);
       await db.run('DELETE FROM sessions WHERE user_id=?', [u.id]);
     });
+    metrics.recordAuth('recover', 'success');
     return json(res, 200, { ok: true });
   }
   if (route === '/api/signup' && method === 'POST') {
-    throttle(req);
+    await checkRateLimit(req, 'signup_ip', 10, 60000);
     const b = await readBody(req), name = str(b.name, 'Name'), business = str(b.company, 'Company name');
     const mail = email(b.email), pass = password(b.password);
     const uid = await transaction(async () => {
@@ -721,6 +957,8 @@ async function api(req, res, url) {
       await notify(null, 'admin', 'New company registered', business + ' signed up (' + name + ')', 'company', cid);
       return makeUser(cid, name, mail, pass, 'owner');
     });
+    cache.invalidateAdmin();
+    metrics.recordAuth('signup', 'success');
     const u = await db.get('SELECT * FROM users WHERE id=?', [uid]);
     await dispatchEmail({
       companyId: u.company_id, eventType: 'welcome',
@@ -733,7 +971,7 @@ async function api(req, res, url) {
   if (!u) fail(401, 'Please log in.');
   if (route === '/api/logout' && method === 'POST') {
     const token = /(?:^|;\s*)paddy_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || '')?.[1];
-    if (token) await db.run('DELETE FROM sessions WHERE token=?', [crypto.createHash('sha256').update(token).digest('hex')]);
+    if (token) await db.run('DELETE FROM sessions WHERE token=?', [security.hashToken(token)]);
     res.setHeader('Set-Cookie', 'paddy_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' + (process.env.SECURE_COOKIES === '1' || isVercel ? '; Secure' : ''));
     return json(res, 200, { ok: true });
   }
@@ -758,16 +996,9 @@ async function api(req, res, url) {
     }
     return json(res, 200, { ok: true });
   }
+  if ((route === '/api/admin/metrics' || route === '/api/admin/emails/retry') && u.role !== 'admin') admin(u);
   if (u.role === 'admin') {
-    const summarizeCompany = async cRow => {
-      const ownerRow = await db.get("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", [cRow.id]);
-      const teamCounts = await db.get('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id=?', [cRow.id]);
-      const pRowsRaw = await db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [cRow.id]);
-      const pRows = await Promise.all(pRowsRaw.map(serializePurchase));
-      const sRowsRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [cRow.id]);
-      const sRows = await Promise.all(sRowsRaw.map(serializeSale));
-      const pendingRequestsRow = await db.get('SELECT COUNT(*) AS n FROM subscription_requests WHERE company_id=? AND resolved=0', [cRow.id]);
-      const pendingRequests = Number(pendingRequestsRow?.n || 0);
+    const buildCompanySummary = (cRow, ownerRow, teamStat, pRows, sRows, pendingRequests) => {
       const boughtQtl = pRows.reduce((s, p) => s + Number(p.quintals || 0), 0);
       const soldQtl = sRows.reduce((s, x) => s + Number(x.quintals || 0), 0);
       const lastDates = [...pRows.map(p => p.createdAt), ...sRows.map(x => x.createdAt)].filter(Boolean).sort();
@@ -776,8 +1007,8 @@ async function api(req, res, url) {
       return {
         id: cRow.id, name: cRow.name, plan: cRow.plan, expires: cRow.expires, active: Boolean(cRow.active), status,
         ownerId: ownerRow?.id || null, ownerName: ownerRow?.name || '—', ownerEmail: ownerRow?.email || '—',
-        teamCount: Number(teamCounts?.total || 0), activeUsers: Number(teamCounts?.active || 0),
-        pendingRequests,
+        teamCount: Number(teamStat?.total || 0), activeUsers: Number(teamStat?.active || 0),
+        pendingRequests: Number(pendingRequests || 0),
         purchaseCount: pRows.length,
         totalBags: pRows.reduce((s, p) => s + Number(p.bags || 0), 0),
         totalQuintals: Math.round(boughtQtl * 1000) / 1000,
@@ -793,9 +1024,79 @@ async function api(req, res, url) {
         lastActivityAt: lastDates.length ? lastDates[lastDates.length - 1] : null
       };
     };
+    const summarizeCompaniesBatch = async companyRows => {
+      if (!companyRows.length) return [];
+      const [allOwners, allTeamStats, allPurchasesRaw, allSalesRaw, allPending] = await Promise.all([
+        db.all("SELECT company_id, id, name, email FROM users WHERE role='owner' AND company_id IS NOT NULL ORDER BY id"),
+        db.all('SELECT company_id, COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id IS NOT NULL GROUP BY company_id'),
+        db.all('SELECT * FROM purchases ORDER BY id DESC'),
+        db.all('SELECT * FROM sales ORDER BY id DESC'),
+        db.all('SELECT company_id, COUNT(*) AS n FROM subscription_requests WHERE resolved=0 GROUP BY company_id')
+      ]);
+      const [allPurchases, allSales] = await Promise.all([
+        serializePurchasesBatch(allPurchasesRaw),
+        serializeSalesBatch(allSalesRaw)
+      ]);
+      const ownerMap = new Map();
+      for (const o of allOwners) if (!ownerMap.has(o.company_id)) ownerMap.set(o.company_id, o);
+      const teamMap = new Map(allTeamStats.map(t => [t.company_id, t]));
+      const reqMap = new Map(allPending.map(r => [r.company_id, Number(r.n || 0)]));
+      const pMap = new Map();
+      for (let i = 0; i < allPurchasesRaw.length; i++) {
+        const cid = allPurchasesRaw[i].company_id;
+        if (!pMap.has(cid)) pMap.set(cid, []);
+        pMap.get(cid).push(allPurchases[i]);
+      }
+      const sMap = new Map();
+      for (let i = 0; i < allSalesRaw.length; i++) {
+        const cid = allSalesRaw[i].company_id;
+        if (!sMap.has(cid)) sMap.set(cid, []);
+        sMap.get(cid).push(allSales[i]);
+      }
+      return companyRows.map(cRow => buildCompanySummary(cRow, ownerMap.get(cRow.id), teamMap.get(cRow.id), pMap.get(cRow.id) || [], sMap.get(cRow.id) || [], reqMap.get(cRow.id) || 0));
+    };
+    const summarizeCompany = async cRow => {
+      const [ownerRow, teamCounts, pRowsRaw, sRowsRaw, pendingRequestsRow] = await Promise.all([
+        db.get("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", [cRow.id]),
+        db.get('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id=?', [cRow.id]),
+        db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [cRow.id]),
+        db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [cRow.id]),
+        db.get('SELECT COUNT(*) AS n FROM subscription_requests WHERE company_id=? AND resolved=0', [cRow.id])
+      ]);
+      const [pRows, sRows] = await Promise.all([serializePurchasesBatch(pRowsRaw), serializeSalesBatch(sRowsRaw)]);
+      return buildCompanySummary(cRow, ownerRow, teamCounts, pRows, sRows, pendingRequestsRow?.n || 0);
+    };
+    if (route === '/api/admin/metrics' && method === 'GET') {
+      const [dbHealth, eqRow] = await Promise.all([
+        db.healthCheck(),
+        db.get("SELECT SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END) AS queued, SUM(CASE WHEN status='retry' THEN 1 ELSE 0 END) AS retry, SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed FROM email_logs")
+      ]);
+      return json(res, 200, {
+        ...metrics.snapshot(),
+        cache: cache.stats(),
+        db: dbHealth,
+        appSecretConfigured: security.hasExplicitAppSecret(),
+        emailQueue: {
+          queued: Number(eqRow?.queued || 0),
+          retry: Number(eqRow?.retry || 0),
+          sent: Number(eqRow?.sent || 0),
+          failed: Number(eqRow?.failed || 0)
+        }
+      });
+    }
+    if (route === '/api/admin/emails/retry' && method === 'POST') {
+      const b = await readBody(req);
+      if (b.includeFailed) {
+        await db.run("UPDATE email_logs SET status='retry', next_retry_at=?, attempts=0 WHERE status='failed'", [now()]);
+      } else {
+        await db.run("UPDATE email_logs SET next_retry_at=? WHERE status='retry'", [now()]);
+      }
+      const result = await processEmailQueue(50);
+      return json(res, 200, { ok: true, ...result });
+    }
     if (route === '/api/admin' && method === 'GET') {
       const companyRows = await db.all('SELECT id,name,plan,expires,active FROM companies ORDER BY id DESC');
-      const companies = await Promise.all(companyRows.map(summarizeCompany));
+      const companies = await summarizeCompaniesBatch(companyRows);
       const emailCounts = await db.get("SELECT SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) AS sent, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed FROM email_logs");
       const platformStats = {
         totalCompanies: companies.length,
@@ -839,8 +1140,8 @@ async function api(req, res, url) {
       return json(res, 200, {
         company: await summarizeCompany(cRow),
         team: await db.all('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id', [cid]),
-        recentPurchases: await Promise.all(recentPurchasesRaw.map(serializePurchase)),
-        recentSales: await Promise.all(recentSalesRaw.map(serializeSale)),
+        recentPurchases: await serializePurchasesBatch(recentPurchasesRaw),
+        recentSales: await serializeSalesBatch(recentSalesRaw),
         payments: (await db.all('SELECT * FROM subscription_payments WHERE company_id=? ORDER BY id DESC LIMIT 30', [cid])).map(p => ({ ...p, amount: Number(p.amount || 0) })),
         requests: await db.all('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC LIMIT 20', [cid]),
         emails: await db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 15', [cid])
@@ -853,8 +1154,9 @@ async function api(req, res, url) {
       const newPass = password(b.password);
       const ownerRow = await db.get("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", [cid]);
       if (!ownerRow) fail(404, 'Company owner not found.');
+      const newHash = await hashPassword(newPass);
       await transaction(async () => {
-        await db.run('UPDATE users SET password=? WHERE id=?', [hashPassword(newPass), ownerRow.id]);
+        await db.run('UPDATE users SET password=? WHERE id=?', [newHash, ownerRow.id]);
         await db.run('DELETE FROM sessions WHERE user_id=?', [ownerRow.id]);
         await notify(cid, 'admin', 'Owner password reset', 'Your owner password was reset by the platform administrator.', 'subscription', cid);
       });
@@ -868,7 +1170,7 @@ async function api(req, res, url) {
         smtpHost: str(b.smtpHost || prev.smtpHost, 'SMTP host', 160),
         smtpPort: num(b.smtpPort || prev.smtpPort, 'SMTP port', 1, 65535, true),
         smtpUser: str(b.smtpUser || b.companyEmail || prev.smtpUser, 'SMTP username', 254),
-        smtpPass: typeof b.smtpPass === 'string' && b.smtpPass.trim() ? b.smtpPass.trim() : prev.smtpPass,
+        smtpPass: security.encryptSecret(typeof b.smtpPass === 'string' && b.smtpPass.trim() ? b.smtpPass.trim() : prev.smtpPass),
         autoPaymentAlerts: Boolean(b.autoPaymentAlerts),
         autoFestivalGreetings: Boolean(b.autoFestivalGreetings),
         publicUrl: optStr(b.publicUrl, 250)
@@ -902,6 +1204,8 @@ async function api(req, res, url) {
       const pricePaise = cents(num(b.price, 'Plan price', 0, 1e7));
       const months = num(b.months, 'Months', 1, 120, true);
       await db.run('INSERT INTO plans(name,price,months) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET price=EXCLUDED.price, months=EXCLUDED.months', [name, pricePaise, months]);
+      cache.del('plans');
+      cache.invalidateAdmin();
       await notify(null, 'admin', 'Plan pricing updated', name + ' set to ' + inr(pricePaise) + ' / ' + months + ' mo', 'plan', null);
       return json(res, 200, { ok: true });
     }
@@ -969,20 +1273,93 @@ async function api(req, res, url) {
   const c = await company(u.company_id);
   if (!c || !c.active) fail(403, 'Company account is suspended.');
   if (route === '/api/data' && method === 'GET') {
-    const purchasesRaw = await db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [c.id]);
-    const purchases = await Promise.all(purchasesRaw.map(serializePurchase));
-    const salesRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id]);
-    const sales = await Promise.all(salesRaw.map(serializeSale));
-    const teamRows = await db.all('SELECT id,name,email,role,active,pin_hash FROM users WHERE company_id=? ORDER BY id', [c.id]);
+    const [purchasesRaw, salesRaw, teamRows, requests, notifications, emails] = await Promise.all([
+      db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [c.id]),
+      db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id]),
+      db.all('SELECT id,name,email,role,active,pin_hash FROM users WHERE company_id=? ORDER BY id', [c.id]),
+      db.all('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC', [c.id]),
+      db.all('SELECT * FROM notifications WHERE company_id=? ORDER BY id DESC LIMIT 50', [c.id]),
+      db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30', [c.id])
+    ]);
+    const [purchases, sales] = await Promise.all([
+      serializePurchasesBatch(purchasesRaw),
+      serializeSalesBatch(salesRaw)
+    ]);
     const team = teamRows.map(({ pin_hash, ...rest }) => ({
       ...rest,
       hasPin: Boolean(pin_hash) || (rest.role === 'owner' && c.hasSettingsPin)
     }));
-    const requests = await db.all('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC', [c.id]);
-    const notifications = await db.all('SELECT * FROM notifications WHERE company_id=? ORDER BY id DESC LIMIT 50', [c.id]);
-    const emails = await db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30', [c.id]);
-    const plans = (await db.all('SELECT * FROM plans')).map(p => ({ ...p, price: Number(p.price || 0), months: Number(p.months || 0) }));
+    let plans = await cache.get('plans');
+    if (!plans) {
+      plans = (await db.all('SELECT * FROM plans')).map(p => ({ ...p, price: Number(p.price || 0), months: Number(p.months || 0) }));
+      await cache.set('plans', plans, 60000);
+    }
     return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans });
+  }
+  if (route === '/api/purchases' && method === 'GET') {
+    const page = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50) || 50));
+    const search = String(url.searchParams.get('search') || '').trim().toLowerCase();
+    const statusFilter = String(url.searchParams.get('status') || '').trim();
+    const varietyFilter = String(url.searchParams.get('variety') || '').trim();
+    const from = url.searchParams.get('from') || '';
+    const to = url.searchParams.get('to') || '';
+    const purchasesRaw = await db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [c.id]);
+    let all = await serializePurchasesBatch(purchasesRaw);
+    if (search) all = all.filter(p => [p.farmer, p.location, p.phone, p.variety, p.employee, '#' + p.id].some(x => String(x || '').toLowerCase().includes(search)));
+    if (statusFilter && statusFilter !== 'All statuses') all = all.filter(p => statusFilter === 'Overdue' ? p.overdue : p.status === statusFilter);
+    if (varietyFilter) all = all.filter(p => p.variety === varietyFilter);
+    if (from) all = all.filter(p => String(p.purchaseAt || '').slice(0, 10) >= from);
+    if (to) all = all.filter(p => String(p.purchaseAt || '').slice(0, 10) <= to);
+    const total = all.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const items = all.slice((page - 1) * limit, page * limit);
+    return json(res, 200, { items, total, page, limit, totalPages });
+  }
+  if (route === '/api/sales' && method === 'GET') {
+    const page = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50) || 50));
+    const search = String(url.searchParams.get('search') || '').trim().toLowerCase();
+    const statusFilter = String(url.searchParams.get('status') || '').trim();
+    const salesRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id]);
+    let all = await serializeSalesBatch(salesRaw);
+    if (search) all = all.filter(s => [s.buyer, s.location, s.vehicle, s.variety, '#' + s.id].some(x => String(x || '').toLowerCase().includes(search)));
+    if (statusFilter && statusFilter !== 'All statuses') all = all.filter(s => s.status === statusFilter);
+    const total = all.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const items = all.slice((page - 1) * limit, page * limit);
+    return json(res, 200, { items, total, page, limit, totalPages });
+  }
+  if (route === '/api/dashboard/summary' && method === 'GET') {
+    const cacheKey = 'summary:' + c.id;
+    const cached = await cache.get(cacheKey);
+    if (cached) return json(res, 200, { ...cached, cached: true });
+    const [purchasesRaw, salesRaw] = await Promise.all([
+      db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [c.id]),
+      db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id])
+    ]);
+    const [purchases, sales] = await Promise.all([serializePurchasesBatch(purchasesRaw), serializeSalesBatch(salesRaw)]);
+    const farmers = new Set(purchases.map(p => String(p.farmer || '').trim().toLowerCase()).filter(Boolean));
+    const boughtQtl = purchases.reduce((s, p) => s + Number(p.quintals || 0), 0);
+    const soldQtl = sales.reduce((s, x) => s + Number(x.quintals || 0), 0);
+    const summary = {
+      totalGross: purchases.reduce((s, p) => s + Number(p.gross || 0), 0),
+      totalNet: purchases.reduce((s, p) => s + Number(p.net || 0), 0),
+      totalPaid: purchases.reduce((s, p) => s + Number(p.paid || 0), 0),
+      totalDue: purchases.reduce((s, p) => s + Number(p.due || 0), 0),
+      totalBags: purchases.reduce((s, p) => s + Number(p.bags || 0), 0),
+      totalExtraKg: Math.round(purchases.reduce((s, p) => s + Number(p.extraKg || 0), 0) * 1000) / 1000,
+      totalQuintals: Math.round(boughtQtl * 1000) / 1000,
+      purchaseCount: purchases.length,
+      overdueCount: purchases.filter(p => p.overdue).length,
+      farmerCount: farmers.size,
+      salesNet: sales.reduce((s, x) => s + Number(x.net || 0), 0),
+      salesDue: sales.reduce((s, x) => s + Number(x.due || 0), 0),
+      stockQuintals: Math.round((boughtQtl - soldQtl) * 1000) / 1000,
+      cached: false
+    };
+    await cache.set(cacheKey, summary, 30000);
+    return json(res, 200, summary);
   }
   if (route === '/api/subscription/request' && method === 'POST') {
     owner(u); const b = await readBody(req), plan = str(b.plan, 'Plan');
@@ -1010,44 +1387,48 @@ async function api(req, res, url) {
       varieties: [...new Set(b.varieties.map(x => str(x, 'Variety', 80)))] };
     if (existingParsed.pinHash) settings.pinHash = existingParsed.pinHash;
     await db.run('UPDATE companies SET name=?,settings=? WHERE id=?', [str(b.name, 'Company name'), JSON.stringify(settings), c.id]);
+    cache.invalidateCompany(c.id); cache.invalidateAdmin();
     return json(res, 200, { ok: true });
   }
   if (route === '/api/settings/pin/verify' && method === 'POST') {
-    owner(u); throttle(req);
+    owner(u); await checkRateLimit(req, 'pin_verify', 15, 60000);
     const b = await readBody(req);
     const entered = pinCode(b.pin);
     const row = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
     const parsed = row ? JSON.parse(row.settings) : {};
     if (!parsed.pinHash) fail(400, 'No Trader PIN is set yet.');
-    if (!verifyPassword(entered, parsed.pinHash)) fail(401, 'Incorrect Trader PIN.');
+    if (!await verifyPassword(entered, parsed.pinHash)) {
+      metrics.recordAuth('settings_pin', 'failure');
+      fail(401, 'Incorrect Trader PIN.');
+    }
     return json(res, 200, { ok: true });
   }
   if (route === '/api/settings/pin' && method === 'PUT') {
-    owner(u); throttle(req);
+    owner(u); await checkRateLimit(req, 'pin_update', 15, 60000);
     const b = await readBody(req);
     const newPin = pinCode(b.pin);
     const row = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
     const parsed = row ? JSON.parse(row.settings) : {};
     if (parsed.pinHash) {
-      const validCurrent = typeof b.currentPin === 'string' && /^\d{4,6}$/.test(b.currentPin.trim()) && verifyPassword(b.currentPin.trim(), parsed.pinHash);
-      const validPass = typeof b.accountPassword === 'string' && b.accountPassword.length <= 200 && verifyPassword(b.accountPassword, u.password);
+      const validCurrent = typeof b.currentPin === 'string' && /^\d{4,6}$/.test(b.currentPin.trim()) && await verifyPassword(b.currentPin.trim(), parsed.pinHash);
+      const validPass = typeof b.accountPassword === 'string' && b.accountPassword.length <= 200 && await verifyPassword(b.accountPassword, u.password);
       if (!validCurrent && !validPass) fail(401, 'Incorrect current PIN or account password.');
     }
-    parsed.pinHash = hashPassword(newPin);
+    parsed.pinHash = await hashPassword(newPin);
     await db.run('UPDATE companies SET settings=? WHERE id=?', [JSON.stringify(parsed), c.id]);
     await db.run('UPDATE users SET pin_hash=? WHERE id=?', [parsed.pinHash, u.id]);
     return json(res, 200, { ok: true, hasSettingsPin: true });
   }
   if (route === '/api/settings/pin/reset' && method === 'POST') {
-    owner(u); throttle(req);
+    owner(u); await checkRateLimit(req, 'pin_reset', 10, 60000);
     const b = await readBody(req);
-    if (typeof b.accountPassword !== 'string' || b.accountPassword.length > 200 || !verifyPassword(b.accountPassword, u.password)) {
+    if (typeof b.accountPassword !== 'string' || b.accountPassword.length > 200 || !await verifyPassword(b.accountPassword, u.password)) {
       fail(401, 'Incorrect account password.');
     }
     const newPin = pinCode(b.pin);
     const row = await db.get('SELECT settings FROM companies WHERE id=?', [c.id]);
     const parsed = row ? JSON.parse(row.settings) : {};
-    parsed.pinHash = hashPassword(newPin);
+    parsed.pinHash = await hashPassword(newPin);
     await db.run('UPDATE companies SET settings=? WHERE id=?', [JSON.stringify(parsed), c.id]);
     await db.run('UPDATE users SET pin_hash=? WHERE id=?', [parsed.pinHash, u.id]);
     return json(res, 200, { ok: true, hasSettingsPin: true });
@@ -1056,9 +1437,11 @@ async function api(req, res, url) {
     owner(u);
     const b = await readBody(req);
     await makeUser(c.id, str(b.name, 'Employee name'), email(b.email), password(b.password), 'employee', b.pin || '');
+    cache.invalidateCompany(c.id); cache.invalidateAdmin();
     return json(res, 201, { ok: true });
   }
   if (route === '/api/team/verify-pin' && method === 'POST') {
+    await checkRateLimit(req, 'team_pin', 15, 60000);
     const b = await readBody(req);
     const actor = await resolveActor(req, c.id, u, b);
     return json(res, 200, { ok: true, actor: { id: actor.id, name: actor.name } });
@@ -1068,19 +1451,21 @@ async function api(req, res, url) {
     owner(u); const b = await readBody(req);
     if (b.pin !== undefined) {
       const r = await db.run("UPDATE users SET pin_hash=? WHERE id=? AND company_id=? AND role='employee'",
-        [hashPassword(pinCode(String(b.pin))), Number(teamMatch[1]), c.id]);
+        [await hashPassword(pinCode(String(b.pin))), Number(teamMatch[1]), c.id]);
       if (!r.changes) fail(404, 'Employee not found.');
       return json(res, 200, { ok: true });
     }
     if (b.password) {
       const r = await db.run("UPDATE users SET password=? WHERE id=? AND company_id=? AND role='employee'",
-        [hashPassword(password(b.password)), Number(teamMatch[1]), c.id]);
+        [await hashPassword(password(b.password)), Number(teamMatch[1]), c.id]);
       if (!r.changes) fail(404, 'Employee not found.');
       await db.run('DELETE FROM sessions WHERE user_id=?', [Number(teamMatch[1])]);
       return json(res, 200, { ok: true });
     }
     const r = await db.run("UPDATE users SET active=? WHERE id=? AND company_id=? AND role='employee'", [b.active ? 1 : 0, Number(teamMatch[1]), c.id]);
     if (!r.changes) fail(404, 'Employee not found.');
+    if (!b.active) await db.run('DELETE FROM sessions WHERE user_id=?', [Number(teamMatch[1])]);
+    cache.invalidateCompany(c.id); cache.invalidateAdmin();
     return json(res, 200, { ok: true });
   }
   if (route === '/api/purchases' && method === 'POST') {
@@ -1088,6 +1473,8 @@ async function api(req, res, url) {
     const b = await readBody(req);
     const actor = await resolveActor(req, c.id, u, b);
     const id = await addPurchase(c.id, actor.id, b);
+    cache.invalidateCompany(c.id); cache.invalidateAdmin();
+    metrics.recordBusiness('purchases.created', 'success');
     return json(res, 201, { id });
   }
   const m = /^\/api\/purchases\/(\d+)(?:\/(payments|audit|commitment|installments)(?:\/(\d+)(?:\/(pay))?)?)?$/.exec(route);
@@ -1096,8 +1483,15 @@ async function api(req, res, url) {
     if (sub === 'installments' && !instParam && method === 'POST') {
       const b = await readBody(req);
       const actor = await resolveActor(req, c.id, u, b);
+      const reqKey = b.requestKey ? str(b.requestKey, 'Installment reference', 100) : '';
       let createdInst;
+      let deduplicated = false;
       const instId = await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
+        if (reqKey) {
+          const existingInst = await db.get('SELECT id FROM purchase_installments WHERE purchase_id=? AND request_key=?', [id, reqKey]);
+          if (existingInst) { deduplicated = true; return existingInst.id; }
+        }
         const current = await getPurchase(id, c.id);
         const d = JSON.parse(current.details);
         const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
@@ -1118,17 +1512,17 @@ async function api(req, res, url) {
         if (existingNet + norm.netAmount > projectedNet) fail(400, 'Total installments exceed the Net payable amount.');
         const stamp = now();
         const newInstId = await db.insert(
-          `INSERT INTO purchase_installments(purchase_id,seq,amount,cc_applicable,cc_percent,cc_amount,net_amount,method,status,scheduled_at,notes,payment_id,created_by,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [id, norm.seq, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, norm.netAmount, norm.method, norm.status, norm.scheduledAt, norm.notes, null, actor.id, stamp, stamp]
+          `INSERT INTO purchase_installments(purchase_id,seq,amount,cc_applicable,cc_percent,cc_amount,net_amount,method,status,scheduled_at,notes,payment_id,created_by,created_at,updated_at,request_key)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [id, norm.seq, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, norm.netAmount, norm.method, norm.status, norm.scheduledAt, norm.notes, null, actor.id, stamp, stamp, reqKey]
         );
         if (norm.status === 'PAID') {
-          const reqKey = b.requestKey ? str(b.requestKey, 'Payment reference', 100) : ('inst-' + newInstId);
+          const payKey = reqKey ? ('inst-k-' + reqKey) : ('inst-' + newInstId);
           const payNotes = norm.notes || ('Installment #' + norm.seq + (norm.ccApplicable ? ' · CC ' + norm.ccPercent + '%' : ''));
           const payId = await db.insert(
             `INSERT INTO payments(purchase_id,user_id,amount,paid_at,method,notes,request_key,gross_amount,cc_applicable,cc_percent,cc_amount,installment_id)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [id, actor.id, norm.netAmount, norm.scheduledAt, norm.method, payNotes, reqKey, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, newInstId]
+            [id, actor.id, norm.netAmount, norm.scheduledAt, norm.method, payNotes, payKey, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, newInstId]
           );
           await db.run('UPDATE purchase_installments SET payment_id=? WHERE id=?', [payId, newInstId]);
           await audit(id, actor.id, 'Recorded payment', { amount: norm.netAmount, grossAmount: norm.amount, ccAmount: norm.ccAmount, paidAt: norm.scheduledAt, method: norm.method });
@@ -1145,6 +1539,9 @@ async function api(req, res, url) {
         createdInst = norm;
         return newInstId;
       });
+      if (deduplicated) return json(res, 201, { ok: true, id: instId, deduplicated: true });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      metrics.recordBusiness('installments.created', 'success');
       const fullAfter = await serializePurchase(await getPurchase(id, c.id));
       await dispatchEmail({
         companyId: c.id,
@@ -1161,6 +1558,7 @@ async function api(req, res, url) {
       const actor = await resolveActor(req, c.id, u, b);
       let paidNorm;
       await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
         const inst = await db.get('SELECT * FROM purchase_installments WHERE id=? AND purchase_id=?', [instParam, id]);
         if (!inst) fail(404, 'Installment not found.');
         if (inst.status === 'PAID') fail(400, 'Installment is already paid.');
@@ -1208,6 +1606,8 @@ async function api(req, res, url) {
         paidNorm = norm;
       });
       const fullAfter = await serializePurchase(await getPurchase(id, c.id));
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      metrics.recordBusiness('payments.recorded', 'success');
       await dispatchEmail({
         companyId: c.id, eventType: 'payment_recorded',
         recipients: await purchaseRecipients(c.id, fullAfter.farmerEmail, actor.id),
@@ -1220,6 +1620,7 @@ async function api(req, res, url) {
       const actor = await resolveActor(req, c.id, u, b);
       let changes = [];
       await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
         const inst = await db.get('SELECT * FROM purchase_installments WHERE id=? AND purchase_id=?', [instParam, id]);
         if (!inst) fail(404, 'Installment not found.');
         const current = await getPurchase(id, c.id);
@@ -1295,6 +1696,7 @@ async function api(req, res, url) {
         }
       });
       if (changes.length) {
+        cache.invalidateCompany(c.id); cache.invalidateAdmin();
         const fullAfter = await serializePurchase(await getPurchase(id, c.id));
         await dispatchEmail({
           companyId: c.id, eventType: 'purchase_updated',
@@ -1308,6 +1710,7 @@ async function api(req, res, url) {
       const b = await readBody(req);
       const actor = await resolveActor(req, c.id, u, b);
       await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
         const inst = await db.get('SELECT * FROM purchase_installments WHERE id=? AND purchase_id=?', [instParam, id]);
         if (!inst) fail(404, 'Installment not found.');
         if (inst.status === 'PAID') fail(400, 'Paid installments cannot be deleted.');
@@ -1315,6 +1718,7 @@ async function api(req, res, url) {
         await recalcPurchaseTotals(id);
         await audit(id, actor.id, 'Deleted installment', { seq: inst.seq, amount: Number(inst.amount || 0) });
       });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
       return json(res, 200, { ok: true });
     }
     if (sub === 'audit' && method === 'GET') {
@@ -1324,19 +1728,27 @@ async function api(req, res, url) {
     if (sub === 'payments' && method === 'POST') {
       const b = await readBody(req);
       const actor = await resolveActor(req, c.id, u, b);
-      await addPayment(id, actor.id, b); return json(res, 201, { ok: true });
+      await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
+        return writePayment(id, actor.id, b);
+      });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      metrics.recordBusiness('payments.recorded', 'success');
+      return json(res, 201, { ok: true });
     }
     if (sub === 'commitment' && method === 'PATCH') {
       const b = await readBody(req);
       const actor = await resolveActor(req, c.id, u, b);
-      const remainingDue = Math.max(0, JSON.parse(p.details).net - (await paid(id)));
-      const { commitments, dueAt } = parseCommitments(b, remainingDue);
       await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
+        const remainingDue = Math.max(0, JSON.parse(p.details).net - (await paid(id)));
+        const { commitments, dueAt } = parseCommitments(b, remainingDue);
         await db.run('UPDATE purchases SET due_at=?, commitments=? WHERE id=?', [dueAt, JSON.stringify(commitments), id]);
         await audit(id, actor.id, 'Updated commitment', { old: p.due_at, new: dueAt, count: commitments.length });
         const farmer = JSON.parse(p.details).farmer;
         await notify(c.id, 'reminder', 'Commitment updated', farmer + ' · ' + (commitments.length ? commitments.length + ' settlement(s) scheduled' : 'Commitment cleared') + ' by ' + actor.name, 'purchase', id);
       });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
       const fullCommit = await serializePurchase(await getPurchase(id, c.id));
       await dispatchEmail({
         companyId: c.id, eventType: 'commitment_updated',
@@ -1350,6 +1762,7 @@ async function api(req, res, url) {
       const actor = await resolveActor(req, c.id, u, b);
       let changedList = [];
       await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
         const current = await getPurchase(id, c.id);
         if (b.revision !== undefined && Number(b.revision) !== Number(current.revision)) fail(409, 'This purchase changed. Reopen it before editing.');
         const old = JSON.parse(current.details);
@@ -1375,6 +1788,7 @@ async function api(req, res, url) {
         if (changedList.length) await audit(id, actor.id, 'Edited purchase', changedList);
       });
       if (changedList.length) {
+        cache.invalidateCompany(c.id); cache.invalidateAdmin();
         const fullUpdated = await serializePurchase(await getPurchase(id, c.id));
         await dispatchEmail({
           companyId: c.id, eventType: 'purchase_updated',
@@ -1388,6 +1802,8 @@ async function api(req, res, url) {
   if (route === '/api/sales' && method === 'POST') {
     if (Date.parse(c.expires) < Date.now()) fail(403, 'Subscription expired. Contact the platform administrator.');
     const id = await addSale(c.id, u.id, await readBody(req));
+    cache.invalidateCompany(c.id); cache.invalidateAdmin();
+    metrics.recordBusiness('sales.created', 'success');
     return json(res, 201, { id });
   }
   const sm = /^\/api\/sales\/(\d+)(?:\/(payments))?$/.exec(route);
@@ -1397,12 +1813,18 @@ async function api(req, res, url) {
     const sub = sm[2];
     if (sub === 'payments' && method === 'POST') {
       const b = await readBody(req);
-      await transaction(async () => writeSalePayment(id, u.id, b));
+      await transaction(async () => {
+        await db.lockRow('sales', id, c.id);
+        return writeSalePayment(id, u.id, b);
+      });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      metrics.recordBusiness('sales.payment_recorded', 'success');
       return json(res, 201, { ok: true });
     }
     if (!sub && method === 'PATCH') {
       const b = await readBody(req);
       await transaction(async () => {
+        await db.lockRow('sales', id, c.id);
         const current = await getSale(id, c.id);
         if (b.revision !== undefined && Number(b.revision) !== Number(current.revision)) fail(409, 'This dispatch changed. Reopen it before editing.');
         const old = JSON.parse(current.details);
@@ -1410,6 +1832,7 @@ async function api(req, res, url) {
         const updated = calculateSale(b, settings);
         await db.run('UPDATE sales SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
       });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
       return json(res, 200, { ok: true });
     }
   }
@@ -1435,7 +1858,7 @@ async function runAutomatedReminders(force = false, opts = {}) {
   const deliveries = [];
   for (const cRow of await db.all('SELECT * FROM companies WHERE active=1')) {
     const pRows = await db.all('SELECT * FROM purchases WHERE company_id=?', [cRow.id]);
-    const purchases = await Promise.all(pRows.map(serializePurchase));
+    const purchases = await serializePurchasesBatch(pRows);
     for (const p of purchases) {
       if (!(p.due > 0)) continue;
       const hasInst = Array.isArray(p.installments) && p.installments.length > 0;
@@ -1533,18 +1956,24 @@ async function runDailyAutomation(metadata = {}) {
     }
     await db.run('INSERT INTO automated_runs(run_key,ran_at) VALUES(?,?) ON CONFLICT(run_key) DO UPDATE SET ran_at=EXCLUDED.ran_at', [execKey, now()]);
   }
+  const emailQueue = await processEmailQueue(30);
   const reminders = await runAutomatedReminders(false, { awaitDelivery: true });
   const festivals = await runAutomatedFestivals(null, { awaitDelivery: true });
-  return { ok: true, executionId, reminders, festivals };
+  return { ok: true, executionId, emailQueue, reminders, festivals };
 }
 const staticFiles = { '/': ['index.html','text/html'], '/admin': ['index.html','text/html'], '/i18n.js': ['i18n.js','text/javascript'],
   '/email-view.js': ['email-view.js','text/javascript'], '/app.js': ['app.js','text/javascript'],
   '/style.css': ['style.css','text/css'], '/mark.svg': ['mark.svg','image/svg+xml'], '/logo.png': ['logo.png','image/png'] };
 async function handleRequest(req, res) {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'same-origin');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+  const startMs = performance.now();
+  const reqId = req.headers['x-request-id'] || crypto.randomBytes(8).toString('hex');
+  res._req = req;
+  res.setHeader('X-Request-Id', reqId);
+  for (const [hk, hv] of Object.entries(security.SECURITY_HEADERS)) {
+    res.setHeader(hk, hv);
+  }
+  let routeLabel = req.url || '/';
+  let statusCode = 200;
   try {
     await ensureInit();
     const url = new URL(req.url, 'http://localhost');
@@ -1553,31 +1982,47 @@ async function handleRequest(req, res) {
       url.pathname = rewritten.startsWith('/') ? rewritten : '/' + rewritten;
       url.searchParams.delete('__path');
     }
+    routeLabel = url.pathname;
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     const ev = /^\/email\/([a-f0-9]{24})$/.exec(url.pathname);
     if (ev && req.method === 'GET') {
       const row = await db.get('SELECT subject, html FROM email_logs WHERE view_token=?', [ev[1]]);
-      if (!row) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Email not found</h1>'); }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      return res.end('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PaddyLedger Email</title><script src="/email-view.js" defer></script></head><body style="margin:0;background:#f4f5f0">' + row.html + '</body></html>');
+      if (!row) { statusCode = 404; res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Email not found</h1>'); }
+      const htmlBuf = Buffer.from('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PaddyLedger Email</title><script src="/email-view.js" defer></script></head><body style="margin:0;background:#f4f5f0">' + row.html + '</body></html>', 'utf8');
+      return maybeCompressAndSend(req, res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, htmlBuf);
     }
     const fm = /^\/festivals\/([a-z0-9_-]+\.gif)$/.exec(url.pathname);
     if (fm && ['GET','HEAD'].includes(req.method)) {
       const fPath = path.join(__dirname, 'public', 'festivals', fm[1]);
-      if (!fs.existsSync(fPath)) return json(res, 404, { error: 'Not found.' });
-      res.writeHead(200, { 'Content-Type': 'image/gif', 'Cache-Control': 'public, max-age=86400' });
-      return res.end(req.method === 'HEAD' ? undefined : fs.readFileSync(fPath));
+      if (!fs.existsSync(fPath)) { statusCode = 404; return json(res, 404, { error: 'Not found.' }); }
+      const gifBuf = fs.readFileSync(fPath);
+      res.writeHead(200, { 'Content-Type': 'image/gif', 'Cache-Control': 'public, max-age=604800, stale-while-revalidate=86400', 'Content-Length': gifBuf.length });
+      return res.end(req.method === 'HEAD' ? undefined : gifBuf);
     }
     const file = staticFiles[url.pathname];
-    if (!file || !['GET','HEAD'].includes(req.method)) return json(res, 404, { error: 'Not found.' });
-    res.writeHead(200, { 'Content-Type': file[1] + '; charset=utf-8', 'Cache-Control': 'no-cache' });
-    res.end(req.method === 'HEAD' ? undefined : fs.readFileSync(path.join(__dirname, 'public', file[0])));
+    if (!file || !['GET','HEAD'].includes(req.method)) { statusCode = 404; return json(res, 404, { error: 'Not found.' }); }
+    const fileBuf = fs.readFileSync(path.join(__dirname, 'public', file[0]));
+    const isMedia = file[1].startsWith('image/');
+    const cacheCtrl = isMedia ? 'public, max-age=604800, stale-while-revalidate=86400' : 'public, max-age=0, must-revalidate';
+    return maybeCompressAndSend(req, res, 200, {
+      'Content-Type': file[1] + (isMedia ? '' : '; charset=utf-8'),
+      'Cache-Control': cacheCtrl
+    }, fileBuf);
   } catch (e) {
-    if (!e.status) console.error(e);
-    if (!res.headersSent) json(res, e.status || 500, { error: e.status ? e.message : 'Something went wrong. Please try again.' });
+    statusCode = e.status || 500;
+    if (!e.status) logger.error('Unhandled request error', { reqId, method: req.method, route: routeLabel, err: e });
+    if (!res.headersSent) json(res, statusCode, { error: e.status ? e.message : 'Something went wrong. Please try again.' });
+  } finally {
+    const finalStatus = res.statusCode || statusCode;
+    const durationMs = Math.round((performance.now() - startMs) * 100) / 100;
+    metrics.recordRequest({ route: routeLabel, method: req.method, status: finalStatus, durationMs });
+    if (routeLabel.startsWith('/api/') && routeLabel !== '/api/health' && routeLabel !== '/api/ready') {
+      logger.info('api_request', { reqId, method: req.method, route: routeLabel, status: finalStatus, durationMs });
+    }
   }
 }
 handleRequest.runDailyAutomation = runDailyAutomation;
+handleRequest.processEmailQueue = processEmailQueue;
 handleRequest.db = db;
 module.exports = handleRequest;
 if (require.main === module) {
@@ -1588,23 +2033,52 @@ if (require.main === module) {
     }
     if (!isVercel && process.env.DISABLE_AUTOMATION !== '1') {
       setTimeout(() => {
-        runAutomatedReminders().catch(e => console.error('Automation error:', e.message));
-        runAutomatedFestivals().catch(e => console.error('Automation error:', e.message));
+        processEmailQueue().catch(e => logger.error('Email queue error', { error: e.message }));
+        runAutomatedReminders().catch(e => logger.error('Automation error', { error: e.message }));
+        runAutomatedFestivals().catch(e => logger.error('Automation error', { error: e.message }));
       }, 5000).unref();
       setInterval(() => {
-        runAutomatedReminders().catch(e => console.error('Automation error:', e.message));
-        runAutomatedFestivals().catch(e => console.error('Automation error:', e.message));
+        processEmailQueue().catch(e => logger.error('Email queue error', { error: e.message }));
+      }, 5 * 60 * 1000).unref();
+      setInterval(() => {
+        runAutomatedReminders().catch(e => logger.error('Automation error', { error: e.message }));
+        runAutomatedFestivals().catch(e => logger.error('Automation error', { error: e.message }));
       }, 60 * 60 * 1000).unref();
     }
     const server = http.createServer(handleRequest);
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 66000;
+    server.requestTimeout = 30000;
     server.listen(port, host, () => {
       actualServerPort = server.address().port;
+      logger.info('server_started', {
+        traderUrl: 'http://localhost:' + actualServerPort,
+        adminUrl: 'http://localhost:' + actualServerPort + '/admin',
+        database: db.engine,
+        persistent: db.isPersistent,
+        appSecretConfigured: security.hasExplicitAppSecret()
+      });
       console.log('PaddyLedger Trader Portal: http://localhost:' + actualServerPort);
       console.log('PaddyLedger Admin Portal:  http://localhost:' + actualServerPort + '/admin');
       console.log('PaddyLedger Database:      ' + db.engine + (db.isPersistent ? ' (persistent)' : ' (ephemeral)'));
     });
+    const shutdown = signal => {
+      logger.info('server_shutdown_start', { signal });
+      const forceTimer = setTimeout(() => {
+        logger.warn('server_shutdown_forced', { signal });
+        process.exit(1);
+      }, 10000);
+      forceTimer.unref();
+      server.close(async () => {
+        try { await db.close(); } catch (e) { logger.error('db_close_error', { error: e.message }); }
+        logger.info('server_shutdown_complete', { signal });
+        process.exit(0);
+      });
+    };
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    process.once('SIGINT', () => shutdown('SIGINT'));
   }).catch(err => {
-    console.error('Failed to initialize PaddyLedger:', err);
+    logger.error('server_init_failed', { err });
     process.exit(1);
   });
 }

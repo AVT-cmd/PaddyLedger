@@ -143,14 +143,35 @@ test('Company purchase, payments, edits and isolation', async () => {
     const history=(await call('purchases/'+id+'/audit','GET',null,a.cookie)).data.audit;
     assert.ok(history.some(x=>x.action==='Edited purchase' && x.userName==='Buyer' && x.changes.some(c=>c.field==='price' && c.old===2200 && c.new===2250)));
     assert.equal((await call('settings','PUT',{},employee.cookie)).status,403);
-    assert.equal((await call('recover','POST',{email:'nobody@example.com',password:'newpassword123'})).status,404);
-    const recovery=await call('recover','POST',{email:'a@example.com',password:'newpassword123'});
+    // Helper to extract latest OTP code for an email from the test SQLite database
+    const { DatabaseSync } = require('node:sqlite');
+    const getLatestOtp = async mail => {
+      const tmpDb = new DatabaseSync(path.join(dir, 'test.sqlite'), { readOnly: true });
+      try {
+        const row = tmpDb.prepare("SELECT html FROM email_logs WHERE event_type='password_reset_otp' AND recipients LIKE ? ORDER BY id DESC LIMIT 1").get('%' + mail + '%');
+        if (!row) return '';
+        const m = /OTP\)<\/td><td[^>]*>(\d{6})<\/td>/.exec(row.html) || /code to reset your PaddyLedger password: (\d{6})/.exec(row.html);
+        return m ? m[1] : '';
+      } finally { tmpDb.close(); }
+    };
+    // 2-step OTP password recovery: reject direct reset without OTP, reject wrong OTP, accept valid OTP, invalidate reuse
+    assert.equal((await call('recover','POST',{email:'a@example.com',password:'newpassword123'})).status,400);
+    assert.equal((await call('recover/request','POST',{email:'nobody@example.com'},null,'10.0.1.1')).status,200);
+    assert.equal((await call('recover/request','POST',{email:'a@example.com'},null,'10.0.1.2')).status,200);
+    const otpA = await getLatestOtp('a@example.com');
+    assert.match(otpA, /^\d{6}$/);
+    assert.equal((await call('recover','POST',{email:'a@example.com',code:'000000',password:'newpassword123'},null,'10.0.1.2')).status,401);
+    const recovery=await call('recover','POST',{email:'a@example.com',code:otpA,password:'newpassword123'},null,'10.0.1.2');
     assert.equal(recovery.status,200);
+    assert.equal((await call('recover','POST',{email:'a@example.com',code:otpA,password:'anotherpass123'},null,'10.0.1.2')).status,400);
     assert.equal((await call('me','GET',null,a.cookie)).status,401);
-    assert.equal((await call('login','POST',{email:'a@example.com',password:'newpassword123'})).status,200);
-    // Admin portal route, first-time setup, portal role enforcement, and admin password reset
+    assert.equal((await call('login','POST',{email:'a@example.com',password:'newpassword123'},null,'10.0.1.2')).status,200);
+    // Admin portal route, first-time setup, portal role enforcement, and admin 2-step OTP password reset
     const adminPageRes = await fetch(base+'/admin', { signal:AbortSignal.timeout(5000) });
     assert.equal(adminPageRes.status, 200);
+    assert.ok(adminPageRes.headers.get('strict-transport-security'));
+    assert.ok(adminPageRes.headers.get('permissions-policy'));
+    assert.ok(adminPageRes.headers.get('x-request-id'));
     const i18nRes = await fetch(base+'/i18n.js', { signal:AbortSignal.timeout(5000) });
     assert.equal(i18nRes.status, 200);
     assert.equal((await call('meta','GET')).data.hasAdmin, false);
@@ -159,10 +180,19 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('meta','GET')).data.hasAdmin, true);
     assert.equal((await call('admin/setup','POST',{name:'Second',email:'admin2@example.com',password:'adminpass123'},null,'10.0.0.2')).status, 409);
     assert.equal((await call('login','POST',{email:'a@example.com',password:'newpassword123',portal:'admin'},null,'10.0.0.2')).status, 403);
-    assert.equal((await call('recover','POST',{email:'a@example.com',password:'anotherpass123',portal:'admin'},null,'10.0.0.2')).status, 403);
+    assert.equal((await call('recover/request','POST',{email:'a@example.com',portal:'admin'},null,'10.0.1.3')).status, 403);
+    assert.equal((await call('recover','POST',{email:'a@example.com',code:'123456',password:'anotherpass123',portal:'admin'},null,'10.0.1.3')).status, 403);
     assert.equal((await call('login','POST',{email:'admin@example.com',password:'adminpass123',portal:'admin'},null,'10.0.0.2')).status, 200);
-    assert.equal((await call('recover','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'},null,'10.0.0.2')).status, 200);
+    assert.equal((await call('recover/request','POST',{email:'admin@example.com',portal:'admin'},null,'10.0.1.4')).status, 200);
+    const otpAdmin = await getLatestOtp('admin@example.com');
+    assert.match(otpAdmin, /^\d{6}$/);
+    assert.equal((await call('recover','POST',{email:'admin@example.com',code:otpAdmin,password:'newadminpass123',portal:'admin'},null,'10.0.1.4')).status, 200);
     assert.equal((await call('login','POST',{email:'admin@example.com',password:'newadminpass123',portal:'admin'},null,'10.0.0.2')).status, 200);
+    // Rate limit enforcement on /api/recover/request (5 per 15 min per IP)
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await call('recover/request','POST',{email:'rl@example.com'},null,'10.0.9.9')).status, 200);
+    }
+    assert.equal((await call('recover/request','POST',{email:'rl@example.com'},null,'10.0.9.9')).status, 429);
     // Notifications flow: trader payment/commitment, admin signup/request, admin update & custom notice, mark read
     const a2 = await call('login','POST',{email:'a@example.com',password:'newpassword123'},null,'10.0.0.2');
     assert.equal((await call('subscription/request','POST',{plan:'Monthly'},a2.cookie)).status, 201);
@@ -209,7 +239,31 @@ test('Company purchase, payments, edits and isolation', async () => {
     const webViewRes = await fetch(base+'/email/'+purchaseMail.view_token, { signal:AbortSignal.timeout(5000) });
     assert.equal(webViewRes.status, 200);
     assert.ok((await webViewRes.text()).includes('email-view.js'));
-    assert.equal((await call('admin/email-settings','PUT',{companyEmail:'traderledgeradmin@gmail.com',smtpHost:'smtp.gmail.com',smtpPort:465,smtpUser:'traderledgeradmin@gmail.com',autoPaymentAlerts:true,autoFestivalGreetings:true},adminLogin.cookie)).status, 200);
+    assert.equal((await call('admin/email-settings','PUT',{companyEmail:'traderledgeradmin@gmail.com',smtpHost:'smtp.gmail.com',smtpPort:465,smtpUser:'traderledgeradmin@gmail.com',smtpPass:'supersecretapppass',autoPaymentAlerts:true,autoFestivalGreetings:true},adminLogin.cookie)).status, 200);
+    // Verify SMTP password is encrypted at rest (enc:v1:...)
+    {
+      const checkDb = new DatabaseSync(path.join(dir, 'test.sqlite'), { readOnly: true });
+      try {
+        const ps = checkDb.prepare("SELECT value FROM platform_settings WHERE key='email'").get();
+        const parsed = JSON.parse(ps.value);
+        assert.ok(parsed.smtpPass.startsWith('enc:v1:'), 'smtpPass must be encrypted at rest');
+        assert.ok(!parsed.smtpPass.includes('supersecretapppass'));
+      } finally { checkDb.close(); }
+    }
+    // Health, readiness & admin metrics endpoints
+    const healthRes = await call('health', 'GET');
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.data.status, 'ok');
+    assert.equal(healthRes.data.storage, 'sqlite');
+    const readyRes = await call('ready', 'GET');
+    assert.equal(readyRes.status, 200);
+    assert.equal(readyRes.data.ready, true);
+    assert.equal((await call('admin/metrics', 'GET', null, a2.cookie)).status, 403);
+    const metricsRes = await call('admin/metrics', 'GET', null, adminLogin.cookie);
+    assert.equal(metricsRes.status, 200);
+    assert.ok(metricsRes.data.requests.total > 0);
+    assert.ok(metricsRes.data.cache);
+    assert.ok(metricsRes.data.emailQueue);
     assert.equal((await call('admin/festivals/send','POST',{festivalId:'sankranti'},adminLogin.cookie)).status, 201);
     assert.equal((await call('admin/reminders/run','POST',{},adminLogin.cookie)).status, 200);
     const adminEmails = (await call('admin','GET',null,adminLogin.cookie)).data.emails;
@@ -301,9 +355,15 @@ test('Company purchase, payments, edits and isolation', async () => {
     const inst3Id = pAfterPay2.installments[2].id;
     assert.equal((await call('purchases/' + pInst.id + '/installments/' + inst3Id, 'DELETE', { actorPin: '4321' }, a3.cookie, '10.0.0.4')).status, 200);
     const reAdd = await call('purchases/' + pInst.id + '/installments', 'POST', {
-      amount: 300000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '4321'
+      amount: 300000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '4321', requestKey: 'inst-readd-idemp-1'
     }, a3.cookie, '10.0.0.4');
     assert.equal(reAdd.status, 201);
+    const reAddDup = await call('purchases/' + pInst.id + '/installments', 'POST', {
+      amount: 300000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '4321', requestKey: 'inst-readd-idemp-1'
+    }, a3.cookie, '10.0.0.4');
+    assert.equal(reAddDup.status, 201);
+    assert.equal(reAddDup.data.id, reAdd.data.id);
+    assert.equal(reAddDup.data.deduplicated, true);
     const pAfterReAdd = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === pInst.id);
     assert.equal(pAfterReAdd.installments.length, 3);
     assert.equal(pAfterReAdd.due, 30000000);
@@ -413,6 +473,28 @@ test('Company purchase, payments, edits and isolation', async () => {
     const aRows2 = (await call('data', 'GET', null, a3.cookie)).data.purchases;
     assert.equal(aRows2.find(x => x.id === r20_15.data.id).feeBags, 40);
     assert.equal(aRows2.find(x => x.id === r20_20.data.id).feeBags, 41);
+    // Pagination & cached dashboard summary invalidation
+    const pagedPurchases = await call('purchases?page=1&limit=2', 'GET', null, a3.cookie);
+    assert.equal(pagedPurchases.status, 200);
+    assert.equal(pagedPurchases.data.items.length, 2);
+    assert.equal(pagedPurchases.data.page, 1);
+    assert.equal(pagedPurchases.data.limit, 2);
+    assert.ok(pagedPurchases.data.total >= 5);
+    const pagedSales = await call('sales?page=1&limit=1', 'GET', null, a3.cookie);
+    assert.equal(pagedSales.status, 200);
+    assert.equal(pagedSales.data.items.length, 1);
+    const sum1 = await call('dashboard/summary', 'GET', null, a3.cookie);
+    assert.equal(sum1.status, 200);
+    assert.equal(sum1.data.cached, false);
+    const sum2 = await call('dashboard/summary', 'GET', null, a3.cookie);
+    assert.equal(sum2.status, 200);
+    assert.equal(sum2.data.cached, true);
+    const countBefore = sum2.data.purchaseCount;
+    assert.equal((await call('purchases', 'POST', { ...feeBase, extraKg: 5, requestKey: 'cache-inv-test' }, a3.cookie, '10.0.0.6')).status, 201);
+    const sum3 = await call('dashboard/summary', 'GET', null, a3.cookie);
+    assert.equal(sum3.status, 200);
+    assert.equal(sum3.data.cached, false);
+    assert.equal(sum3.data.purchaseCount, countBefore + 1);
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
@@ -540,6 +622,20 @@ test('Workspace screens render with sample records', () => {
     assert.ok(styleCss.includes(token), 'Missing CSS rule: '+token);
   }
   assert.ok(!source.includes('grid-template-columns:repeat(4'));
+  // Verify CSV formula-injection neutralization
+  assert.ok(source.includes("if (/^[=+\\-@\\t\\r]/.test(s) && !/^-\\d+(\\.\\d+)?$/.test(s)) return \"'\" + s;"));
+  // Verify 2-step OTP recover UI renders in all 3 languages
+  vm.runInContext('S.user=null; S.auth="recover";', context);
+  for (const lang of ['en','te','hi']) {
+    vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+'); S.recoverStep="request"; authPage();', context);
+    assert.ok(elements['#app'].innerHTML.includes('id="recover-request-form"'), 'recover request:'+lang);
+    assert.ok(!elements['#app'].innerHTML.includes('undefined'), 'recover request undef:'+lang);
+    vm.runInContext('S.recoverStep="verify"; S.recoverEmail="test@example.com"; authPage();', context);
+    assert.ok(elements['#app'].innerHTML.includes('name="code"'), 'recover verify code:'+lang);
+    assert.ok(elements['#app'].innerHTML.includes('resend-recover'), 'recover resend:'+lang);
+    assert.ok(!elements['#app'].innerHTML.includes('undefined'), 'recover verify undef:'+lang);
+  }
+  vm.runInContext('S.lang=setLang("en"); S.user={id:1,companyId:1,name:"Owner",role:"owner"}; S.auth="login"; S.recoverStep="request";', context);
   vm.runInContext('detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]);',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('Record mill receipt'));
   vm.runInContext("S.user={id:99,role:'admin',name:'Admin'};",context);

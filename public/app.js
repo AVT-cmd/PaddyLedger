@@ -87,7 +87,7 @@ const S = {
   user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
   settingsTab: 'Company', settingsUnlocked: false, pinResetMode: false,
   operator: null, opPopoverOpen: false, modalActor: null,
-  query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '', auth: 'login', hasAdmin: true, menu: false, admin: null
+  query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '', auth: 'login', recoverStep: 'request', recoverEmail: '', hasAdmin: true, menu: false, admin: null
 };
 function langSelect() {
   return '<select id="lang-select" class="lang-select" aria-label="' + esc(t('Language')) + '">' +
@@ -99,13 +99,34 @@ function toast(msg) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 3500);
 }
 async function api(url, method = 'GET', body) {
-  const res = await fetch('/api/' + url, {
-    method, credentials: 'same-origin',
-    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' }, body: method === 'GET' ? undefined : JSON.stringify(body || {})
-  });
-  const data = await res.json();
-  if (!res.ok) { const e = Error(data.error || t('Request failed.')); e.status = res.status; throw e; }
-  return data;
+  const maxAttempts = method === 'GET' ? 2 : 1;
+  let lastErr;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
+    try {
+      const res = await fetch('/api/' + url, {
+        method, credentials: 'same-origin',
+        headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
+        body: method === 'GET' ? undefined : JSON.stringify(body || {}),
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      const data = await res.json();
+      if (!res.ok) { const e = Error(data.error || t('Request failed.')); e.status = res.status; throw e; }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      if (err && err.status) throw err;
+      if (err && err.name === 'AbortError') lastErr = Error(t('Request timed out. Please try again.'));
+      if (attempt + 1 < maxAttempts) {
+        await new Promise(r => setTimeout(r, 400));
+        continue;
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  throw lastErr;
 }
 async function refresh() {
   if (S.user?.role === 'admin') { S.admin = await api('admin'); return; }
@@ -1450,7 +1471,12 @@ function salePaymentForm(s) {
       '<p class="muted small">' + esc(t('No receipts recorded yet.')) + '</p>') + '</div>');
 }
 function exportCsv(filename, headers, rows) {
-  const cell = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const safeVal = v => {
+    const s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s) && !/^-\d+(\.\d+)?$/.test(s)) return "'" + s;
+    return s;
+  };
+  const cell = v => '"' + safeVal(v).replace(/"/g, '""') + '"';
   const csv = [headers.map(cell).join(','), ...rows.map(r => r.map(cell).join(','))].join('\r\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename;
@@ -1713,25 +1739,35 @@ function authPage() {
   const signup = mode === 'signup', recover = mode === 'recover';
   const title = t(setupAdmin ? 'Create admin account' : adminMode ? (recover ? 'Recover admin account' : 'Platform admin sign in')
     : signup ? 'Create your account' : recover ? 'Recover your account' : 'Welcome back');
+  const recoverVerify = recover && S.recoverStep === 'verify';
   const sub = t(setupAdmin ? 'Set up the first platform administrator account for PaddyLedger.'
-    : adminMode ? (recover ? 'Enter your admin email address to set a new password.' : 'Sign in to manage trader companies, plans and subscriptions.')
-      : signup ? 'Set up your trading company workspace.'
-        : recover ? 'Enter your account email address to set a new password.'
-          : 'Sign in to your trading workspace.');
+    : recover ? (recoverVerify ? 'Enter the 6-digit code sent to {email} and set a new password.' : 'Enter your email address to receive a 6-digit verification code.')
+      : adminMode ? 'Sign in to manage trader companies, plans and subscriptions.'
+        : signup ? 'Set up your trading company workspace.'
+          : 'Sign in to your trading workspace.', recoverVerify ? { email: S.recoverEmail || '' } : undefined);
+  const formHtml = recover && !recoverVerify
+    ? '<form id="recover-request-form">' +
+      field(t('Email address'), 'email', S.recoverEmail || '', 'email', 'required autocomplete="email"') +
+      '<div class="form-error" role="alert"></div><button type="submit" class="primary">' +
+      esc(t('Send verification code')) + '</button></form>'
+    : '<form id="auth-form">' +
+      (setupAdmin ? field(t('Admin name'), 'name', '', 'text', 'required maxlength="160"') : '') +
+      (signup ? field(t('Your name'), 'name', '', 'text', 'required maxlength="160"') + field(t('Company name'), 'company', '', 'text', 'required maxlength="160"') : '') +
+      field(t('Email address'), 'email', recoverVerify ? (S.recoverEmail || '') : '', 'email', 'required autocomplete="email"' + (recoverVerify ? ' readonly' : '')) +
+      (recoverVerify ? field(t('Email verification code (6 digits)'), 'code', '', 'text', 'required inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="one-time-code" placeholder="123456"') : '') +
+      field(t(recover ? 'New password' : 'Password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="' + (signup || recover || setupAdmin ? 'new-password' : 'current-password') + '"') +
+      (signup || recover || setupAdmin ? field(t('Confirm password'), 'confirmPassword', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') : '') +
+      '<div class="form-error" role="alert"></div><button type="submit" class="primary">' +
+      esc(t(setupAdmin ? 'Create admin account' : signup ? 'Create account' : recover ? 'Reset password' : 'Sign in')) + '</button>' +
+      (recoverVerify ? '<div class="auth-switch" style="margin-top:10px"><button type="button" class="link-btn" data-action="resend-recover">' + esc(t('Resend code')) + '</button></div>' : '') +
+      '</form>';
   app.innerHTML = '<div class="auth-page"><section class="auth-art">' + brand() +
     '<h1>' + esc(t(adminMode ? 'Platform administration.' : 'Every purchase, accounted for.')) + '</h1>' +
     '<p>' + esc(t(adminMode ? 'Manage trader companies, subscription plans, renewals and platform access.' : 'Manage paddy buying, farmer payments, mill dispatches and your trading team in one workspace.')) + '</p></section>' +
     '<section class="auth-form"><div class="auth-inner">' +
     '<div class="auth-top"><div class="eyebrow">' + esc(t(adminMode ? 'Admin portal' : 'Trader access')) + '</div>' + langSelect() + '</div><h1>' + esc(title) + '</h1>' +
     '<p class="subtitle">' + esc(sub) + '</p>' +
-    '<form id="auth-form">' +
-    (setupAdmin ? field(t('Admin name'), 'name', '', 'text', 'required maxlength="160"') : '') +
-    (signup ? field(t('Your name'), 'name', '', 'text', 'required maxlength="160"') + field(t('Company name'), 'company', '', 'text', 'required maxlength="160"') : '') +
-    field(t('Email address'), 'email', '', 'email', 'required autocomplete="email"') +
-    field(t(recover ? 'New password' : 'Password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="' + (signup || recover || setupAdmin ? 'new-password' : 'current-password') + '"') +
-    (signup || recover || setupAdmin ? field(t('Confirm password'), 'confirmPassword', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') : '') +
-    '<div class="form-error" role="alert"></div><button type="submit" class="primary">' +
-    esc(t(setupAdmin ? 'Create admin account' : signup ? 'Create account' : recover ? 'Reset password' : 'Sign in')) + '</button></form>' +
+    formHtml +
     '<div class="auth-switch">' +
     (setupAdmin ? '' : mode === 'login'
       ? (adminMode ? '' : '<button class="link-btn" data-action="auth" data-value="signup">' + esc(t('Create an account')) + '</button> · ') +
@@ -2015,7 +2051,14 @@ document.addEventListener('click', async e => {
       case 'pin-back': S.pinResetMode = false; render(); break;
       case 'verify-operator': break;
       case 'plan': planForm(); break;
-      case 'auth': S.auth = el.dataset.value; render(); break;
+      case 'auth': S.auth = el.dataset.value; S.recoverStep = 'request'; if (S.auth !== 'recover') S.recoverEmail = ''; render(); break;
+      case 'resend-recover': {
+        const mail = S.recoverEmail || '';
+        if (!mail) { S.recoverStep = 'request'; render(); break; }
+        await api('recover/request', 'POST', { email: mail, ...(isAdminPortal ? { portal: 'admin' } : {}) });
+        toast(t('Verification code sent to your email.'));
+        break;
+      }
       case 'logout':
         await api('logout', 'POST'); S.user = null; S.company = null; S.purchases = []; S.sales = []; S.auth = 'login'; S.menu = false;
         S.settingsUnlocked = false; S.pinResetMode = false; S.settingsTab = 'Company'; S.operator = null; S.opPopoverOpen = false; S.modalActor = null;
@@ -2114,6 +2157,15 @@ document.addEventListener('submit', async e => {
   const v = formValues(f);
   try {
     switch (f.id) {
+      case 'recover-request-form': {
+        if (isAdminPortal) v.portal = 'admin';
+        await api('recover/request', 'POST', v);
+        S.recoverEmail = String(v.email || '').trim().toLowerCase();
+        S.recoverStep = 'verify';
+        render();
+        toast(t('Verification code sent to your email.'));
+        break;
+      }
       case 'auth-form': {
         const setupAdmin = isAdminPortal && !S.hasAdmin;
         if ((setupAdmin || S.auth === 'signup' || S.auth === 'recover') && v.password !== v.confirmPassword) {
@@ -2127,7 +2179,7 @@ document.addEventListener('submit', async e => {
         if (S.auth === 'recover') {
           if (isAdminPortal) v.portal = 'admin';
           await api('recover', 'POST', v);
-          S.auth = 'login'; render();
+          S.auth = 'login'; S.recoverStep = 'request'; S.recoverEmail = ''; render();
           toast(t('Password reset. Sign in with your new password.'));
           break;
         }
@@ -2202,8 +2254,9 @@ document.addEventListener('submit', async e => {
         const st = String(v.status || '').trim().toUpperCase();
         if (st !== 'PAID' && st !== 'DUE') throw Error(t('Select Payment Status (PAID or DUE).'));
         const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, st === 'PAID' ? t('Paid On Date & Time') : t('Due Date & Time'));
+        f.dataset.key ||= (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2));
         const payload = {
-          actedBy: actor.id, actorPin: actor.pin,
+          actedBy: actor.id, actorPin: actor.pin, requestKey: f.dataset.key,
           amount: v.amount, method: v.method, status: st, scheduledAt,
           ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
           ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''
@@ -2237,8 +2290,9 @@ document.addEventListener('submit', async e => {
         const actor = S.modalActor || S.operator;
         if (!actor) { openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: a => { S.modalActor = a; } }); break; }
         const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, t('Paid On Date & Time'));
+        f.dataset.key ||= (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2));
         const payload = {
-          actedBy: actor.id, actorPin: actor.pin,
+          actedBy: actor.id, actorPin: actor.pin, requestKey: f.dataset.key,
           amount: v.amount, method: v.method, scheduledAt,
           ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
           ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''

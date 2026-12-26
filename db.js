@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { performance } = require('node:perf_hooks');
+const metrics = require('./lib/metrics');
 
 let attachDatabasePool;
 try { ({ attachDatabasePool } = require('@vercel/functions')); } catch {}
@@ -213,15 +215,46 @@ const PG_DDL = [
     run_key TEXT PRIMARY KEY,
     ran_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS password_resets (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    email TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    expires BIGINT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS rate_limits (
+    bucket TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    reset_at BIGINT NOT NULL
+  )`,
+  `ALTER TABLE purchase_installments ADD COLUMN IF NOT EXISTS request_key TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 3`,
+  `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS next_retry_at TEXT`,
+  `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS idempotency_key TEXT NOT NULL DEFAULT ''`,
   `INSERT INTO plans(name, price, months) VALUES ('Monthly', 0, 1), ('Yearly', 0, 12) ON CONFLICT (name) DO NOTHING`,
   `CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id)`,
+  `CREATE INDEX IF NOT EXISTS purchases_company_id ON purchases(company_id, id DESC)`,
   `CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id)`,
+  `CREATE INDEX IF NOT EXISTS payments_installment ON payments(installment_id)`,
   `CREATE INDEX IF NOT EXISTS installments_purchase ON purchase_installments(purchase_id)`,
+  `CREATE INDEX IF NOT EXISTS installments_purchase_status ON purchase_installments(purchase_id, status)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS installments_purchase_reqkey ON purchase_installments(purchase_id, request_key) WHERE request_key <> ''`,
   `CREATE INDEX IF NOT EXISTS audit_purchase ON audit(purchase_id)`,
   `CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id)`,
+  `CREATE INDEX IF NOT EXISTS sales_company_id ON sales(company_id, id DESC)`,
   `CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id)`,
+  `CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)`,
+  `CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires)`,
+  `CREATE INDEX IF NOT EXISTS users_company_active ON users(company_id, active)`,
   `CREATE INDEX IF NOT EXISTS notifications_company ON notifications(company_id, id DESC)`,
-  `CREATE INDEX IF NOT EXISTS email_logs_company ON email_logs(company_id, id DESC)`
+  `CREATE INDEX IF NOT EXISTS email_logs_company ON email_logs(company_id, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS email_logs_retry ON email_logs(status, next_retry_at)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS email_logs_idemp ON email_logs(idempotency_key) WHERE idempotency_key <> ''`,
+  `CREATE INDEX IF NOT EXISTS password_resets_email ON password_resets(email, used)`
 ];
 
 const SQLITE_DDL = `
@@ -338,22 +371,84 @@ const SQLITE_DDL = `
     run_key TEXT PRIMARY KEY,
     ran_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS password_resets (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    email TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    expires INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS rate_limits (
+    bucket TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    reset_at INTEGER NOT NULL
+  );
   INSERT INTO plans(name, price, months) VALUES ('Monthly', 0, 1), ('Yearly', 0, 12) ON CONFLICT(name) DO NOTHING;
   CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id);
+  CREATE INDEX IF NOT EXISTS purchases_company_id ON purchases(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id);
+  CREATE INDEX IF NOT EXISTS payments_installment ON payments(installment_id);
   CREATE INDEX IF NOT EXISTS installments_purchase ON purchase_installments(purchase_id);
+  CREATE INDEX IF NOT EXISTS installments_purchase_status ON purchase_installments(purchase_id, status);
   CREATE INDEX IF NOT EXISTS audit_purchase ON audit(purchase_id);
   CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id);
+  CREATE INDEX IF NOT EXISTS sales_company_id ON sales(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id);
+  CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+  CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
+  CREATE INDEX IF NOT EXISTS users_company_active ON users(company_id, active);
   CREATE INDEX IF NOT EXISTS notifications_company ON notifications(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS email_logs_company ON email_logs(company_id, id DESC);
+  CREATE INDEX IF NOT EXISTS password_resets_email ON password_resets(email, used);
 `;
+
+const SQLITE_MIGRATION_INDEXES = `
+  CREATE UNIQUE INDEX IF NOT EXISTS installments_purchase_reqkey ON purchase_installments(purchase_id, request_key) WHERE request_key <> '';
+  CREATE INDEX IF NOT EXISTS email_logs_retry ON email_logs(status, next_retry_at);
+  CREATE UNIQUE INDEX IF NOT EXISTS email_logs_idemp ON email_logs(idempotency_key) WHERE idempotency_key <> '';
+`;
+
+function migrateSqliteSchema(conn) {
+  if (!conn.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'revision'))
+    conn.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
+  if (!conn.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'commitments'))
+    conn.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
+  if (!conn.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
+    conn.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
+  const payCols = conn.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
+  if (!payCols.includes('gross_amount')) conn.exec('ALTER TABLE payments ADD COLUMN gross_amount INTEGER NOT NULL DEFAULT 0');
+  if (!payCols.includes('cc_applicable')) conn.exec('ALTER TABLE payments ADD COLUMN cc_applicable INTEGER NOT NULL DEFAULT 0');
+  if (!payCols.includes('cc_percent')) conn.exec('ALTER TABLE payments ADD COLUMN cc_percent REAL NOT NULL DEFAULT 0');
+  if (!payCols.includes('cc_amount')) conn.exec('ALTER TABLE payments ADD COLUMN cc_amount INTEGER NOT NULL DEFAULT 0');
+  if (!payCols.includes('installment_id')) conn.exec('ALTER TABLE payments ADD COLUMN installment_id INTEGER');
+  const instCols = conn.prepare('PRAGMA table_info(purchase_installments)').all().map(c => c.name);
+  if (!instCols.includes('request_key')) conn.exec("ALTER TABLE purchase_installments ADD COLUMN request_key TEXT NOT NULL DEFAULT ''");
+  const emailCols = conn.prepare('PRAGMA table_info(email_logs)').all().map(c => c.name);
+  if (!emailCols.includes('attempts')) conn.exec('ALTER TABLE email_logs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0');
+  if (!emailCols.includes('max_attempts')) conn.exec('ALTER TABLE email_logs ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3');
+  if (!emailCols.includes('next_retry_at')) conn.exec('ALTER TABLE email_logs ADD COLUMN next_retry_at TEXT');
+  if (!emailCols.includes('idempotency_key')) conn.exec("ALTER TABLE email_logs ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''");
+  conn.exec(SQLITE_MIGRATION_INDEXES);
+}
+
+const LOCKABLE_TABLES = new Set(['purchases', 'sales', 'companies']);
 
 function createPostgresAdapter(pool) {
   const als = new AsyncLocalStorage();
   const executor = () => als.getStore() || pool;
   async function query(sql, params = []) {
-    return executor().query(toPgSql(sql), params);
+    const t0 = performance.now();
+    try {
+      const res = await executor().query(toPgSql(sql), params);
+      metrics.recordDb(performance.now() - t0, true);
+      return res;
+    } catch (err) {
+      metrics.recordDb(performance.now() - t0, false);
+      throw err;
+    }
   }
   return {
     async init() {
@@ -362,6 +457,14 @@ function createPostgresAdapter(pool) {
         for (const stmt of PG_DDL) await client.query(stmt);
       } finally {
         client.release();
+      }
+    },
+    async lockRow(table, id, companyId = null) {
+      if (!LOCKABLE_TABLES.has(table)) throw Error('Invalid lock table: ' + table);
+      if (table === 'companies') {
+        await query('SELECT id FROM companies WHERE id=? FOR UPDATE', [id]);
+      } else {
+        await query(`SELECT id FROM ${table} WHERE id=? AND company_id=? FOR UPDATE`, [id, companyId]);
       }
     },
     async get(sql, params = []) {
@@ -421,32 +524,52 @@ function createSqliteAdapter() {
   return {
     async init() {
       sqliteDb.exec(SQLITE_DDL);
-      if (!sqliteDb.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'revision'))
-        sqliteDb.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
-      if (!sqliteDb.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'commitments'))
-        sqliteDb.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
-      if (!sqliteDb.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
-        sqliteDb.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
-      const payCols = sqliteDb.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
-      if (!payCols.includes('gross_amount')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN gross_amount INTEGER NOT NULL DEFAULT 0');
-      if (!payCols.includes('cc_applicable')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN cc_applicable INTEGER NOT NULL DEFAULT 0');
-      if (!payCols.includes('cc_percent')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN cc_percent REAL NOT NULL DEFAULT 0');
-      if (!payCols.includes('cc_amount')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN cc_amount INTEGER NOT NULL DEFAULT 0');
-      if (!payCols.includes('installment_id')) sqliteDb.exec('ALTER TABLE payments ADD COLUMN installment_id INTEGER');
+      migrateSqliteSchema(sqliteDb);
     },
+    async lockRow() {},
     async get(sql, params = []) {
-      return sqliteDb.prepare(sql).get(...params) || null;
+      const t0 = performance.now();
+      try {
+        const res = sqliteDb.prepare(sql).get(...params) || null;
+        metrics.recordDb(performance.now() - t0, true);
+        return res;
+      } catch (err) {
+        metrics.recordDb(performance.now() - t0, false);
+        throw err;
+      }
     },
     async all(sql, params = []) {
-      return sqliteDb.prepare(sql).all(...params);
+      const t0 = performance.now();
+      try {
+        const res = sqliteDb.prepare(sql).all(...params);
+        metrics.recordDb(performance.now() - t0, true);
+        return res;
+      } catch (err) {
+        metrics.recordDb(performance.now() - t0, false);
+        throw err;
+      }
     },
     async run(sql, params = []) {
-      const r = sqliteDb.prepare(sql).run(...params);
-      return { changes: Number(r.changes || 0) };
+      const t0 = performance.now();
+      try {
+        const r = sqliteDb.prepare(sql).run(...params);
+        metrics.recordDb(performance.now() - t0, true);
+        return { changes: Number(r.changes || 0) };
+      } catch (err) {
+        metrics.recordDb(performance.now() - t0, false);
+        throw err;
+      }
     },
     async insert(sql, params = []) {
-      const r = sqliteDb.prepare(sql).run(...params);
-      return Number(r.lastInsertRowid);
+      const t0 = performance.now();
+      try {
+        const r = sqliteDb.prepare(sql).run(...params);
+        metrics.recordDb(performance.now() - t0, true);
+        return Number(r.lastInsertRowid);
+      } catch (err) {
+        metrics.recordDb(performance.now() - t0, false);
+        throw err;
+      }
     },
     async tx(fn) {
       if (sqliteAls.getStore()) return fn();
@@ -519,18 +642,7 @@ function createBlobSqliteAdapter(blobClient, opts = {}) {
 
   function ensureSchema() {
     conn.exec(blobDdl);
-    if (!conn.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'revision'))
-      conn.exec('ALTER TABLE purchases ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
-    if (!conn.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'commitments'))
-      conn.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
-    if (!conn.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
-      conn.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
-    const payCols = conn.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
-    if (!payCols.includes('gross_amount')) conn.exec('ALTER TABLE payments ADD COLUMN gross_amount INTEGER NOT NULL DEFAULT 0');
-    if (!payCols.includes('cc_applicable')) conn.exec('ALTER TABLE payments ADD COLUMN cc_applicable INTEGER NOT NULL DEFAULT 0');
-    if (!payCols.includes('cc_percent')) conn.exec('ALTER TABLE payments ADD COLUMN cc_percent REAL NOT NULL DEFAULT 0');
-    if (!payCols.includes('cc_amount')) conn.exec('ALTER TABLE payments ADD COLUMN cc_amount INTEGER NOT NULL DEFAULT 0');
-    if (!payCols.includes('installment_id')) conn.exec('ALTER TABLE payments ADD COLUMN installment_id INTEGER');
+    migrateSqliteSchema(conn);
   }
 
   function openConn() {
@@ -574,14 +686,24 @@ function createBlobSqliteAdapter(blobClient, opts = {}) {
 
   async function saveToBlob() {
     const buf = fs.readFileSync(dbPath);
-    const putRes = await blobClient.put(pathname, buf, {
-      access: 'private',
-      addRandomSuffix: false,
-      allowOverwrite: true,
-      contentType: 'application/octet-stream'
-    });
-    if (putRes?.etag) lastEtag = putRes.etag;
-    lastSyncMs = Date.now();
+    let lastErr;
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      try {
+        const putRes = await blobClient.put(pathname, buf, {
+          access: 'private',
+          addRandomSuffix: false,
+          allowOverwrite: true,
+          contentType: 'application/octet-stream'
+        });
+        if (putRes?.etag) lastEtag = putRes.etag;
+        lastSyncMs = Date.now();
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
   }
 
   return {
@@ -594,6 +716,7 @@ function createBlobSqliteAdapter(blobClient, opts = {}) {
         }
       });
     },
+    async lockRow() {},
     async sync(force = false) {
       if (als.getStore()) return false;
       if (!force && Date.now() - lastSyncMs < 1500) return false;
@@ -664,7 +787,12 @@ async function init() {
       const engine = activeEngine();
       if (engine === 'postgres') {
         const { Pool } = require('@neondatabase/serverless');
-        pgPool = new Pool({ connectionString: postgresUrl() });
+        pgPool = new Pool({
+          connectionString: postgresUrl(),
+          max: Number(process.env.PG_POOL_MAX || 10),
+          idleTimeoutMillis: 30000,
+          connectionTimeoutMillis: 10000
+        });
         pgPool.on('error', err => console.error('Postgres pool error:', err.message));
         if (typeof attachDatabasePool === 'function') {
           try { attachDatabasePool(pgPool); } catch {}
@@ -705,6 +833,35 @@ module.exports = {
   async run(sql, params) { return (await init()).run(sql, params); },
   async insert(sql, params) { return (await init()).insert(sql, params); },
   async tx(fn) { return (await init()).tx(fn); },
+  async lockRow(table, id, companyId = null) {
+    const a = await init();
+    if (typeof a.lockRow === 'function') return a.lockRow(table, id, companyId);
+  },
+  async healthCheck() {
+    const engine = activeEngine();
+    const persistent = engine !== 'sqlite' || !isVercel;
+    const concurrencySafe = engine === 'postgres' || !isVercel;
+    const t0 = performance.now();
+    try {
+      await (await init()).get('SELECT 1 AS ok');
+      return {
+        ok: true,
+        engine,
+        persistent,
+        concurrencySafe,
+        latencyMs: Math.round((performance.now() - t0) * 100) / 100
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        engine,
+        persistent,
+        concurrencySafe,
+        latencyMs: Math.round((performance.now() - t0) * 100) / 100,
+        error: String(err.message || err)
+      };
+    }
+  },
   async backup(targetPath) { return (await init()).backup(targetPath); },
   async close() {
     if (adapter) {
