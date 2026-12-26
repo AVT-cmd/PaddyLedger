@@ -80,10 +80,13 @@ function iso(v) { return v ? new Date(v).toISOString() : null; }
 function dayKey(d) { return localInput(d).slice(0, 10); }
 function initials(s) { return String(s).split(/\s+/).slice(0, 2).map(x => x[0] || '').join('').toUpperCase(); }
 const app = document.querySelector('#app'), dialog = document.querySelector('#modal'), modalContent = document.querySelector('#modal-content');
+const opModalHost = document.querySelector('#op-modal-host');
 const isAdminPortal = typeof location !== 'undefined' && location.pathname.startsWith('/admin');
+let opPopupCallback = null, opPopupCancel = null;
 const S = {
   user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
   settingsTab: 'Company', settingsUnlocked: false, pinResetMode: false,
+  operator: null, opPopoverOpen: false, modalActor: null,
   query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '', auth: 'login', hasAdmin: true, menu: false, admin: null
 };
 function langSelect() {
@@ -290,6 +293,17 @@ function mobileBottomNav() {
     '<button type="button" class="mobile-nav-btn ' + (moreActive ? 'active' : '') + '" data-action="menu" aria-label="' + esc(t('More')) + '">' +
     icon('menu') + '<span>' + esc(t('More')) + '</span></button></nav>';
 }
+function topbarOperatorHtml() {
+  if (!S.user || S.user.role === 'admin') return '';
+  const op = S.operator;
+  return '<div class="op-trigger-wrap">' +
+    '<button type="button" class="op-trigger-btn' + (op ? ' verified' : '') + '" data-action="toggle-op-popover" title="' + esc(t('Handled by & PIN')) + '">' +
+      (op ? '<span class="op-dot" aria-hidden="true"></span>' : icon('users')) +
+      '<span class="op-name">' + esc(op ? op.name : t('Handled by')) + '</span>' +
+    '</button>' +
+    (S.opPopoverOpen ? '<div id="op-popover" class="op-popover">' + operatorPopupFormHtml({ id: 'topbar-op-form', title: t('Handled by & PIN'), showClear: Boolean(op) }) + '</div>' : '') +
+  '</div>';
+}
 function shell() {
   const groups = S.user.role === 'admin'
     ? [['Platform', [['Admin console', 'grid'], ['Traders', 'users'], ['Billing & plans', 'card'], ['Email automation', 'bell']]]]
@@ -309,7 +323,7 @@ function shell() {
     '<button class="side-icon" data-action="logout" title="' + esc(t('Log out')) + '" aria-label="' + esc(t('Log out')) + '">' + icon('logout') + '</button></div></div></aside>' +
     '<main class="main"><header class="topbar"><button class="icon-btn menu-btn" data-action="menu" aria-label="' + esc(t('Open menu')) + '">' + icon('menu') + '</button>' +
     '<div class="crumb"><span class="crumb-prefix">' + esc(t('Workspace')) + ' ' + icon('chevron') + '</span><strong>' + esc(t(S.page)) + '</strong></div>' +
-    '<div class="top-actions">' + langSelect() + '<span class="date-pill">' + icon('calendar') + esc(new Date().toLocaleDateString(getLocale(), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })) +
+    '<div class="top-actions">' + topbarOperatorHtml() + langSelect() + '<span class="date-pill">' + icon('calendar') + esc(new Date().toLocaleDateString(getLocale(), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })) +
     '</span>' + (() => {
       const nCount = notifBadgeCount();
       return '<button class="icon-btn bell-btn" data-action="notifications" title="' + esc(t('Notifications')) + '" aria-label="' + esc(t('Notifications')) + '">' + icon('bell') +
@@ -545,7 +559,7 @@ function card(p) {
     esc(p.farmer) + '</h3><div class="muted small">' + esc(p.location) + ' · ' + esc(timeText(p.purchaseAt)) + '</div></div>' + badge(p) +
     '</div><div class="detail-grid"><div><small>' + esc(t('Quantity')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(p.bags), extra: count(p.extraKg) })) + '</b></div>' +
     '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Price / quintal')) + '</small><b>' + money(p.price * 100) +
-    '</b></div><div><small>' + esc(t('Gross Purchase Value (GPV)')) + '</small><b>' + money(p.gross) + '</b></div><div><small>' + esc(t('Market fees')) + '</small><b>' +
+    '</b></div><div><small>' + esc(t('Gross Purchase Value (GPV)')) + '</small><b>' + money(p.gross) + '</b><div class="cell-sub">' + esc(t('Net payable')) + ': <b>' + money(p.net) + '</b></div></div><div><small>' + esc(t('Market fees')) + '</small><b>' +
     money(p.fees) + '</b></div><div><small>' + esc(t('Recorded by')) + '</small><b>' + esc(p.employee) + '</b></div></div>' +
     '<div class="balance-box"><span class="muted small">' + esc(amountLabel) + '</span><b>' + money(p.overpaid || p.due) + '</b></div>' +
     (p.due > 0 ? commitChips(p) : '') +
@@ -738,96 +752,110 @@ function activeOperators() {
   if (list.length) return list;
   return S.user ? [{ id: S.user.id, name: S.user.name, role: S.user.role, hasPin: Boolean(S.company?.hasSettingsPin && S.user.role === 'owner') }] : [];
 }
-function operatorFields(prefix = 'op') {
+function operatorPopupFormHtml({ id = 'modal-op-form', title = '', showClear = false } = {}) {
   const list = activeOperators();
-  const selId = prefix + '-actedBy', pinId = prefix + '-actorPin';
-  const opts = '<option value="" disabled selected>' + esc(t('Select employee')) + '</option>' +
+  const curId = S.operator?.id || '';
+  const opts = '<option value="" disabled' + (!curId ? ' selected' : '') + '>' + esc(t('Select employee')) + '</option>' +
     list.map(u => {
       const tag = u.role === 'owner' ? ' (' + t('Owner') + ')' : (!u.hasPin && u.id !== S.user?.id ? ' (' + t('Not set') + ')' : '');
-      return '<option value="' + u.id + '" data-has-pin="' + (u.hasPin ? '1' : '0') + '">' + esc(u.name + tag) + '</option>';
+      return '<option value="' + u.id + '" data-has-pin="' + (u.hasPin ? '1' : '0') + '"' + (u.id === curId ? ' selected' : '') + '>' + esc(u.name + tag) + '</option>';
     }).join('');
-  return '<div class="operator-box">' +
-    '<div class="field"><label for="' + selId + '">' + esc(t('Handled by')) + '<span class="req" aria-hidden="true">*</span></label>' +
-    '<select id="' + selId + '" name="actedBy" required>' + opts + '</select></div>' +
-    '<div class="field"><label for="' + pinId + '">' + esc(t('Employee PIN')) + '<span class="req op-pin-req" aria-hidden="true">*</span></label>' +
-    '<div class="op-pin-row"><input id="' + pinId + '" name="actorPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input op-pin" placeholder="••••" disabled>' +
-    '<button type="button" class="primary op-verify-btn" data-action="verify-operator" disabled>' + esc(t('Verify')) + '</button></div></div>' +
-    '<div class="op-lock-hint">' + esc(t('Select an employee and enter their PIN to unlock.')) + '</div>' +
-    '</div>';
+  return '<div class="op-popover-head"><b>' + esc(title || t('Handled by & PIN')) + '</b>' +
+    '<button type="button" class="icon-btn" style="width:28px;height:28px" data-action="close-op-popup" aria-label="' + esc(t('Close')) + '">' + icon('close') + '</button></div>' +
+    '<form id="' + id + '" class="op-popup-form">' +
+      '<div class="field"><label for="' + id + '-actedBy">' + esc(t('Handled by')) + '<span class="req" aria-hidden="true">*</span></label>' +
+      '<select id="' + id + '-actedBy" name="actedBy" required>' + opts + '</select></div>' +
+      '<div class="field"><label for="' + id + '-actorPin">' + esc(t('Employee PIN')) + '<span class="req op-pin-req" aria-hidden="true">*</span></label>' +
+      '<input id="' + id + '-actorPin" name="actorPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" class="pin-input op-pin" placeholder="••••"></div>' +
+      '<div class="op-lock-hint" style="display:none"></div>' +
+      '<div class="form-error" role="alert"></div>' +
+      '<div class="op-popup-actions">' +
+        (showClear ? '<button type="button" class="ghost" data-action="clear-operator">' + esc(t('Clear')) + '</button>' : '') +
+        '<button type="button" class="ghost" data-action="close-op-popup">' + esc(t('Cancel')) + '</button>' +
+        '<button type="submit" class="primary">' + esc(t('Verify')) + '</button>' +
+      '</div>' +
+    '</form>';
 }
-function syncOperatorPin(form) {
+function syncPopupPinInput(form) {
   if (!form || !form.elements || !form.elements.actedBy || !form.elements.actorPin) return;
-  const sel = form.elements.actedBy;
-  const pinInput = form.elements.actorPin;
-  const id = Number(sel.value);
+  const id = Number(form.elements.actedBy.value);
   const member = id ? activeOperators().find(x => x.id === id) : null;
   const hasSelected = Boolean(member);
   const needsPin = hasSelected && (Boolean(member.hasPin) || member.id !== S.user?.id);
-  const missingEmployeePin = hasSelected && !member.hasPin && member.id !== S.user?.id;
-  const isVerified = hasSelected && (!needsPin || form.dataset?.verifiedActor === String(id));
-  const formLocked = !isVerified;
-  const verifyBtn = form.querySelector ? form.querySelector('.op-verify-btn') : null;
-  for (const el of Array.from(form.elements)) {
-    if (el === sel) { el.disabled = false; continue; }
-    if (el === verifyBtn) continue;
-    if (el.getAttribute && el.getAttribute('data-action') === 'close') { el.disabled = false; continue; }
-    if (el === pinInput) {
-      el.disabled = !hasSelected || !needsPin || missingEmployeePin;
-      el.required = needsPin && !missingEmployeePin;
-      el.placeholder = missingEmployeePin ? t('Not set') : '••••';
-      continue;
-    }
-    el.disabled = formLocked;
-  }
-  if (verifyBtn) {
-    verifyBtn.disabled = !hasSelected || !needsPin || missingEmployeePin || isVerified;
-    verifyBtn.style.display = (hasSelected && (!needsPin || isVerified)) ? 'none' : 'inline-flex';
-  }
-  if (form.classList) form.classList.toggle('form-locked', formLocked);
+  const missingPin = hasSelected && !member.hasPin && member.id !== S.user?.id;
+  const pinInput = form.elements.actorPin;
+  pinInput.disabled = !hasSelected || !needsPin || missingPin;
+  pinInput.required = needsPin && !missingPin;
+  pinInput.placeholder = missingPin ? t('Not set') : (hasSelected && !needsPin ? t('No PIN required') : '••••');
   const reqEl = form.querySelector ? form.querySelector('.op-pin-req') : null;
   if (reqEl) reqEl.style.display = (!hasSelected || needsPin) ? 'inline' : 'none';
   const hintEl = form.querySelector ? form.querySelector('.op-lock-hint') : null;
   if (hintEl) {
-    if (hintEl.classList) {
-      hintEl.classList.toggle('verified', isVerified);
-      hintEl.classList.toggle('err', missingEmployeePin);
+    if (missingPin) {
+      hintEl.style.display = 'block';
+      hintEl.classList?.add('err');
+      hintEl.textContent = t('No PIN set for this employee. Set it in Settings → Team members.');
+    } else {
+      hintEl.style.display = 'none';
+      hintEl.classList?.remove('err');
     }
-    hintEl.style.display = 'block';
-    hintEl.textContent = !hasSelected
-      ? t('Select an employee and enter their PIN to unlock.')
-      : missingEmployeePin
-        ? t('No PIN set for this employee. Set it in Settings → Team members.')
-        : isVerified
-          ? t('Verified: {name}', { name: member.name })
-          : t('Enter PIN and click Verify to unlock form fields.');
   }
-  if (isVerified && form.id === 'purchase-form') updateCalc();
-  if (isVerified && (form.id === 'add-inst-form' || form.id === 'pay-inst-form')) syncSingleInstallmentForm(form);
 }
-async function verifyOperator(form) {
-  if (!form || !form.elements || !form.elements.actedBy || !form.elements.actorPin) return;
-  const actedBy = form.elements.actedBy.value;
-  const actorPin = form.elements.actorPin.value.trim();
-  const hintEl = form.querySelector ? form.querySelector('.op-lock-hint') : null;
-  const verifyBtn = form.querySelector ? form.querySelector('.op-verify-btn') : null;
-  if (!actedBy) return;
-  if (verifyBtn) verifyBtn.disabled = true;
-  try {
-    await api('team/verify-pin', 'POST', { actedBy, actorPin });
-    form.dataset.verifiedActor = String(actedBy);
-    syncOperatorPin(form);
-  } catch (err) {
-    form.dataset.verifiedActor = '';
-    syncOperatorPin(form);
-    if (hintEl) {
-      if (hintEl.classList) { hintEl.classList.remove('verified'); hintEl.classList.add('err'); }
-      hintEl.textContent = err.message;
-    }
-    if (form.elements.actorPin && !form.elements.actorPin.disabled) {
-      form.elements.actorPin.focus();
-      form.elements.actorPin.select();
-    }
+function closeOperatorPopup() {
+  if (opModalHost) {
+    opModalHost.innerHTML = '';
+    opModalHost.classList?.remove('open');
   }
+  S.opPopoverOpen = false;
+  const pop = document.querySelector('#op-popover');
+  if (pop) pop.remove();
+  opPopupCallback = null;
+  opPopupCancel = null;
+}
+function openOperatorPopup({ title = '', forcePrompt = false, onVerified = null, onCancel = null } = {}) {
+  if (!forcePrompt && S.operator) {
+    if (onVerified) onVerified(S.operator);
+    return;
+  }
+  opPopupCallback = onVerified;
+  opPopupCancel = onCancel;
+  if (dialog.open && opModalHost) {
+    opModalHost.innerHTML = '<div class="op-modal-scrim"><div class="op-popup-card">' +
+      operatorPopupFormHtml({ id: 'modal-op-form', title: title || t('Verify Handled By to continue'), showClear: false }) +
+      '</div></div>';
+    opModalHost.classList?.add('open');
+    const form = opModalHost.querySelector ? opModalHost.querySelector('#modal-op-form') : null;
+    syncPopupPinInput(form);
+    if (form?.elements?.actedBy?.value && form.elements.actorPin && !form.elements.actorPin.disabled) form.elements.actorPin.focus();
+    else if (form?.elements?.actedBy?.focus) form.elements.actedBy.focus();
+    return;
+  }
+  S.opPopoverOpen = true;
+  render();
+  const form = document.querySelector('#topbar-op-form');
+  syncPopupPinInput(form);
+  if (form?.elements?.actedBy?.value && form.elements.actorPin && !form.elements.actorPin.disabled) form.elements.actorPin.focus();
+  else if (form?.elements?.actedBy?.focus) form.elements.actedBy.focus();
+}
+function syncPurchaseLock(form) {
+  if (!form || !form.elements) return;
+  const opLocked = !S.operator;
+  for (const el of Array.from(form.elements)) {
+    if (el.getAttribute && ['close', 'modal-op-login'].includes(el.getAttribute('data-action'))) { el.disabled = false; continue; }
+    el.disabled = opLocked;
+  }
+  form.classList?.toggle('form-locked', opLocked);
+  const badgeBtn = form.querySelector ? form.querySelector('.purchase-op-pill') : null;
+  if (badgeBtn) {
+    badgeBtn.disabled = false;
+    badgeBtn.classList?.toggle('verified', Boolean(S.operator));
+    badgeBtn.innerHTML = S.operator
+      ? '<span class="op-dot" aria-hidden="true"></span><span>' + esc(S.operator.name) + '</span>'
+      : icon('users') + '<span>' + esc(t('Handled by (Login)')) + '</span>';
+  }
+  const banner = form.querySelector ? form.querySelector('.op-unlock-banner') : null;
+  if (banner) banner.style.display = opLocked ? 'flex' : 'none';
+  if (!opLocked) updateCalc();
 }
 function installmentCardHtml(idx, data = {}) {
   const rawStatus = String(data.status ?? '').trim().toUpperCase();
@@ -881,7 +909,7 @@ function installmentCardHtml(idx, data = {}) {
 }
 function syncInstallmentsUI(form) {
   if (!form || !form.querySelectorAll) return { totalInstGross: 0, totalInstNet: 0, instCC: 0, paidNet: 0, paidGross: 0, paidCC: 0, dueNet: 0, count: 0 };
-  const opLocked = Boolean(form.elements.actedBy && (form.classList ? form.classList.contains('form-locked') : !Number(form.elements.actedBy.value)));
+  const opLocked = !S.operator && Boolean(form.id === 'purchase-form');
   const ccOnGpv = Boolean(form.elements.ccOnGpv?.checked);
   const cards = [...form.querySelectorAll('[data-inst-card]')];
   const emptyEl = form.querySelector ? form.querySelector('#inst-empty') : null;
@@ -1013,18 +1041,31 @@ function purchaseForm(p) {
       '<p id="inst-farmer-hint" class="inst-farmer-hint small" style="display:none">' + esc(t('Fill all required Farmer details and Purchase details before creating installments.')) + '</p>' +
       '<p id="inst-empty" class="small muted" style="margin:6px 0 0">' + esc(t('No installments added yet. Click + Create Installment to record Paid or Due payments.')) + '</p>' +
       '<div id="installments-list" class="inst-list"></div></div>' : editInstSummary) +
-    '</div><div class="purchase-side">' + operatorFields('purchase') + '<div class="billing-head"><h3>' + esc(t('Purchase billing')) + '</h3></div><div id="live-calc" class="calc"></div>' +
+    '</div><div class="purchase-side">' +
+      '<div class="billing-head" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><h3>' + esc(t('Purchase billing')) + '</h3>' +
+        '<button type="button" class="op-trigger-btn purchase-op-pill' + (S.operator ? ' verified' : '') + '" data-action="modal-op-login">' +
+          (S.operator ? '<span class="op-dot" aria-hidden="true"></span><span>' + esc(S.operator.name) + '</span>' : icon('users') + '<span>' + esc(t('Handled by (Login)')) + '</span>') +
+        '</button></div>' +
+      '<button type="button" class="op-unlock-banner" data-action="modal-op-login" style="display:' + (S.operator ? 'none' : 'flex') + '"><span>' + esc(t('Verify Handled By & PIN to unlock')) + '</span><span>→</span></button>' +
+      '<div id="live-calc" class="calc"></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
     '<button type="submit" class="primary">' + esc(t(p ? 'Save changes' : 'Save purchase')) + '</button></div></div></div></form>', true, 'purchase-modal');
   updateCalc();
-  syncOperatorPin(document.querySelector('#purchase-form'));
+  syncPurchaseLock(document.querySelector('#purchase-form'));
+  if (!S.operator && dialog.open) {
+    openOperatorPopup({
+      title: t('Handled by & PIN'),
+      forcePrompt: true,
+      onVerified: () => syncPurchaseLock(document.querySelector('#purchase-form'))
+    });
+  }
 }
 function formValues(form) { return Object.fromEntries(new FormData(form)); }
 function updateCalc() {
   const f = document.querySelector('#purchase-form'); if (!f) return;
   const mfEnabled = f.elements.feesApplicable.checked;
   const ccOnGpv = Boolean(f.elements.ccOnGpv?.checked);
-  const opLocked = Boolean(f.elements.actedBy && (f.classList ? f.classList.contains('form-locked') : !Number(f.elements.actedBy.value)));
+  const opLocked = !S.operator;
   const mfField = document.querySelector('#mf-field');
   if (mfField) mfField.style.display = mfEnabled ? 'inline-flex' : 'none';
   if (f.elements.marketFeeRate) f.elements.marketFeeRate.disabled = opLocked || !mfEnabled;
@@ -1088,7 +1129,6 @@ function syncSingleInstallmentForm(form) {
   if (!form || !form.elements) return;
   const p = S.purchases.find(x => x.id === Number(form.dataset?.id));
   if (!p) return;
-  const opLocked = Boolean(form.elements.actedBy && (form.classList ? form.classList.contains('form-locked') : !Number(form.elements.actedBy.value)));
   const statusEl = form.elements.status;
   const rawStatus = statusEl ? String(statusEl.value || '').trim().toUpperCase() : 'PAID';
   const isPaid = rawStatus === 'PAID', isDue = rawStatus === 'DUE';
@@ -1099,7 +1139,6 @@ function syncSingleInstallmentForm(form) {
       const sv = b.getAttribute('data-single-status');
       b.classList?.toggle('active-paid', sv === 'PAID' && isPaid);
       b.classList?.toggle('active-due', sv === 'DUE' && isDue);
-      b.disabled = opLocked;
     });
   }
   const ccBox = form.elements.ccApplicable;
@@ -1110,8 +1149,8 @@ function syncSingleInstallmentForm(form) {
       ccBox.checked = false; ccBox.disabled = true; ccPctEl.disabled = true;
       if (ccNote) ccNote.textContent = t('Disabled (CC on GPV)');
     } else {
-      ccBox.disabled = opLocked;
-      ccPctEl.disabled = opLocked || !ccBox.checked;
+      ccBox.disabled = false;
+      ccPctEl.disabled = !ccBox.checked;
       if (ccNote) ccNote.textContent = '';
     }
   }
@@ -1119,7 +1158,22 @@ function syncSingleInstallmentForm(form) {
   if (preview) {
     const amt = Math.round((+form.elements.amount?.value || 0) * 100);
     const ccAmt = (!p.ccOnGpv && ccBox?.checked) ? Math.round(amt * Number(ccPctEl?.value || 0) / 100) : 0;
-    preview.textContent = amt > 0 ? t('CC') + ': ' + money(ccAmt) + ' · ' + t('Net') + ': ' + money(amt - ccAmt) : '';
+    const netAmt = amt - ccAmt;
+    const instId = Number(form.dataset?.instId || 0);
+    const insts = Array.isArray(p.installments) ? p.installments : [];
+    const otherInsts = instId ? insts.filter(x => x.id !== instId) : insts;
+    const standalone = (p.payments || []).filter(x => !x.installmentId);
+    const mf = Number(p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0)));
+    const totalCc = p.ccOnGpv
+      ? Number(p.cash || 0)
+      : (otherInsts.reduce((s, x) => s + Number(x.ccAmount || 0), 0) + standalone.reduce((s, x) => s + Number(x.ccAmount || 0), 0) + ccAmt);
+    const projectedNet = Number(p.gross || 0) - mf - totalCc;
+    const otherNet = otherInsts.reduce((s, x) => s + Number(x.netAmount || 0), 0) + standalone.reduce((s, x) => s + Number(x.amount || 0), 0);
+    const unallocated = projectedNet - (otherNet + netAmt);
+    preview.innerHTML = amt > 0
+      ? esc(t('CC') + ': ' + money(ccAmt) + ' · ' + t('Net') + ': ' + money(netAmt) + ' · ' + t(unallocated < 0 ? 'Exceeds Net payable' : 'Unallocated') + ': ') +
+        '<b style="color:' + (unallocated < 0 ? 'var(--red)' : unallocated > 0 ? '#80571c' : '#2f5c2c') + '">' + money(Math.abs(unallocated)) + '</b>'
+      : '';
   }
 }
 function singleInstallmentFields(p, opts = {}) {
@@ -1160,42 +1214,84 @@ function singleInstallmentFields(p, opts = {}) {
     '<div class="field full"><label>' + esc(t('Notes (optional)')) + '</label><input type="text" name="notes" value="' + esc(opts.notes || '') + '" maxlength="500"></div>' +
     '</div><div class="inst-single-preview small muted" style="margin-top:8px"></div>';
 }
+function purchaseUnallocatedPaise(p) {
+  const insts = Array.isArray(p.installments) ? p.installments : [];
+  const standalone = (p.payments || []).filter(x => !x.installmentId);
+  const allocated = insts.reduce((s, i) => s + Number(i.netAmount || 0), 0) + standalone.reduce((s, x) => s + Number(x.amount || 0), 0);
+  return Math.max(0, Number(p.net || 0) - allocated);
+}
 function paymentForm(p, activeInstAction = null) {
   const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
   const insts = Array.isArray(p.installments) ? p.installments : [];
   const existingCommits = (Array.isArray(p.commitments) && p.commitments.length) ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
-  const instCardsHtml = insts.length
-    ? '<div class="inst-list">' + insts.map(i => {
-      const done = i.status === 'PAID';
-      const late = !done && Date.parse(i.scheduledAt) < Date.now();
-      const actionBox = (activeInstAction?.type === 'pay' && activeInstAction.instId === i.id)
-        ? '<form id="pay-inst-form" class="inst-inline-form" data-id="' + p.id + '" data-inst-id="' + i.id + '">' +
-            '<h4>' + esc(t('Mark Installment #{n} as Paid', { n: i.seq })) + '</h4>' +
-            operatorFields('payinst') +
-            singleInstallmentFields(p, { payOnly: true, amount: (i.amount / 100).toFixed(2), method: i.method, ccApplicable: i.ccApplicable, ccPercent: i.ccPercent, scheduledAt: new Date(), notes: i.notes }) +
-            formEnd(t('Confirm payment'))
-        : (activeInstAction?.type === 'delete' && activeInstAction.instId === i.id)
-          ? '<form id="delete-inst-form" class="inst-inline-form" data-id="' + p.id + '" data-inst-id="' + i.id + '">' +
-              '<h4>' + esc(t('Delete Installment #{n}', { n: i.seq })) + '</h4>' +
-              operatorFields('delinst') +
-              '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
-              '<button type="submit" class="danger">' + esc(t('Delete')) + '</button></div></form>'
-          : '';
-      return '<div class="inst-card ' + (done ? 'inst-paid' : late ? 'inst-overdue' : 'inst-due') + '">' +
-        '<div class="inst-card-head"><div class="inst-card-title"><span class="inst-title">' + esc(t('Installment #{n}', { n: i.seq })) + '</span>' +
-        '<span class="badge ' + (done ? '' : late ? 'overdue' : 'partial') + '">' + esc(t(done ? 'PAID' : late ? 'Overdue' : 'DUE')) + '</span>' +
-        '<span class="small muted">' + esc(t(i.method)) + '</span></div>' +
-        '<div class="inst-card-right">' + (!done ? '<button type="button" class="primary" style="min-height:30px;padding:4px 10px;font-size:12px" data-action="open-pay-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Mark as Paid')) + '</button>' +
-          '<button type="button" class="ghost" style="min-height:30px;padding:4px 10px;font-size:12px" data-action="open-del-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Delete')) + '</button>' : '') +
-        '</div></div>' +
-        '<div class="detail-grid inst-summary-grid">' +
-          '<div><small>' + esc(t('Amount')) + '</small><b>' + money(i.amount) + '</b></div>' +
-          '<div><small>' + esc(t('CC')) + '</small><b>' + (i.ccApplicable ? '− ' + money(i.ccAmount) + ' (' + count(i.ccPercent) + '%)' : esc(t('No CC'))) + '</b></div>' +
-          '<div><small>' + esc(t('Net amount')) + '</small><b>' + money(i.netAmount) + '</b></div>' +
-          '<div><small>' + esc(t(done ? 'Paid On' : 'Due Date')) + '</small><b>' + esc(formatDateTime24(i.scheduledAt)) + '</b></div>' +
-        '</div>' + (i.notes ? '<div class="small muted" style="margin-top:4px">' + esc(i.notes) + '</div>' : '') + actionBox + '</div>';
-    }).join('') + '</div>'
+  const unallocated = purchaseUnallocatedPaise(p);
+  const instTableHtml = insts.length
+    ? '<div class="table-wrap"><table class="responsive-table inst-table"><thead><tr>' +
+        '<th>#</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Method')) + '</th><th>' + esc(t('Amount')) + '</th>' +
+        '<th>' + esc(t('CC')) + '</th><th>' + esc(t('Net amount')) + '</th><th>' + esc(t('Date & Time')) + '</th><th>' + esc(t('Actions')) + '</th>' +
+      '</tr></thead><tbody>' +
+      insts.map(i => {
+        const done = i.status === 'PAID';
+        const late = !done && Date.parse(i.scheduledAt) < Date.now();
+        const rowCls = done ? 'inst-row-paid' : late ? 'inst-row-overdue' : '';
+        return '<tr class="' + rowCls + '">' +
+          '<td class="cell-main rt-primary">#' + i.seq + '</td>' +
+          '<td data-label="' + esc(t('Status')) + '"><span class="badge ' + (done ? '' : late ? 'overdue' : 'partial') + '">' + esc(t(done ? 'PAID' : late ? 'Overdue' : 'DUE')) + '</span></td>' +
+          '<td data-label="' + esc(t('Method')) + '">' + esc(t(i.method)) + '</td>' +
+          '<td class="cell-main" data-label="' + esc(t('Amount')) + '">' + money(i.amount) + '</td>' +
+          '<td data-label="' + esc(t('CC')) + '">' + (i.ccApplicable ? '−' + money(i.ccAmount) + ' (' + count(i.ccPercent) + '%)' : esc(t('No CC'))) + '</td>' +
+          '<td class="cell-main" data-label="' + esc(t('Net amount')) + '">' + money(i.netAmount) + '</td>' +
+          '<td data-label="' + esc(t(done ? 'Paid On Date & Time' : 'Due Date & Time')) + '">' + esc(formatDateTime24(i.scheduledAt)) + '</td>' +
+          '<td class="rt-action"><div class="row-actions">' +
+            '<button type="button" class="secondary" data-action="open-edit-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Edit')) + '</button>' +
+            (!done ? '<button type="button" class="primary" data-action="open-pay-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Mark as Paid')) + '</button>' +
+              '<button type="button" class="ghost" data-action="open-del-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Delete')) + '</button>' : '') +
+          '</div></td>' +
+        '</tr>';
+      }).join('') + '</tbody></table></div>'
     : '<p class="muted small">' + esc(t('No installments recorded yet.')) + '</p>';
+  let actionPanelHtml = '';
+  const actorBadge = S.modalActor ? '<span class="op-verified-badge"><span class="op-dot"></span>' + esc(S.modalActor.name) + '</span>' : '';
+  if (activeInstAction?.type === 'add') {
+    actionPanelHtml = '<div class="inst-action-panel"><form id="add-inst-form" data-id="' + p.id + '">' +
+      '<div class="inst-action-head"><h4>' + esc(t('Add Installment')) + '</h4>' + actorBadge + '</div>' +
+      singleInstallmentFields(p, { status: '', method: '', ccApplicable: false }) +
+      '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
+      '<button type="submit" class="primary">' + esc(t('Save installment')) + '</button></div></form></div>';
+  } else if (activeInstAction?.type === 'edit') {
+    const target = insts.find(x => x.id === activeInstAction.instId);
+    if (target) {
+      actionPanelHtml = '<div class="inst-action-panel"><form id="edit-inst-form" data-id="' + p.id + '" data-inst-id="' + target.id + '">' +
+        '<div class="inst-action-head"><h4>' + esc(t('Edit Installment #{n}', { n: target.seq })) + '</h4>' + actorBadge + '</div>' +
+        singleInstallmentFields(p, { amount: (target.amount / 100).toFixed(2), method: target.method, status: target.status, ccApplicable: target.ccApplicable, ccPercent: target.ccPercent, scheduledAt: target.scheduledAt, notes: target.notes }) +
+        '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
+        '<button type="submit" class="primary">' + esc(t('Save changes')) + '</button></div></form></div>';
+    }
+  } else if (activeInstAction?.type === 'pay') {
+    const target = insts.find(x => x.id === activeInstAction.instId);
+    if (target) {
+      actionPanelHtml = '<div class="inst-action-panel"><form id="pay-inst-form" data-id="' + p.id + '" data-inst-id="' + target.id + '">' +
+        '<div class="inst-action-head"><h4>' + esc(t('Mark Installment #{n} as Paid', { n: target.seq })) + '</h4>' + actorBadge + '</div>' +
+        singleInstallmentFields(p, { payOnly: true, amount: (target.amount / 100).toFixed(2), method: target.method, ccApplicable: target.ccApplicable, ccPercent: target.ccPercent, scheduledAt: new Date(), notes: target.notes }) +
+        '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
+        '<button type="submit" class="primary">' + esc(t('Confirm payment')) + '</button></div></form></div>';
+    }
+  } else if (activeInstAction?.type === 'delete') {
+    const target = insts.find(x => x.id === activeInstAction.instId);
+    if (target) {
+      actionPanelHtml = '<div class="inst-action-panel"><form id="delete-inst-form" data-id="' + p.id + '" data-inst-id="' + target.id + '">' +
+        '<div class="inst-action-head"><h4>' + esc(t('Delete Installment #{n}', { n: target.seq })) + '</h4>' + actorBadge + '</div>' +
+        '<p class="muted small">' + esc(money(target.amount) + ' · ' + t(target.method) + ' · ' + formatDateTime24(target.scheduledAt)) + '</p>' +
+        '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
+        '<button type="submit" class="danger">' + esc(t('Delete')) + '</button></div></form></div>';
+    }
+  } else if (activeInstAction?.type === 'commit') {
+    actionPanelHtml = '<div class="inst-action-panel"><form id="commit-form" data-id="' + p.id + '">' +
+      '<div class="inst-action-head"><h4>' + esc(t('Payment commitment')) + '</h4>' + actorBadge + '</div>' +
+      '<div class="form-grid" style="margin-top:8px">' + commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div>' +
+      '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
+      '<button type="submit" class="primary">' + esc(t('Save commitment')) + '</button></div></form></div>';
+  }
   const ccModeLabel = p.ccOnGpv ? t('CC') + ' (GPV ' + count(p.cashPercent ?? 1) + '%)' : t('CC') + ' (' + t('Installments') + ')';
   modal(t('Update payment'),
     '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + '</p>' +
@@ -1206,33 +1302,35 @@ function paymentForm(p, activeInstAction = null) {
       '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
       '<div class="calc-row"><span>' + esc(t('Total paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
       '<div class="calc-row"><span>' + esc(t('Outstanding due')) + '</span><b>' + money(p.due) + '</b></div>' +
+      '<div class="calc-row ' + (unallocated > 0 ? 'calc-info' : 'calc-muted') + '"><span>' + esc(t('Unallocated')) + '</span><b>' + money(unallocated) + '</b></div>' +
     '</div>' +
-    '<div class="form-section"><h3>' + esc(t('Installments')) + ' (' + insts.length + ')</h3>' + instCardsHtml + '</div>' +
-    (p.due > 0 ? '<form id="add-inst-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Add Installment')) + '</h3>' +
-      operatorFields('addinst') + singleInstallmentFields(p, { status: '', method: '' }) + '</div>' + formEnd(t('Save installment')) : '') +
-    (!insts.length ? '<form id="commit-form" data-id="' + p.id + '"><div class="form-section"><h3>' + esc(t('Payment commitment')) + '</h3>' + operatorFields('commit') + '<div class="form-grid" style="margin-top:10px">' +
-      commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div></div>' + formEnd(t('Save commitment')) : '') +
+    '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + ' (' + insts.length + ')</h3>' +
+      '<div class="head-actions">' +
+      (!insts.length ? '<button type="button" class="ghost inst-add-btn" data-action="open-commit" data-id="' + p.id + '">' + esc(t('Payment commitment')) + '</button>' : '') +
+      ((p.due > 0 || unallocated > 0) ? '<button type="button" class="primary inst-add-btn" data-action="open-add-inst" data-id="' + p.id + '">' + icon('plus') + esc(t('Add Installment')) + '</button>' : '') +
+      '</div></div>' + instTableHtml + actionPanelHtml + '</div>' +
     '<div class="form-section"><h3>' + esc(t('Payment history')) + '</h3>' + (p.payments.length ? p.payments.map(x =>
       '<div class="history-item"><b>' + money(x.amount) + '</b> · ' + esc(t(x.method)) +
       (x.ccAmount > 0 ? ' <span class="small muted">(' + esc(t('Gross')) + ': ' + money(x.grossAmount) + ', ' + esc(t('CC')) + ': −' + money(x.ccAmount) + ')</span>' : '') +
       '<div class="muted small">' + esc(formatDateTime24(x.paid_at)) + ' · ' + esc(x.userName) + (x.notes ? ' · ' + esc(x.notes) : '') + '</div></div>').join('') :
       '<p class="muted small">' + esc(t('No payments recorded.')) + '</p>') + '</div>', true);
-  if (!insts.length) renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
-  syncOperatorPin(document.querySelector('#add-inst-form'));
-  syncOperatorPin(document.querySelector('#pay-inst-form'));
-  syncOperatorPin(document.querySelector('#delete-inst-form'));
-  syncOperatorPin(document.querySelector('#commit-form'));
+  if (activeInstAction?.type === 'commit') renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
+  const activeForm = document.querySelector('#add-inst-form') || document.querySelector('#edit-inst-form') || document.querySelector('#pay-inst-form');
+  if (activeForm) syncSingleInstallmentForm(activeForm);
 }
 const fieldNames = {
   farmer: 'Farmer name', location: 'Farmer location', phone: 'Phone', notes: 'Remarks', price: 'Price per quintal', bags: 'Bags', bagWeight: 'Weight per bag',
   extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', extraFeeBag: 'Additional fee bag', feeBags: 'Fee-counted bags', marketFee: 'Total market fees', ccOnGpv: 'CC on GPV', cashApplicable: 'CC applicable',
-  cashPercent: 'CC %', purchaseAt: 'Purchase date'
+  cashPercent: 'CC %', purchaseAt: 'Purchase date',
+  instAmount: 'Installment amount', instMethod: 'Payment method', instStatus: 'Payment status',
+  instScheduledAt: 'Date & Time', instCcApplicable: 'CC', instCcPercent: 'CC %', instCcAmount: 'CC amount', instNetAmount: 'Net amount', instNotes: 'Notes'
 };
 function changeValue(key, v) {
   if (v === null || v === undefined || v === '') return '—';
   if (key === 'purchaseAt' || key === 'dueAt') return timeText(v);
+  if (key === 'instScheduledAt') return formatDateTime24(v);
   if (['price', 'marketFeeRate'].includes(key)) return money(Number(v) * 100);
-  if (key === 'marketFee') return money(Number(v));
+  if (['marketFee', 'instAmount', 'instCcAmount', 'instNetAmount'].includes(key)) return money(Number(v));
   if (typeof v === 'boolean') return t(v ? 'Yes' : 'No');
   return String(v);
 }
@@ -1759,12 +1857,34 @@ document.addEventListener('click', async e => {
     }
     return;
   }
+  if (S.opPopoverOpen && !e.target.closest?.('.op-trigger-wrap')) {
+    closeOperatorPopup();
+  }
   const el = e.target.closest('[data-action]'); if (!el) return;
   const a = el.dataset.action, id = Number(el.dataset.id), p = S.purchases.find(x => x.id === id);
   try {
     switch (a) {
       case 'menu': S.menu = !S.menu; render(); break;
-      case 'close': dialog.close(); break;
+      case 'close': closeOperatorPopup(); dialog.close(); break;
+      case 'toggle-op-popover':
+        if (S.opPopoverOpen) closeOperatorPopup();
+        else openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true });
+        break;
+      case 'modal-op-login':
+        openOperatorPopup({
+          title: t('Handled by & PIN'),
+          forcePrompt: true,
+          onVerified: () => syncPurchaseLock(document.querySelector('#purchase-form'))
+        });
+        break;
+      case 'close-op-popup': {
+        const cancelCb = opPopupCancel;
+        closeOperatorPopup();
+        if (cancelCb) cancelCb();
+        break;
+      }
+      case 'clear-operator':
+        S.operator = null; S.modalActor = null; closeOperatorPopup(); render(); break;
       case 'period': S.period = el.dataset.value; render(); break;
       case 'new': purchaseForm(); break;
       case 'edit': if (p) purchaseForm(p); break;
@@ -1781,7 +1901,7 @@ document.addEventListener('click', async e => {
           }
           const nextIdx = list.querySelectorAll('[data-inst-card]').length + 1;
           const wrap = document.createElement('div');
-          wrap.innerHTML = installmentCardHtml(nextIdx, { status: '', method: '', ccApplicable: !pf.elements.ccOnGpv?.checked, ccPercent: pf.elements.cashPercent?.value || 1 });
+          wrap.innerHTML = installmentCardHtml(nextIdx, { status: '', method: '', ccApplicable: false, ccPercent: pf.elements.cashPercent?.value || 1 });
           list.appendChild(wrap.firstElementChild);
           updateCalc();
         }
@@ -1792,8 +1912,23 @@ document.addEventListener('click', async e => {
         if (card) { card.remove(); updateCalc(); }
         break;
       }
-      case 'open-pay-inst': if (p) paymentForm(p, { type: 'pay', instId: Number(el.dataset.instId) }); break;
-      case 'open-del-inst': if (p) paymentForm(p, { type: 'delete', instId: Number(el.dataset.instId) }); break;
+      case 'open-add-inst': if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; paymentForm(p, { type: 'add' }); } }); break;
+      case 'open-edit-inst': {
+        const instId = Number(el.dataset.instId);
+        if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; paymentForm(p, { type: 'edit', instId }); } });
+        break;
+      }
+      case 'open-pay-inst': {
+        const instId = Number(el.dataset.instId);
+        if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; paymentForm(p, { type: 'pay', instId }); } });
+        break;
+      }
+      case 'open-del-inst': {
+        const instId = Number(el.dataset.instId);
+        if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; paymentForm(p, { type: 'delete', instId }); } });
+        break;
+      }
+      case 'open-commit': if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; paymentForm(p, { type: 'commit' }); } }); break;
       case 'cancel-inst-action': if (p) paymentForm(p); break;
       case 'receipt': if (p) receiptForm(p); break;
       case 'print-receipt': window.print(); break;
@@ -1878,12 +2013,12 @@ document.addEventListener('click', async e => {
       case 'lock-settings': S.settingsUnlocked = false; S.pinResetMode = false; render(); toast(t('Settings locked.')); break;
       case 'pin-forgot': S.pinResetMode = true; render(); break;
       case 'pin-back': S.pinResetMode = false; render(); break;
-      case 'verify-operator': await verifyOperator(el.closest('form')); break;
+      case 'verify-operator': break;
       case 'plan': planForm(); break;
       case 'auth': S.auth = el.dataset.value; render(); break;
       case 'logout':
         await api('logout', 'POST'); S.user = null; S.company = null; S.purchases = []; S.sales = []; S.auth = 'login'; S.menu = false;
-        S.settingsUnlocked = false; S.pinResetMode = false; S.settingsTab = 'Company';
+        S.settingsUnlocked = false; S.pinResetMode = false; S.settingsTab = 'Company'; S.operator = null; S.opPopoverOpen = false; S.modalActor = null;
         render(); break;
     }
   } catch (err) { toast(err.message); }
@@ -1903,7 +2038,7 @@ document.addEventListener('input', e => {
     if (picker && ymd) picker.value = ymd;
   }
   if (e.target.closest('#purchase-form')) updateCalc();
-  if (e.target.closest('#add-inst-form') || e.target.closest('#pay-inst-form')) syncSingleInstallmentForm(e.target.closest('form'));
+  if (e.target.closest('#add-inst-form') || e.target.closest('#edit-inst-form') || e.target.closest('#pay-inst-form')) syncSingleInstallmentForm(e.target.closest('form'));
   if (e.target.closest('#sale-form')) updateSaleCalc();
   if (e.target.id === 'search') { S.query = e.target.value; resultsOnly(); }
 });
@@ -1950,11 +2085,11 @@ document.addEventListener('change', e => {
     S.from = e.target.value + '-01'; S.to = y + '-' + String(m).padStart(2, '0') + '-' + String(new Date(y, m, 0).getDate()).padStart(2, '0'); render();
   }
   if (filterMap[id]) { S[filterMap[id]] = e.target.value; resultsOnly(); }
-  if (e.target.name === 'actedBy' && e.target.form) {
-    e.target.form.dataset.verifiedActor = '';
+  if (e.target.name === 'actedBy' && (e.target.form?.id === 'topbar-op-form' || e.target.form?.id === 'modal-op-form')) {
     if (e.target.form.elements.actorPin) e.target.form.elements.actorPin.value = '';
-    syncOperatorPin(e.target.form);
+    syncPopupPinInput(e.target.form);
     if (e.target.form.elements.actorPin && !e.target.form.elements.actorPin.disabled) e.target.form.elements.actorPin.focus();
+    return;
   }
   if (e.target.matches?.('.inst-date-picker')) {
     const dmyInput = e.target.parentElement?.querySelector('.inst-date, [name="dateDmy"]');
@@ -1967,7 +2102,7 @@ document.addEventListener('change', e => {
   if (e.target.matches?.('.inst-cc')) {
     e.target.dataset.userCc = e.target.checked ? '1' : '0';
   }
-  if (e.target.closest('#add-inst-form') || e.target.closest('#pay-inst-form')) syncSingleInstallmentForm(e.target.closest('form'));
+  if (e.target.closest('#add-inst-form') || e.target.closest('#edit-inst-form') || e.target.closest('#pay-inst-form')) syncSingleInstallmentForm(e.target.closest('form'));
   if (e.target.closest('#purchase-form')) updateCalc();
 });
 document.addEventListener('submit', async e => {
@@ -2001,8 +2136,40 @@ document.addEventListener('submit', async e => {
         S.user = r.user; S.page = r.user.role === 'admin' ? 'Admin console' : 'Overview'; resetFilters();
         await refresh(); render(); break;
       }
+      case 'topbar-op-form':
+      case 'modal-op-form': {
+        const actedBy = Number(v.actedBy);
+        const actorPin = String(f.elements.actorPin?.value || '').trim();
+        const res = await api('team/verify-pin', 'POST', { actedBy, actorPin });
+        const verified = { id: res.actor.id, name: res.actor.name, pin: actorPin };
+        S.operator = verified;
+        const cb = opPopupCallback;
+        closeOperatorPopup();
+        if (!dialog.open) render();
+        else {
+          const btnWrap = document.querySelector('.op-trigger-btn');
+          if (btnWrap) {
+            btnWrap.classList?.add('verified');
+            const nameEl = btnWrap.querySelector?.('.op-name');
+            if (nameEl) nameEl.textContent = verified.name;
+          }
+        }
+        toast(t('Verified: {name}', { name: verified.name }));
+        if (cb) cb(verified);
+        break;
+      }
       case 'purchase-form': {
+        if (!S.operator) {
+          openOperatorPopup({
+            title: t('Handled by & PIN'),
+            forcePrompt: true,
+            onVerified: () => syncPurchaseLock(document.querySelector('#purchase-form'))
+          });
+          break;
+        }
         const id = f.dataset.id;
+        v.actedBy = S.operator.id;
+        v.actorPin = S.operator.pin;
         v.feesApplicable = f.elements.feesApplicable.checked;
         v.ccOnGpv = Boolean(f.elements.ccOnGpv?.checked);
         v.cashApplicable = v.ccOnGpv;
@@ -2029,12 +2196,14 @@ document.addEventListener('submit', async e => {
         dialog.close(); await refresh(); render(); toast(t(id ? 'Purchase updated.' : 'Purchase saved.')); break;
       }
       case 'add-inst-form': {
+        const actor = S.modalActor || S.operator;
+        if (!actor) { openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: a => { S.modalActor = a; } }); break; }
         if (!v.method) throw Error(t('Select Payment Method.'));
         const st = String(v.status || '').trim().toUpperCase();
         if (st !== 'PAID' && st !== 'DUE') throw Error(t('Select Payment Status (PAID or DUE).'));
         const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, st === 'PAID' ? t('Paid On Date & Time') : t('Due Date & Time'));
         const payload = {
-          actedBy: v.actedBy, actorPin: v.actorPin,
+          actedBy: actor.id, actorPin: actor.pin,
           amount: v.amount, method: v.method, status: st, scheduledAt,
           ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
           ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''
@@ -2045,10 +2214,31 @@ document.addEventListener('submit', async e => {
         if (updated) paymentForm(updated); else dialog.close();
         render(); toast(t('Installment saved.')); break;
       }
-      case 'pay-inst-form': {
-        const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, t('Paid On'));
+      case 'edit-inst-form': {
+        const actor = S.modalActor || S.operator;
+        if (!actor) { openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: a => { S.modalActor = a; } }); break; }
+        if (!v.method) throw Error(t('Select Payment Method.'));
+        const st = String(v.status || '').trim().toUpperCase();
+        if (st !== 'PAID' && st !== 'DUE') throw Error(t('Select Payment Status (PAID or DUE).'));
+        const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, st === 'PAID' ? t('Paid On Date & Time') : t('Due Date & Time'));
         const payload = {
-          actedBy: v.actedBy, actorPin: v.actorPin,
+          actedBy: actor.id, actorPin: actor.pin,
+          amount: v.amount, method: v.method, status: st, scheduledAt,
+          ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
+          ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''
+        };
+        await api('purchases/' + f.dataset.id + '/installments/' + f.dataset.instId, 'PATCH', payload);
+        await refresh();
+        const updated = S.purchases.find(x => x.id === Number(f.dataset.id));
+        if (updated) paymentForm(updated); else dialog.close();
+        render(); toast(t('Installment updated.')); break;
+      }
+      case 'pay-inst-form': {
+        const actor = S.modalActor || S.operator;
+        if (!actor) { openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: a => { S.modalActor = a; } }); break; }
+        const scheduledAt = parseDMYTimeToIso(v.dateDmy, v.timeHm, t('Paid On Date & Time'));
+        const payload = {
+          actedBy: actor.id, actorPin: actor.pin,
           amount: v.amount, method: v.method, scheduledAt,
           ccApplicable: Boolean(f.elements.ccApplicable?.checked && !f.elements.ccApplicable.disabled),
           ccPercent: f.elements.ccPercent?.value ?? 1, notes: v.notes || ''
@@ -2060,7 +2250,9 @@ document.addEventListener('submit', async e => {
         render(); toast(t('Payment recorded.')); break;
       }
       case 'delete-inst-form': {
-        await api('purchases/' + f.dataset.id + '/installments/' + f.dataset.instId, 'DELETE', { actedBy: v.actedBy, actorPin: v.actorPin });
+        const actor = S.modalActor || S.operator;
+        if (!actor) { openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: a => { S.modalActor = a; } }); break; }
+        await api('purchases/' + f.dataset.id + '/installments/' + f.dataset.instId, 'DELETE', { actedBy: actor.id, actorPin: actor.pin });
         await refresh();
         const updated = S.purchases.find(x => x.id === Number(f.dataset.id));
         if (updated) paymentForm(updated); else dialog.close();
@@ -2069,9 +2261,12 @@ document.addEventListener('submit', async e => {
       case 'payment-form':
         v.paidAt = iso(v.paidAt); f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;
         await api('purchases/' + f.dataset.id + '/payments', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Payment recorded.')); break;
-      case 'commit-form':
-        await api('purchases/' + f.dataset.id + '/commitment', 'PATCH', { commitments: readCommitmentsFromForm(f), actedBy: v.actedBy, actorPin: v.actorPin });
+      case 'commit-form': {
+        const actor = S.modalActor || S.operator;
+        if (!actor) { openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: a => { S.modalActor = a; } }); break; }
+        await api('purchases/' + f.dataset.id + '/commitment', 'PATCH', { commitments: readCommitmentsFromForm(f), actedBy: actor.id, actorPin: actor.pin });
         dialog.close(); await refresh(); render(); toast(t('Payment commitment updated.')); break;
+      }
       case 'sale-form': {
         const id = f.dataset.id;
         const original = S.sales.find(s => s.id === Number(id));

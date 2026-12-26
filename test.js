@@ -307,6 +307,40 @@ test('Company purchase, payments, edits and isolation', async () => {
     const pAfterReAdd = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === pInst.id);
     assert.equal(pAfterReAdd.installments.length, 3);
     assert.equal(pAfterReAdd.due, 30000000);
+    // Edit individual installments via PATCH: reject wrong PIN (401) and exceeding GPV (400)
+    const editedInst3Id = pAfterReAdd.installments[2].id;
+    assert.equal((await call('purchases/' + pInst.id + '/installments/' + editedInst3Id, 'PATCH', {
+      amount: 200000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '9999'
+    }, a3.cookie, '10.0.0.4')).status, 401);
+    assert.equal((await call('purchases/' + pInst.id + '/installments/' + editedInst3Id, 'PATCH', {
+      amount: 300001, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '4321'
+    }, a3.cookie, '10.0.0.4')).status, 400);
+    // Edit DUE installment #3: ₹3,00,000 -> ₹2,00,000 (leaves ₹1,00,000 unallocated from Net Payable)
+    assert.equal((await call('purchases/' + pInst.id + '/installments/' + editedInst3Id, 'PATCH', {
+      amount: 200000, method: 'Bank Transfer', status: 'DUE', scheduledAt: afterCoolingIso, ccApplicable: false, actorPin: '4321'
+    }, a3.cookie, '10.0.0.4')).status, 200);
+    const pAfterEditDue = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === pInst.id);
+    assert.equal(pAfterEditDue.installments[2].amount, 20000000);
+    assert.equal(pAfterEditDue.due, 30000000);
+    const allocatedAfterEdit = pAfterEditDue.installments.reduce((sum, x) => sum + Number(x.netAmount || 0), 0);
+    assert.equal(pAfterEditDue.net - allocatedAfterEdit, 10000000);
+    const instAudit1 = (await call('purchases/' + pInst.id + '/audit', 'GET', null, a3.cookie)).data.audit;
+    assert.ok(instAudit1.some(a => a.action === 'Edited installment #3' && a.changes.some(c => c.field === 'instAmount' && c.old === 30000000 && c.new === 20000000)));
+    // Edit PAID installment #2: change amount, method, and disable CC -> linked payment stays in sync
+    assert.equal((await call('purchases/' + pInst.id + '/installments/' + inst2Id, 'PATCH', {
+      amount: 80000, method: 'Bank Transfer', status: 'PAID', scheduledAt: tomorrowIso, ccApplicable: false, actorPin: '4321'
+    }, a3.cookie, '10.0.0.4')).status, 200);
+    const pAfterEditPaid = (await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === pInst.id);
+    const updatedInst2 = pAfterEditPaid.installments.find(x => x.id === inst2Id);
+    const linkedPay2 = pAfterEditPaid.payments.find(x => x.id === updatedInst2.paymentId);
+    assert.ok(linkedPay2);
+    assert.equal(linkedPay2.amount, 8000000);
+    assert.equal(linkedPay2.method, 'Bank Transfer');
+    assert.equal(linkedPay2.ccApplicable, false);
+    assert.equal(pAfterEditPaid.paid, 17900000); // 99,000 + 80,000
+    assert.equal(pAfterEditPaid.cash, 100000); // only inst #1 has CC now
+    const instAudit2 = (await call('purchases/' + pInst.id + '/audit', 'GET', null, a3.cookie)).data.audit;
+    assert.ok(instAudit2.some(a => a.action === 'Edited installment #2' && a.changes.some(c => c.field === 'instAmount' && c.old === 10000000 && c.new === 8000000) && a.changes.some(c => c.field === 'instMethod' && c.old === 'UPI' && c.new === 'Bank Transfer')));
 
     // Scenario B: CC on GPV priority (prevents duplicate CC even if payload sets installment ccApplicable: true)
     const gpvRes = await call('purchases', 'POST', {
@@ -439,8 +473,9 @@ test('Workspace screens render with sample records', () => {
     vm.runInContext('purchaseForm(); paymentForm(S.purchases[0]); detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]); notificationsModal(); adminEmailModal();',context);
     assert.ok(!elements['#modal-content'].innerHTML.includes('undefined'),lang+':modals');
   }
-  vm.runInContext('S.lang=setLang("en"); purchaseForm();',context);
+  vm.runInContext('S.lang=setLang("en"); purchaseForm(); S.opPopoverOpen=false;',context);
   const pfHtml=elements['#modal-content'].innerHTML;
+  assert.ok(!pfHtml.includes('class="operator-box"'));
   assert.ok(pfHtml.includes('CC on GPV'));
   assert.ok(pfHtml.includes('Create Installment'));
   assert.ok(pfHtml.includes('Deductions'));
@@ -464,22 +499,32 @@ test('Workspace screens render with sample records', () => {
   assert.ok(!pfHtml.includes('Cooling period'));
   const idx = name => pfHtml.indexOf('name="' + name + '"');
   assert.ok(idx('variety') > 0 && idx('variety') < idx('purchaseAt') && idx('purchaseAt') < idx('bagWeight') && idx('bagWeight') < idx('price') && idx('price') < idx('bags') && idx('bags') < idx('extraKg'), 'Purchase details field order');
-  const instHtml=vm.runInContext('installmentCardHtml(1,{status:"",method:""});',context);
+  const instHtml=vm.runInContext('installmentCardHtml(1,{status:"",method:"",ccApplicable:false});',context);
+  assert.ok(!instHtml.includes('checked'), 'New installment CC checkbox must be unticked by default');
   assert.ok(instHtml.includes('Date &amp; Time'));
   assert.ok(instHtml.includes('dt-combined'));
   assert.ok(instHtml.includes('Select status'));
   assert.ok(!instHtml.includes('active-paid'));
   assert.ok(!instHtml.includes('active-due'));
+  const cardHtml=vm.runInContext('card(S.purchases[0]);',context);
+  assert.ok(cardHtml.includes('Net payable'), 'Purchase register card must display Net payable under GPV');
   vm.runInContext('S.settingsUnlocked=true; S.page="Settings"; S.settingsTab="Company"; render();',context);
   assert.ok(elements['#app'].innerHTML.includes("Extra KG&#39;s Limit for BAG"));
   assert.ok(elements['#app'].innerHTML.includes('Extra KG Threshold'));
   vm.runInContext('paymentForm(S.purchases[0]);',context);
-  assert.ok(elements['#modal-content'].innerHTML.includes('gpv-row'));
-  assert.ok(elements['#modal-content'].innerHTML.includes('Gross Purchase Value (GPV)'));
-  assert.ok(elements['#modal-content'].innerHTML.includes('Net payable'));
-  assert.ok(elements['#modal-content'].innerHTML.includes('inst-summary-grid'));
+  const payHtml=elements['#modal-content'].innerHTML;
+  assert.ok(!payHtml.includes('class="operator-box"'));
+  assert.ok(payHtml.includes('gpv-row'));
+  assert.ok(payHtml.includes('Gross Purchase Value (GPV)'));
+  assert.ok(payHtml.includes('Net payable'));
+  assert.ok(payHtml.includes('Unallocated'));
+  assert.ok(payHtml.includes('inst-table'));
+  assert.ok(payHtml.includes('open-edit-inst'));
+  assert.ok(payHtml.includes('open-add-inst'));
+  assert.ok(!payHtml.includes('inst-summary-grid'), 'Installments should render in single-row table, not separate cards');
   // Mobile responsive markup & CSS assertions
   vm.runInContext('S.page="Overview"; render();',context);
+  assert.ok(elements['#app'].innerHTML.includes('op-trigger-btn'), 'Topbar must render Handled By & PIN button');
   assert.ok(elements['#app'].innerHTML.includes('class="mobile-nav"'));
   assert.ok(elements['#app'].innerHTML.includes('crumb-prefix'));
   assert.ok(elements['#app'].innerHTML.includes('class="responsive-table"'));

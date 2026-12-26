@@ -1215,6 +1215,95 @@ async function api(req, res, url) {
       });
       return json(res, 200, { ok: true });
     }
+    if (sub === 'installments' && instParam && !instAct && method === 'PATCH') {
+      const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
+      let changes = [];
+      await transaction(async () => {
+        const inst = await db.get('SELECT * FROM purchase_installments WHERE id=? AND purchase_id=?', [instParam, id]);
+        if (!inst) fail(404, 'Installment not found.');
+        const current = await getPurchase(id, c.id);
+        const d = JSON.parse(current.details);
+        const ccOnGpv = Boolean(d.ccOnGpv ?? (d.cashApplicable ?? (Number(d.cash || 0) > 0)));
+        const norm = normalizeInstallment({
+          amount: b.amount !== undefined ? b.amount : Number(inst.amount) / 100,
+          method: b.method !== undefined ? b.method : inst.method,
+          status: b.status !== undefined ? b.status : inst.status,
+          scheduledAt: b.scheduledAt !== undefined ? b.scheduledAt : inst.scheduled_at,
+          ccApplicable: b.ccApplicable !== undefined ? b.ccApplicable === true : Boolean(inst.cc_applicable),
+          ccPercent: b.ccPercent !== undefined ? b.ccPercent : Number(inst.cc_percent),
+          notes: b.notes !== undefined ? b.notes : inst.notes
+        }, Number(inst.seq), { ccOnGpv, defaultCcPercent: d.cashPercent ?? 1 });
+        const otherInsts = await db.all('SELECT * FROM purchase_installments WHERE purchase_id=? AND id<>?', [id, instParam]);
+        const standalone = await db.all('SELECT * FROM payments WHERE purchase_id=? AND installment_id IS NULL', [id]);
+        const otherGross = otherInsts.reduce((s, x) => s + Number(x.amount || 0), 0) +
+          standalone.reduce((s, x) => s + Number(x.gross_amount || x.amount || 0), 0);
+        if (otherGross + norm.amount > Number(d.gross || 0)) fail(400, 'Total of all installments cannot exceed Gross Purchase Value (GPV).');
+        const totalCC = ccOnGpv
+          ? Math.round(Number(d.gross || 0) * Number(d.cashPercent ?? 1) / 100)
+          : (otherInsts.reduce((s, x) => s + Number(x.cc_amount || 0), 0) + standalone.reduce((s, x) => s + Number(x.cc_amount || 0), 0) + norm.ccAmount);
+        const mf = Number(d.marketFee ?? ((d.daduvai || 0) + (d.labour || 0)));
+        const projectedNet = Number(d.gross || 0) - mf - totalCC;
+        const otherNet = otherInsts.reduce((s, x) => s + Number(x.net_amount || 0), 0) +
+          standalone.reduce((s, x) => s + Number(x.amount || 0), 0);
+        if (otherNet + norm.netAmount > projectedNet) fail(400, 'Total installments exceed the Net payable amount.');
+        const payNotes = norm.notes || ('Installment #' + norm.seq + (norm.ccApplicable ? ' · CC ' + norm.ccPercent + '%' : ''));
+        const oldPaymentId = inst.payment_id || null;
+        let paymentId = oldPaymentId;
+        let deleteOldPaymentId = null;
+        if (norm.status === 'PAID') {
+          if (oldPaymentId) {
+            await db.run(
+              `UPDATE payments SET user_id=?, amount=?, paid_at=?, method=?, notes=?, gross_amount=?, cc_applicable=?, cc_percent=?, cc_amount=? WHERE id=?`,
+              [actor.id, norm.netAmount, norm.scheduledAt, norm.method, payNotes, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, oldPaymentId]
+            );
+          } else {
+            const reqKey = 'inst-edit-' + instParam + '-' + Date.now();
+            paymentId = await db.insert(
+              `INSERT INTO payments(purchase_id,user_id,amount,paid_at,method,notes,request_key,gross_amount,cc_applicable,cc_percent,cc_amount,installment_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+              [id, actor.id, norm.netAmount, norm.scheduledAt, norm.method, payNotes, reqKey, norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, instParam]
+            );
+          }
+        } else {
+          if (oldPaymentId) deleteOldPaymentId = oldPaymentId;
+          paymentId = null;
+        }
+        await db.run(
+          `UPDATE purchase_installments SET amount=?, cc_applicable=?, cc_percent=?, cc_amount=?, net_amount=?, method=?, status=?, scheduled_at=?, notes=?, payment_id=?, updated_at=? WHERE id=?`,
+          [norm.amount, norm.ccApplicable ? 1 : 0, norm.ccPercent, norm.ccAmount, norm.netAmount, norm.method, norm.status, norm.scheduledAt, norm.notes, paymentId, now(), instParam]
+        );
+        if (deleteOldPaymentId) {
+          await db.run('DELETE FROM payments WHERE id=?', [deleteOldPaymentId]);
+        }
+        await recalcPurchaseTotals(id);
+        const diffs = [
+          ['instAmount', Number(inst.amount || 0), norm.amount],
+          ['instMethod', inst.method, norm.method],
+          ['instStatus', inst.status, norm.status],
+          ['instScheduledAt', inst.scheduled_at, norm.scheduledAt],
+          ['instCcApplicable', Boolean(inst.cc_applicable), norm.ccApplicable],
+          ['instCcPercent', Number(inst.cc_percent || 0), norm.ccPercent],
+          ['instCcAmount', Number(inst.cc_amount || 0), norm.ccAmount],
+          ['instNetAmount', Number(inst.net_amount || 0), norm.netAmount],
+          ['instNotes', inst.notes || '', norm.notes]
+        ];
+        changes = diffs.filter(([, a, bVal]) => a !== bVal).map(([field, oldVal, newVal]) => ({ field, old: oldVal, new: newVal }));
+        if (changes.length) {
+          await audit(id, actor.id, 'Edited installment #' + inst.seq, changes);
+          await notify(c.id, 'payment', 'Installment updated', d.farmer + ' · Installment #' + inst.seq + ' updated by ' + actor.name, 'purchase', id);
+        }
+      });
+      if (changes.length) {
+        const fullAfter = await serializePurchase(await getPurchase(id, c.id));
+        await dispatchEmail({
+          companyId: c.id, eventType: 'purchase_updated',
+          recipients: await purchaseRecipients(c.id, fullAfter.farmerEmail, actor.id),
+          build: (viewUrl, sender) => mailer.purchaseUpdatedEmail(fullAfter, changes, actor.name, c.name, viewUrl, sender)
+        });
+      }
+      return json(res, 200, { ok: true });
+    }
     if (sub === 'installments' && instParam && !instAct && method === 'DELETE') {
       const b = await readBody(req);
       const actor = await resolveActor(req, c.id, u, b);
