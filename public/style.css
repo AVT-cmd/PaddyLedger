@@ -4,7 +4,7 @@ html,body{overflow-x:clip}
 body{margin:0;background:var(--bg);color:var(--ink);font-family:Inter, "Segoe UI", Arial, sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
 button,input,select,textarea{font:inherit}
 button{cursor:pointer}
-button:disabled{opacity:.55;cursor:wait}
+button:disabled{opacity:.55;cursor:default}
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #89a951;outline-offset:2px}
 button{border:0}
 svg{display:block}
