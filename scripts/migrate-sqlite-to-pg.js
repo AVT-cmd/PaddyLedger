@@ -29,6 +29,8 @@ const TABLES_IN_ORDER = [
   { name: 'audit', pk: 'id' },
   { name: 'subscription_requests', pk: 'id' },
   { name: 'subscription_payments', pk: 'id' },
+  { name: 'manual_subscription_payments', pk: 'id' },
+  { name: 'subscription_payment_audit', pk: 'id' },
   { name: 'sales', pk: 'id' },
   { name: 'sale_payments', pk: 'id' },
   { name: 'sale_requests', pk: null },

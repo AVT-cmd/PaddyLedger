@@ -230,12 +230,49 @@ const PG_DDL = [
     count INTEGER NOT NULL,
     reset_at BIGINT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS manual_subscription_payments (
+    id SERIAL PRIMARY KEY,
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    submitted_by INTEGER NOT NULL REFERENCES users(id),
+    plan TEXT NOT NULL DEFAULT 'Monthly',
+    subscription_fee BIGINT NOT NULL DEFAULT 150000,
+    maintenance_fee BIGINT NOT NULL DEFAULT 50000,
+    amount BIGINT NOT NULL DEFAULT 200000,
+    payment_mode TEXT NOT NULL,
+    utr_number TEXT NOT NULL,
+    paid_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    receipt_name TEXT NOT NULL DEFAULT '',
+    receipt_mime TEXT NOT NULL DEFAULT '',
+    receipt_data TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Pending',
+    admin_note TEXT NOT NULL DEFAULT '',
+    reviewed_by INTEGER REFERENCES users(id),
+    reviewed_at TEXT,
+    invoice_number TEXT NOT NULL DEFAULT '',
+    period_start TEXT,
+    period_end TEXT,
+    request_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS subscription_payment_audit (
+    id SERIAL PRIMARY KEY,
+    payment_id INTEGER NOT NULL REFERENCES manual_subscription_payments(id),
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    actor_id INTEGER NOT NULL REFERENCES users(id),
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details TEXT NOT NULL,
+    at TEXT NOT NULL
+  )`,
   `ALTER TABLE purchase_installments ADD COLUMN IF NOT EXISTS request_key TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 3`,
   `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS next_retry_at TEXT`,
   `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS idempotency_key TEXT NOT NULL DEFAULT ''`,
-  `INSERT INTO plans(name, price, months) VALUES ('Monthly', 0, 1), ('Yearly', 0, 12) ON CONFLICT (name) DO NOTHING`,
+  `INSERT INTO plans(name, price, months) VALUES ('Monthly', 200000, 1), ('Yearly', 0, 12) ON CONFLICT (name) DO NOTHING`,
+  `UPDATE plans SET price=200000 WHERE name='Monthly' AND price=0`,
   `CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id)`,
   `CREATE INDEX IF NOT EXISTS purchases_company_id ON purchases(company_id, id DESC)`,
   `CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id)`,
@@ -254,7 +291,13 @@ const PG_DDL = [
   `CREATE INDEX IF NOT EXISTS email_logs_company ON email_logs(company_id, id DESC)`,
   `CREATE INDEX IF NOT EXISTS email_logs_retry ON email_logs(status, next_retry_at)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS email_logs_idemp ON email_logs(idempotency_key) WHERE idempotency_key <> ''`,
-  `CREATE INDEX IF NOT EXISTS password_resets_email ON password_resets(email, used)`
+  `CREATE INDEX IF NOT EXISTS password_resets_email ON password_resets(email, used)`,
+  `CREATE INDEX IF NOT EXISTS msp_company ON manual_subscription_payments(company_id, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS msp_status ON manual_subscription_payments(status, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS msp_utr ON manual_subscription_payments(utr_number)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS msp_reqkey ON manual_subscription_payments(company_id, request_key) WHERE request_key <> ''`,
+  `CREATE INDEX IF NOT EXISTS spa_payment ON subscription_payment_audit(payment_id, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS spa_company ON subscription_payment_audit(company_id, id DESC)`
 ];
 
 const SQLITE_DDL = `
@@ -386,7 +429,44 @@ const SQLITE_DDL = `
     count INTEGER NOT NULL,
     reset_at INTEGER NOT NULL
   );
-  INSERT INTO plans(name, price, months) VALUES ('Monthly', 0, 1), ('Yearly', 0, 12) ON CONFLICT(name) DO NOTHING;
+  CREATE TABLE IF NOT EXISTS manual_subscription_payments (
+    id INTEGER PRIMARY KEY,
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    submitted_by INTEGER NOT NULL REFERENCES users(id),
+    plan TEXT NOT NULL DEFAULT 'Monthly',
+    subscription_fee INTEGER NOT NULL DEFAULT 150000,
+    maintenance_fee INTEGER NOT NULL DEFAULT 50000,
+    amount INTEGER NOT NULL DEFAULT 200000,
+    payment_mode TEXT NOT NULL,
+    utr_number TEXT NOT NULL,
+    paid_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    receipt_name TEXT NOT NULL DEFAULT '',
+    receipt_mime TEXT NOT NULL DEFAULT '',
+    receipt_data TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Pending',
+    admin_note TEXT NOT NULL DEFAULT '',
+    reviewed_by INTEGER REFERENCES users(id),
+    reviewed_at TEXT,
+    invoice_number TEXT NOT NULL DEFAULT '',
+    period_start TEXT,
+    period_end TEXT,
+    request_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS subscription_payment_audit (
+    id INTEGER PRIMARY KEY,
+    payment_id INTEGER NOT NULL REFERENCES manual_subscription_payments(id),
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    actor_id INTEGER NOT NULL REFERENCES users(id),
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details TEXT NOT NULL,
+    at TEXT NOT NULL
+  );
+  INSERT INTO plans(name, price, months) VALUES ('Monthly', 200000, 1), ('Yearly', 0, 12) ON CONFLICT(name) DO NOTHING;
+  UPDATE plans SET price=200000 WHERE name='Monthly' AND price=0;
   CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id);
   CREATE INDEX IF NOT EXISTS purchases_company_id ON purchases(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id);
@@ -403,6 +483,12 @@ const SQLITE_DDL = `
   CREATE INDEX IF NOT EXISTS notifications_company ON notifications(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS email_logs_company ON email_logs(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS password_resets_email ON password_resets(email, used);
+  CREATE INDEX IF NOT EXISTS msp_company ON manual_subscription_payments(company_id, id DESC);
+  CREATE INDEX IF NOT EXISTS msp_status ON manual_subscription_payments(status, id DESC);
+  CREATE INDEX IF NOT EXISTS msp_utr ON manual_subscription_payments(utr_number);
+  CREATE UNIQUE INDEX IF NOT EXISTS msp_reqkey ON manual_subscription_payments(company_id, request_key) WHERE request_key <> '';
+  CREATE INDEX IF NOT EXISTS spa_payment ON subscription_payment_audit(payment_id, id DESC);
+  CREATE INDEX IF NOT EXISTS spa_company ON subscription_payment_audit(company_id, id DESC);
 `;
 
 const SQLITE_MIGRATION_INDEXES = `

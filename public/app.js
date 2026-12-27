@@ -85,6 +85,8 @@ const isAdminPortal = typeof location !== 'undefined' && location.pathname.start
 let opPopupCallback = null, opPopupCancel = null;
 const S = {
   user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
+  bankDetails: null, subscriptionPricing: { plan: 'Monthly', subscriptionFee: 150000, maintenanceFee: 50000, totalAmount: 200000, durationDays: 30 },
+  manualPayments: [], subscriptionAudit: [], adminPayFilter: 'All',
   settingsTab: 'Company', settingsUnlocked: false, pinResetMode: false,
   operator: null, opPopoverOpen: false, modalActor: null,
   query: '', status: 'All statuses', farmer: '', employee: '', variety: '', location: '', from: '', to: '', auth: 'login', recoverStep: 'request', recoverEmail: '', hasAdmin: true, menu: false, admin: null
@@ -131,7 +133,15 @@ async function api(url, method = 'GET', body) {
 async function refresh() {
   if (S.user?.role === 'admin') { S.admin = await api('admin'); return; }
   const d = await api('data');
-  Object.assign(S, { user: d.user, company: d.company, purchases: d.purchases, sales: d.sales || [], team: d.team, plans: d.plans, requests: d.requests, notifications: d.notifications || [], emails: d.emails || [] });
+  Object.assign(S, {
+    user: d.user, company: d.company, purchases: d.purchases, sales: d.sales || [],
+    team: d.team, plans: d.plans, requests: d.requests,
+    notifications: d.notifications || [], emails: d.emails || [],
+    bankDetails: d.bankDetails || S.bankDetails,
+    subscriptionPricing: d.subscriptionPricing || S.subscriptionPricing,
+    manualPayments: d.manualPayments || [],
+    subscriptionAudit: d.subscriptionAudit || []
+  });
 }
 function liveReminders() {
   const out = [];
@@ -1525,16 +1535,104 @@ function settingsTeamPanel() {
         '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
       '</td></tr>').join('') + '</tbody></table></div></section>';
 }
+function subPayBadge(status) {
+  const s = status || 'Pending';
+  const cls = s === 'Approved' ? 'approved' : s === 'Rejected' ? 'rejected' : 'pending';
+  return '<span class="badge ' + cls + '">' + esc(t(s)) + '</span>';
+}
+function bankDetailsCardHtml(bank, editable = false) {
+  const b = bank || {};
+  const rows = [
+    ['Account Holder Name', b.accountHolder || '—'],
+    ['Account Number', b.accountNumber || '—'],
+    ['IFSC Code', b.ifsc || '—'],
+    ['Bank Name', b.bankName || '—'],
+    ['Branch', b.branch || '—'],
+    ['UPI ID', b.upiId || '—']
+  ];
+  return '<div class="bank-card">' +
+    '<div class="bank-card-head"><div><div class="eyebrow">' + esc(t('Direct bank transfer / UPI')) + '</div><h3>' + esc(t('Company bank details')) + '</h3></div>' +
+    (editable ? btn(t('Edit bank details'), 'admin-bank-details', 'edit', 'secondary') : '') + '</div>' +
+    '<div class="bank-grid">' + rows.map(([lbl, val]) =>
+      '<div class="bank-item"><div><div class="small muted">' + esc(t(lbl)) + '</div><div class="bank-val">' + esc(val) + '</div></div>' +
+      '<button type="button" class="copy-mini" data-action="copy-text" data-value="' + esc(val) + '">' + esc(t('Copy')) + '</button></div>'
+    ).join('') + '</div></div>';
+}
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(Error(t('Could not read the selected file.')));
+    reader.readAsDataURL(file);
+  });
+}
 function settingsSubscriptionPanel() {
-  return '<section class="panel form-panel"><div class="eyebrow">' + esc(t('Current plan')) + '</div><h2>' + esc(S.company.plan) + '</h2>' +
-    '<p class="muted">' + esc(t('Access until {date}', { date: dateText(S.company.expires) })) + '</p><div class="form-section"><h3>' + esc(t('Available plans')) + '</h3>' +
-    S.plans.map(p => '<div class="balance-box" style="margin:8px 0"><div><b>' + esc(p.name) + '</b><div class="small muted">' +
-      esc(t('{months} month(s) · {price}', { months: p.months, price: p.price ? money(p.price) : t('Price set by administrator') })) + '</div></div>' +
-      btn(t('Request plan'), 'request-plan', '', 'secondary', 'data-value="' + esc(p.name) + '"') + '</div>').join('') +
-    '<p class="small muted">' + esc(t('Plan requests are reviewed by the platform administrator. Payments are recorded manually.')) + '</p></div>' +
-    '<div class="form-section"><h3>' + esc(t('Request history')) + '</h3>' + ((S.requests || []).map(r => '<div class="history-item"><b>' + esc(r.plan) +
-      '</b> · ' + esc(t(r.resolved ? 'Resolved' : 'Pending')) + '<div class="muted small">' + esc(timeText(r.created_at)) + '</div></div>').join('') ||
-      '<p class="muted small">' + esc(t('No requests yet.')) + '</p>') + '</div></section>';
+  const pr = S.subscriptionPricing || { subscriptionFee: 150000, maintenanceFee: 50000, totalAmount: 200000, durationDays: 30 };
+  const expMs = Date.parse(S.company.expires);
+  const daysLeft = Number.isFinite(expMs) ? Math.ceil((expMs - Date.now()) / 86400000) : 0;
+  const subStatus = daysLeft < 0 ? 'Expired' : daysLeft <= 7 ? 'Expiring soon' : 'Active';
+  const payments = S.manualPayments || [];
+  const latest = payments[0] || null;
+  const pendingPay = payments.find(p => p.status === 'Pending');
+  const modes = ['UPI', 'NEFT', 'IMPS', 'RTGS', 'Bank Transfer'];
+  const historyRows = payments.map(p =>
+    '<tr>' +
+      '<td class="rt-primary"><div class="cell-main">' + esc(formatDateTime24(p.paidAt)) + '</div><div class="cell-sub">' + esc(p.invoiceNumber || ('#' + p.id)) + '</div></td>' +
+      '<td data-label="' + esc(t('Amount (₹)')) + '"><div class="cell-main">' + money(p.amount) + '</div><div class="cell-sub">' + money(p.subscriptionFee) + ' + ' + money(p.maintenanceFee) + '</div></td>' +
+      '<td data-label="' + esc(t('Mode & UTR')) + '"><div>' + esc(p.paymentMode) + '</div><div class="cell-sub">' + esc(p.utrNumber) + '</div></td>' +
+      '<td data-label="' + esc(t('Status')) + '">' + subPayBadge(p.status) + (p.adminNote ? '<div class="cell-sub">' + esc(p.adminNote) + '</div>' : '') + '</td>' +
+      '<td data-label="' + esc(t('Validity')) + '">' + (p.periodEnd ? esc(dateText(p.periodStart)) + ' – ' + esc(dateText(p.periodEnd)) : '—') + '</td>' +
+      '<td class="rt-action">' +
+        (p.hasReceipt ? '<a class="link-btn" href="/api/subscription/payments/' + p.id + '/receipt" target="_blank" rel="noopener">' + esc(t('View receipt')) + '</a>' : '') +
+        (p.status === 'Approved' ? (p.hasReceipt ? ' · ' : '') + '<a class="link-btn" href="/api/subscription/payments/' + p.id + '/invoice?download=1" target="_blank" rel="noopener">' + esc(t('Download invoice')) + '</a>' : '') +
+      '</td>' +
+    '</tr>'
+  ).join('') || '<tr><td colspan="6" class="muted">' + esc(t('No manual payments submitted yet.')) + '</td></tr>';
+  const auditHtml = (S.subscriptionAudit || []).map(a =>
+    '<div class="history-item"><b>' + esc(t(a.action)) + '</b> · ' + esc(a.actor_name) +
+    (a.details?.utrNumber ? ' · <span class="small muted">UTR: ' + esc(a.details.utrNumber) + '</span>' : '') +
+    (a.details?.invoiceNumber ? ' · <span class="small muted">' + esc(a.details.invoiceNumber) + '</span>' : '') +
+    '<div class="muted small">' + esc(timeText(a.at)) + (a.details?.adminNote ? ' · ' + esc(a.details.adminNote) : '') + '</div></div>'
+  ).join('') || '<p class="muted small">' + esc(t('No payment activity recorded yet.')) + '</p>';
+  return '<div class="sub-stack">' +
+    '<section class="panel form-panel">' +
+      '<div class="sub-status-head"><div><div class="eyebrow">' + esc(t('Current plan')) + '</div>' +
+      '<h2>' + esc(S.company.plan) + ' ' + companyStatusBadge(subStatus) + (pendingPay ? ' ' + subPayBadge('Pending') : '') + '</h2>' +
+      '<p class="muted">' + esc(t('Access until {date}', { date: dateText(S.company.expires) })) + ' · ' +
+      (daysLeft >= 0 ? esc(t('{n} day(s) remaining', { n: daysLeft })) : esc(t('Expired {n} day(s) ago', { n: Math.abs(daysLeft) }))) +
+      (latest ? ' · ' + esc(t('Latest payment')) + ': ' + esc(t(latest.status)) : '') + '</p></div></div>' +
+      '<div class="fee-breakdown">' +
+        '<div class="calc-row"><span>' + esc(t('Monthly subscription fee')) + '</span><strong>' + money(pr.subscriptionFee) + '</strong></div>' +
+        '<div class="calc-row"><span>' + esc(t('Maintenance charges')) + '</span><strong>' + money(pr.maintenanceFee) + '</strong></div>' +
+        '<div class="calc-row total"><span>' + esc(t('Total payable (30 days)')) + '</span><strong>' + money(pr.totalAmount) + '</strong></div>' +
+      '</div>' +
+    '</section>' +
+    bankDetailsCardHtml(S.bankDetails, false) +
+    '<section class="panel form-panel">' +
+      '<h3>' + esc(t('Submit manual payment proof')) + '</h3>' +
+      '<p class="small muted" style="margin-top:4px">' + esc(t('Transfer ₹2,000.00 to the company account above, then upload your screenshot or PDF receipt with the UTR / Transaction ID. Your subscription activates or renews for 30 days only after Admin verifies the actual bank transaction.')) + '</p>' +
+      '<form id="manual-sub-pay-form" style="margin-top:14px">' +
+        '<div class="form-grid">' +
+          '<label class="field"><span>' + esc(t('Payment mode')) + '<span class="req">*</span></span><select id="f-paymentMode" name="paymentMode" required>' +
+            modes.map(m => '<option value="' + esc(m) + '">' + esc(t(m)) + '</option>').join('') + '</select></label>' +
+          field(t('UTR / Transaction ID'), 'utrNumber', '', 'text', 'required minlength="6" maxlength="64" placeholder="e.g. 436123456789"') +
+          field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local', 'required') +
+          '<label class="field"><span>' + esc(t('Upload payment receipt (PNG/JPG/WebP/PDF, max 2 MB)')) + '<span class="req">*</span></span>' +
+            '<input id="sub-receipt-file" name="receiptFile" type="file" accept="image/png,image/jpeg,image/webp,application/pdf" required>' +
+            '<div id="sub-receipt-preview" class="small muted" style="margin-top:4px"></div></label>' +
+        '</div>' +
+        field(t('Remarks (optional)'), 'notes', '', 'text', 'maxlength="300" placeholder="Sender name or bank reference"') +
+        '<div class="form-error" role="alert"></div>' +
+        '<div class="form-actions"><button type="submit" class="primary">' + esc(t('Submit payment for verification')) + ' (' + money(pr.totalAmount) + ')</button></div>' +
+      '</form>' +
+    '</section>' +
+    '<section class="panel"><div class="panel-head"><h2>' + esc(t('Subscription payment history')) + '</h2></div>' +
+      '<div class="table-wrap"><table class="responsive-table"><thead><tr>' +
+        '<th>' + esc(t('Payment date & time')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Mode & UTR')) + '</th>' +
+        '<th>' + esc(t('Status')) + '</th><th>' + esc(t('Validity')) + '</th><th>' + esc(t('Actions')) + '</th>' +
+      '</tr></thead><tbody>' + historyRows + '</tbody></table></div></section>' +
+    '<section class="panel form-panel"><h3>' + esc(t('Verification audit log')) + '</h3>' + auditHtml + '</section>' +
+  '</div>';
 }
 function settingsPage() {
   if (S.user?.role !== 'owner') {
@@ -1627,10 +1725,14 @@ function adminPage() {
     totalUsers: 0, totalPurchases: 0, totalQuintals: 0, totalGross: 0, totalDue: 0, totalOverdue: 0
   };
   const pendingReqs = (a.requests || []).filter(r => !r.resolved);
+  const pendingManual = (a.manualPayments || []).filter(p => p.status === 'Pending');
   const urgentCos = (a.companies || []).filter(c => c.status === 'Expired' || c.status === 'Expiring soon');
-  const attentionHtml = (pendingReqs.map(r =>
+  const attentionHtml = (pendingManual.map(p =>
+    '<div class="attention-item urgent"><div><div class="cell-main">' + esc(p.companyName) + ' · ' + money(p.amount) + '</div><div class="small muted">' + esc(t('Pending payment verification')) + ' · ' + esc(p.paymentMode) + ' · UTR: ' + esc(p.utrNumber) + '</div></div>' +
+    btn(t('Review & verify'), 'admin-review-payment', 'shield', 'primary', 'data-id="' + p.id + '"') + '</div>').join('') +
+    pendingReqs.map(r =>
     '<div class="attention-item"><div><div class="cell-main">' + esc(r.companyName) + '</div><div class="small muted">' + esc(t('Pending plan request')) + ' · ' + esc(r.plan) + '</div></div>' +
-    btn(t('Approve'), 'admin-company', 'card', 'primary', 'data-id="' + r.company_id + '"') + '</div>').join('') +
+    btn(t('Approve'), 'admin-company', 'card', 'secondary', 'data-id="' + r.company_id + '"') + '</div>').join('') +
     urgentCos.map(c =>
       '<div class="attention-item ' + (c.status === 'Expired' ? 'urgent' : '') + '"><div><div class="cell-main">' + esc(c.name) + '</div><div class="small muted">' +
       esc(t(c.status === 'Expired' ? 'Subscription expired' : 'Subscription expiring soon')) + ' · ' + esc(dateText(c.expires)) + '</div></div>' +
@@ -1641,7 +1743,7 @@ function adminPage() {
     stat(t('Companies'), count(st.totalCompanies), t('{active} active · {expiring} expiring · {expired} expired', { active: st.activeCompanies, expiring: st.expiringSoon, expired: st.expiredCompanies }), 'users', 'green') +
     stat(t('Platform volume'), compact(st.totalGross), t('{qtl} qtl · {n} purchases', { qtl: count(st.totalQuintals), n: st.totalPurchases }), 'grain', 'blue') +
     stat(t('Total dues'), compact(st.totalDue), t('{n} overdue', { n: st.totalOverdue }), 'wallet', 'rose') +
-    stat(t('Recorded revenue'), compact(a.revenue), t('{n} pending requests', { n: pendingReqs.length }), 'coins', 'gold') + '</div>' +
+    stat(t('Recorded revenue'), compact(a.revenue), t('{n} pending verifications', { n: pendingManual.length }), 'coins', 'gold') + '</div>' +
     '<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>' + esc(t('Needs attention')) + '</h2></div><div class="panel-body">' +
     (attentionHtml ? '<div class="attention-grid">' + attentionHtml + '</div>' : empty(t('No urgent items'), t('All accounts and requests are in good standing.'))) +
     '</div></section>' +
@@ -1658,19 +1760,127 @@ function adminTradersPage() {
     btn(t('Clear'), 'clear-filters', '', 'ghost') + '</div>' +
     '<section class="panel" id="admin-traders-results">' + adminTradersTable(filteredAdminCompanies()) + '</section>';
 }
+function adminBankDetailsModal() {
+  const b = S.admin?.bankDetails || {};
+  modal(t('Edit company bank details'),
+    '<form id="admin-bank-form"><div class="form-grid">' +
+      field(t('Account Holder Name'), 'accountHolder', b.accountHolder || '', 'text', 'required maxlength="160"') +
+      field(t('Account Number'), 'accountNumber', b.accountNumber || '', 'text', 'required maxlength="60"') +
+      field(t('IFSC Code'), 'ifsc', b.ifsc || '', 'text', 'required maxlength="20"') +
+      field(t('Bank Name'), 'bankName', b.bankName || '', 'text', 'required maxlength="120"') +
+      field(t('Branch'), 'branch', b.branch || '', 'text', 'required maxlength="120"') +
+      field(t('UPI ID'), 'upiId', b.upiId || '', 'text', 'required maxlength="120"') +
+    '</div>' + formEnd(t('Save bank details')));
+}
+function adminReviewPaymentModal(id) {
+  const p = (S.admin?.manualPayments || []).find(x => x.id === id);
+  if (!p) return;
+  const isPdf = String(p.receiptMime || '').includes('pdf');
+  const receiptUrl = '/api/subscription/payments/' + p.id + '/receipt';
+  const receiptHtml = p.hasReceipt
+    ? (isPdf
+      ? '<div class="receipt-box"><p class="small muted">' + esc(p.receiptName) + '</p><a class="primary" style="text-decoration:none" href="' + receiptUrl + '" target="_blank" rel="noopener">' + esc(t('Open PDF receipt')) + '</a></div>'
+      : '<div class="receipt-box"><a href="' + receiptUrl + '" target="_blank" rel="noopener"><img src="' + receiptUrl + '" alt="' + esc(t('Payment receipt')) + '" class="receipt-img"></a><div class="small muted" style="margin-top:6px">' + esc(p.receiptName) + '</div></div>')
+    : '<p class="muted small">' + esc(t('No receipt attached.')) + '</p>';
+  const actionsHtml = p.status === 'Pending'
+    ? '<form id="admin-approve-pay-form" data-id="' + p.id + '" class="verify-action-box approve">' +
+        '<h4>' + esc(t('Approve payment')) + '</h4>' +
+        field(t('Verification note (optional)'), 'adminNote', '', 'text', 'maxlength="300" placeholder="Verified in bank statement"') +
+        '<div class="form-error" role="alert"></div>' +
+        '<button type="submit" class="primary" style="width:100%">' + esc(t('Approve & activate 30 days')) + '</button>' +
+      '</form>' +
+      '<form id="admin-reject-pay-form" data-id="' + p.id + '" class="verify-action-box reject">' +
+        '<h4>' + esc(t('Reject payment')) + '</h4>' +
+        field(t('Rejection reason'), 'adminNote', '', 'text', 'required maxlength="300" placeholder="UTR not found / amount mismatch"') +
+        '<div class="form-error" role="alert"></div>' +
+        '<button type="submit" class="secondary" style="width:100%;color:var(--rose);border-color:#e9c7c7">' + esc(t('Reject payment')) + '</button>' +
+      '</form>'
+    : '<div class="verify-action-box">' +
+        '<div>' + subPayBadge(p.status) + ' · ' + esc(p.reviewedByName || 'Admin') + ' · ' + esc(timeText(p.reviewedAt)) + '</div>' +
+        (p.invoiceNumber ? '<div class="small" style="margin-top:6px"><b>' + esc(p.invoiceNumber) + '</b> · ' + esc(dateText(p.periodStart)) + ' – ' + esc(dateText(p.periodEnd)) + '</div>' : '') +
+        (p.adminNote ? '<div class="small muted" style="margin-top:4px">' + esc(p.adminNote) + '</div>' : '') +
+        (p.status === 'Approved' ? '<div style="margin-top:10px"><a class="primary" style="text-decoration:none" href="/api/subscription/payments/' + p.id + '/invoice?download=1" target="_blank" rel="noopener">' + esc(t('Download invoice')) + '</a></div>' : '') +
+      '</div>';
+  modal(t('Payment verification') + ' · ' + p.companyName,
+    '<div class="verify-split">' +
+      '<div>' +
+        '<div class="detail-grid" style="margin-bottom:14px">' +
+          '<div><span class="small muted">' + esc(t('Company')) + '</span><strong>' + esc(p.companyName) + '</strong></div>' +
+          '<div><span class="small muted">' + esc(t('Owner')) + '</span><strong>' + esc(p.submittedByName || p.ownerName || '—') + '</strong></div>' +
+          '<div><span class="small muted">' + esc(t('Payment mode')) + '</span><strong>' + esc(p.paymentMode) + '</strong></div>' +
+          '<div><span class="small muted">' + esc(t('UTR / Transaction ID')) + '</span><strong>' + esc(p.utrNumber) + '</strong></div>' +
+          '<div><span class="small muted">' + esc(t('Payment date & time')) + '</span><strong>' + esc(formatDateTime24(p.paidAt)) + '</strong></div>' +
+          '<div><span class="small muted">' + esc(t('Status')) + '</span><strong>' + subPayBadge(p.status) + '</strong></div>' +
+        '</div>' +
+        '<div class="fee-breakdown" style="margin-bottom:14px">' +
+          '<div class="calc-row"><span>' + esc(t('Monthly subscription fee')) + '</span><strong>' + money(p.subscriptionFee) + '</strong></div>' +
+          '<div class="calc-row"><span>' + esc(t('Maintenance charges')) + '</span><strong>' + money(p.maintenanceFee) + '</strong></div>' +
+          '<div class="calc-row total"><span>' + esc(t('Total payable (30 days)')) + '</span><strong>' + money(p.amount) + '</strong></div>' +
+        '</div>' +
+        (p.notes ? '<p class="small muted" style="margin-bottom:12px"><b>' + esc(t('Trader note')) + ':</b> ' + esc(p.notes) + '</p>' : '') +
+        actionsHtml +
+      '</div>' +
+      '<div><div class="eyebrow" style="margin-bottom:8px">' + esc(t('Uploaded receipt')) + '</div>' + receiptHtml + '</div>' +
+    '</div>', true);
+}
 function adminBillingPage() {
   const a = S.admin;
-  return head(t('Subscriptions & billing'), t('Manage plan prices, renewal requests and subscription revenue.'),
-    btn(t('Set plan pricing'), 'plan', 'edit', 'primary')) +
+  const allManual = a.manualPayments || [];
+  const pendingCount = allManual.filter(p => p.status === 'Pending').length;
+  const approvedCount = allManual.filter(p => p.status === 'Approved').length;
+  const rejectedCount = allManual.filter(p => p.status === 'Rejected').length;
+  const filter = S.adminPayFilter || 'All';
+  const filtered = filter === 'All' ? allManual : allManual.filter(p => p.status === filter);
+  const pr = a.subscriptionPricing || { subscriptionFee: 150000, maintenanceFee: 50000, totalAmount: 200000 };
+  const filterTabs = ['All', 'Pending', 'Approved', 'Rejected'].map(st =>
+    '<button type="button" data-action="admin-pay-filter" data-value="' + st + '" class="' + (filter === st ? 'selected' : '') + '">' + esc(t(st)) + '</button>'
+  ).join('');
+  const verifyRows = filtered.map(p =>
+    '<tr>' +
+      '<td class="rt-primary"><div class="cell-main">' + esc(p.companyName) + '</div><div class="cell-sub">' + esc(p.submittedByName || p.ownerName || '—') + ' · ' + esc(p.ownerEmail || '') + '</div></td>' +
+      '<td data-label="' + esc(t('Amount (₹)')) + '"><div class="cell-main">' + money(p.amount) + '</div><div class="cell-sub">' + money(p.subscriptionFee) + ' + ' + money(p.maintenanceFee) + '</div></td>' +
+      '<td data-label="' + esc(t('Mode & UTR')) + '"><div>' + esc(p.paymentMode) + '</div><div class="cell-sub">' + esc(p.utrNumber) + '</div></td>' +
+      '<td data-label="' + esc(t('Payment date & time')) + '">' + esc(formatDateTime24(p.paidAt)) + '</td>' +
+      '<td data-label="' + esc(t('Status')) + '">' + subPayBadge(p.status) + (p.adminNote ? '<div class="cell-sub">' + esc(p.adminNote) + '</div>' : '') + '</td>' +
+      '<td data-label="' + esc(t('Validity & Invoice')) + '">' + (p.invoiceNumber ? '<div><b>' + esc(p.invoiceNumber) + '</b></div><div class="cell-sub">' + esc(dateText(p.periodStart)) + ' – ' + esc(dateText(p.periodEnd)) + '</div>' : '—') + '</td>' +
+      '<td class="rt-action">' +
+        '<button class="link-btn" data-action="admin-review-payment" data-id="' + p.id + '">' + esc(t(p.status === 'Pending' ? 'Review & verify' : 'Details')) + '</button>' +
+        (p.status === 'Approved' ? ' · <a class="link-btn" href="/api/subscription/payments/' + p.id + '/invoice?download=1" target="_blank" rel="noopener">' + esc(t('Invoice')) + '</a>' : '') +
+      '</td>' +
+    '</tr>'
+  ).join('') || '<tr><td colspan="7" class="muted">' + esc(t('No manual payments found.')) + '</td></tr>';
+  const auditRows = (a.subscriptionAudit || []).map(x =>
+    '<tr>' +
+      '<td class="small muted">' + esc(timeText(x.at)) + '</td>' +
+      '<td class="cell-main rt-primary">' + esc(x.companyName) + '</td>' +
+      '<td data-label="' + esc(t('Action')) + '">' + esc(t(x.action)) + '</td>' +
+      '<td data-label="' + esc(t('Actor')) + '">' + esc(x.actor_name) + '</td>' +
+      '<td data-label="' + esc(t('Reference')) + '">' + esc(x.details?.invoiceNumber || x.details?.utrNumber || '—') + '</td>' +
+      '<td class="small muted" data-label="' + esc(t('Notes')) + '">' + esc(x.details?.adminNote || x.details?.receiptName || '—') + '</td>' +
+    '</tr>'
+  ).join('') || '<tr><td colspan="6" class="muted">' + esc(t('No audit records yet.')) + '</td></tr>';
+  return head(t('Payment verification & billing'), t('Verify manual bank transfers, activate 30-day subscriptions, and manage bank details.'),
+    '<div class="head-actions">' + btn(t('Edit bank details'), 'admin-bank-details', 'edit', 'secondary') + btn(t('Set plan pricing'), 'plan', 'settings', 'ghost') + '</div>') +
+    '<div class="stats">' +
+      stat(t('Pending verifications'), count(pendingCount), t('Awaiting bank check'), 'clock', 'gold') +
+      stat(t('Approved payments'), count(approvedCount), t('30-day access activated'), 'shield', 'green') +
+      stat(t('Rejected payments'), count(rejectedCount), t('Declined / mismatched'), 'close', 'rose') +
+      stat(t('Monthly total fee'), money(pr.totalAmount), money(pr.subscriptionFee) + ' + ' + money(pr.maintenanceFee), 'coins', 'blue') +
+    '</div>' +
+    bankDetailsCardHtml(a.bankDetails, true) +
+    '<section class="panel" style="margin:16px 0"><div class="panel-head"><h2>' + esc(t('Manual payment verification queue')) + '</h2><div class="segments">' + filterTabs + '</div></div>' +
+      '<div class="table-wrap"><table class="responsive-table"><thead><tr>' +
+        '<th>' + esc(t('Company')) + ' / ' + esc(t('Owner')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Mode & UTR')) + '</th>' +
+        '<th>' + esc(t('Payment date & time')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Validity & Invoice')) + '</th><th>' + esc(t('Actions')) + '</th>' +
+      '</tr></thead><tbody>' + verifyRows + '</tbody></table></div></section>' +
+    '<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>' + esc(t('Verification audit logs')) + '</h2></div>' +
+      '<div class="table-wrap"><table class="responsive-table"><thead><tr>' +
+        '<th>' + esc(t('Date & Time')) + '</th><th>' + esc(t('Company')) + '</th><th>' + esc(t('Action')) + '</th><th>' + esc(t('Actor')) + '</th><th>' + esc(t('Reference')) + '</th><th>' + esc(t('Notes')) + '</th>' +
+      '</tr></thead><tbody>' + auditRows + '</tbody></table></div></section>' +
     '<div class="plan-cards" style="margin-bottom:16px">' + (a.plans || []).map(p =>
       '<div class="plan-card"><div class="eyebrow">' + esc(p.name) + '</div><div class="plan-price">' + (p.price ? money(p.price) : t('Price set by administrator')) +
       '</div><div class="small muted">' + esc(t('{months} month(s) · {price}', { months: p.months, price: p.price ? money(p.price) : '₹0' })) + '</div></div>').join('') + '</div>' +
-    '<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>' + esc(t('Subscription requests')) + '</h2></div><div class="panel-body">' +
-    ((a.requests || []).map(r => '<div class="notif-item ' + (r.resolved ? '' : 'soon') + '"><div><div class="notif-meta"><b>' + esc(r.companyName) + '</b><span class="badge ' + (r.resolved ? '' : 'partial') + '">' + esc(t(r.resolved ? 'Resolved' : 'Pending')) +
-      '</span></div><div class="small muted">' + esc(r.plan) + ' · ' + esc(timeText(r.created_at)) + '</div></div>' +
-      (!r.resolved ? btn(t('Approve'), 'admin-company', 'card', 'primary', 'data-id="' + r.company_id + '"') : '') + '</div>').join('') ||
-      '<p class="muted">' + esc(t('No requests yet.')) + '</p>') + '</div></section>' +
-    '<section class="panel"><div class="panel-head" style="padding-bottom:12px"><h2>' + esc(t('Subscription payment history')) + '</h2></div>' +
+    '<section class="panel"><div class="panel-head" style="padding-bottom:12px"><h2>' + esc(t('Subscription revenue ledger')) + '</h2></div>' +
     '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Company')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Payment date & time')) + '</th></tr></thead><tbody>' +
     ((a.payments || []).map(p => '<tr><td class="cell-main rt-primary">' + esc(p.companyName) + '</td><td data-label="' + esc(t('Plan')) + '">' + esc(p.plan) + '</td><td class="cell-main" data-label="' + esc(t('Amount (₹)')) + '">' + money(p.amount) + '</td><td data-label="' + esc(t('Payment date & time')) + '">' + esc(timeText(p.at)) + '</td></tr>').join('') ||
       '<tr><td colspan="4" class="muted">' + esc(t('No payments recorded.')) + '</td></tr>') + '</tbody></table></div></section>';
@@ -2005,6 +2215,15 @@ document.addEventListener('click', async e => {
       }
       case 'request-plan':
         await api('subscription/request', 'POST', { plan: el.dataset.value }); await refresh(); render(); toast(t('Plan request sent.')); break;
+      case 'copy-text': {
+        const val = el.dataset.value || '';
+        try { await navigator.clipboard.writeText(val); toast(t('Copied: {val}', { val })); }
+        catch { toast(val); }
+        break;
+      }
+      case 'admin-bank-details': adminBankDetailsModal(); break;
+      case 'admin-review-payment': adminReviewPaymentModal(id); break;
+      case 'admin-pay-filter': S.adminPayFilter = el.dataset.value; render(); break;
       case 'admin-company': adminCompany(id); break;
       case 'admin-company-detail': await adminCompanyDetail(id); break;
       case 'admin-reset-owner': adminResetOwnerForm(id); break;
@@ -2094,6 +2313,16 @@ document.addEventListener('keydown', e => {
 document.addEventListener('change', e => {
   const id = e.target.id;
   if (id === 'lang-select') { S.lang = setLang(e.target.value); render(); return; }
+  if (id === 'sub-receipt-file') {
+    const file = e.target.files?.[0];
+    const prev = document.querySelector('#sub-receipt-preview');
+    if (prev) {
+      if (!file) prev.textContent = '';
+      else if (file.size > 2 * 1024 * 1024) prev.textContent = t('File exceeds 2 MB limit.');
+      else prev.textContent = file.name + ' (' + Math.ceil(file.size / 1024) + ' KB)';
+    }
+    return;
+  }
   if (id === 'f-extraKgFeeEnabled') {
     const wrap = document.querySelector('#extra-kg-threshold-wrap');
     const inp = document.querySelector('#f-extraKgThreshold');
@@ -2358,6 +2587,34 @@ document.addEventListener('submit', async e => {
         await api('admin/email-settings', 'PUT', v); dialog.close(); await refresh(); render(); toast(t('Email settings saved.')); break;
       case 'plan-form':
         await api('admin/plans', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Plan saved.')); break;
+      case 'manual-sub-pay-form': {
+        const fileInp = f.querySelector('#sub-receipt-file');
+        const file = fileInp?.files?.[0];
+        if (!file) throw Error(t('Upload your payment screenshot or receipt.'));
+        if (file.size > 2 * 1024 * 1024) throw Error(t('Receipt file must be 2 MB or smaller.'));
+        const dataUrl = await readFileAsBase64(file);
+        f.dataset.key ||= (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2));
+        await api('subscription/payments', 'POST', {
+          paymentMode: v.paymentMode,
+          utrNumber: v.utrNumber,
+          paidAt: iso(v.paidAt),
+          notes: v.notes || '',
+          receiptName: file.name,
+          receiptMime: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/png'),
+          receiptBase64: dataUrl,
+          requestKey: f.dataset.key
+        });
+        f.reset(); delete f.dataset.key;
+        await refresh(); render(); toast(t('Payment proof submitted for admin verification.')); break;
+      }
+      case 'admin-bank-form':
+        await api('admin/bank-details', 'PUT', v); dialog.close(); await refresh(); render(); toast(t('Bank details saved.')); break;
+      case 'admin-approve-pay-form':
+        await api('admin/subscription-payments/' + f.dataset.id + '/approve', 'PATCH', { adminNote: v.adminNote || '' });
+        dialog.close(); await refresh(); render(); toast(t('Payment approved. Subscription extended by 30 days.')); break;
+      case 'admin-reject-pay-form':
+        await api('admin/subscription-payments/' + f.dataset.id + '/reject', 'PATCH', { adminNote: v.adminNote || '' });
+        dialog.close(); await refresh(); render(); toast(t('Payment rejected.')); break;
       case 'pin-setup-form':
         if (v.pin !== v.confirmPin) throw Error(t('PINs do not match.'));
         await api('settings/pin', 'PUT', { pin: v.pin });

@@ -505,3 +505,36 @@ input:disabled,select:disabled,textarea:disabled{cursor:not-allowed;background:#
   .detail-grid:not(.inst-summary-grid){grid-template-columns:1fr}
   .mobile-nav-btn{font-size:10px}
 }
+/* Manual Subscription Payment & Admin Verification */
+.sub-stack{display:flex;flex-direction:column;gap:16px}
+.sub-status-head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.fee-breakdown{background:#f5f8f1;border:1px solid #d9e3cf;border-radius:12px;padding:12px 16px}
+.fee-breakdown .calc-row{display:flex;justify-content:space-between;padding:6px 0;font-size:13.5px;border-bottom:1px dashed #d6e0cd}
+.fee-breakdown .calc-row:last-child{border-bottom:0}
+.fee-breakdown .calc-row.total{padding-top:10px;font-size:16px;font-weight:700;color:var(--green)}
+.bank-card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:18px 20px}
+.bank-card-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.bank-card-head h3{margin:2px 0 0;font-size:17px}
+.bank-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.bank-item{display:flex;justify-content:space-between;align-items:center;gap:8px;background:#f8faf5;border:1px solid #e2e8db;border-radius:10px;padding:10px 12px}
+.bank-val{font-size:13.5px;font-weight:700;color:var(--ink);word-break:break-word}
+.copy-mini{border:1px solid #cdd8c4;background:#fff;color:var(--green);border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+.copy-mini:hover{background:#edf4e3}
+.badge.approved{background:#e4f4e8;color:#176135;border:1px solid #b9dfc3}
+.badge.pending{background:#fff5df;color:#92600e;border:1px solid #edd294}
+.badge.rejected{background:#fdeaea;color:#9c2222;border:1px solid #efc0c0}
+.verify-split{display:grid;grid-template-columns:1.15fr .85fr;gap:20px;align-items:start}
+.receipt-box{background:#f8faf5;border:1px solid var(--line);border-radius:12px;padding:12px;text-align:center}
+.receipt-img{max-width:100%;max-height:420px;border-radius:8px;object-fit:contain;display:block;margin:0 auto}
+.verify-action-box{background:#f8faf5;border:1px solid var(--line);border-radius:12px;padding:14px;margin-top:10px}
+.verify-action-box h4{margin:0 0 8px;font-size:14px}
+.verify-action-box.approve{background:#f2f9f3;border-color:#c6e2cb}
+.verify-action-box.reject{background:#fdf4f4;border-color:#ecd0d0}
+@media(max-width:850px){
+  .bank-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .verify-split{grid-template-columns:1fr}
+}
+@media(max-width:560px){
+  .bank-grid{grid-template-columns:1fr}
+}
+

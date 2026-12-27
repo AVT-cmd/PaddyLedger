@@ -495,6 +495,97 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal(sum3.status, 200);
     assert.equal(sum3.data.cached, false);
     assert.equal(sum3.data.purchaseCount, countBefore + 1);
+
+    // Manual Subscription Payment System (₹1,500 + ₹500 = ₹2,000, 30 days on admin approval)
+    const initDataA = (await call('data', 'GET', null, a3.cookie)).data;
+    assert.equal(initDataA.subscriptionPricing.subscriptionFee, 150000);
+    assert.equal(initDataA.subscriptionPricing.maintenanceFee, 50000);
+    assert.equal(initDataA.subscriptionPricing.totalAmount, 200000);
+    assert.equal(initDataA.subscriptionPricing.durationDays, 30);
+    assert.ok(initDataA.bankDetails && initDataA.bankDetails.accountHolder);
+    // Non-admin cannot edit bank details
+    assert.equal((await call('admin/bank-details', 'PUT', {
+      accountHolder: 'Fake', accountNumber: '123', ifsc: 'FAKE0001', bankName: 'X', branch: 'Y', upiId: 'x@upi'
+    }, a3.cookie)).status, 403);
+    // Admin updates bank details
+    assert.equal((await call('admin/bank-details', 'PUT', {
+      accountHolder: 'PaddyLedger Agro Pvt Ltd', accountNumber: '123456789012',
+      ifsc: 'HDFC0001234', bankName: 'HDFC Bank', branch: 'Guntur Main', upiId: 'paddyledger@hdfcbank'
+    }, adminLogin.cookie)).status, 200);
+    const updatedBank = (await call('data', 'GET', null, a3.cookie)).data.bankDetails;
+    assert.equal(updatedBank.accountNumber, '123456789012');
+    assert.equal(updatedBank.ifsc, 'HDFC0001234');
+    // Tiny valid 1x1 PNG receipt & forged payload
+    const validPngB64 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const forgedB64 = 'data:image/png;base64,' + Buffer.from('NOT_A_REAL_PNG').toString('base64');
+    const payBase = { paymentMode: 'UPI', utrNumber: 'UTR436123456', paidAt: new Date().toISOString(), notes: 'Monthly renewal', receiptName: 'receipt.png', receiptMime: 'image/png', receiptBase64: validPngB64, requestKey: 'sub-pay-req-1' };
+    // Reject employee, invalid mode, invalid UTR, and forged receipt bytes
+    assert.equal((await call('subscription/payments', 'POST', payBase, employee.cookie)).status, 403);
+    assert.equal((await call('subscription/payments', 'POST', { ...payBase, paymentMode: 'Crypto' }, a3.cookie)).status, 400);
+    assert.equal((await call('subscription/payments', 'POST', { ...payBase, utrNumber: '12' }, a3.cookie)).status, 400);
+    assert.equal((await call('subscription/payments', 'POST', { ...payBase, receiptBase64: forgedB64 }, a3.cookie)).status, 400);
+    const expiryBefore = (await call('data', 'GET', null, a3.cookie)).data.company.expires;
+    // Valid submission creates Pending payment & does NOT extend expiry yet
+    const sub1 = await call('subscription/payments', 'POST', payBase, a3.cookie);
+    assert.equal(sub1.status, 201);
+    assert.equal(sub1.data.status, 'Pending');
+    assert.equal(sub1.data.amount, 200000);
+    const sub1Id = sub1.data.id;
+    // Idempotent requestKey deduplication
+    const sub1DupKey = await call('subscription/payments', 'POST', payBase, a3.cookie);
+    assert.equal(sub1DupKey.status, 201);
+    assert.equal(sub1DupKey.data.id, sub1Id);
+    assert.equal(sub1DupKey.data.deduplicated, true);
+    // Duplicate UTR rejected with 409
+    assert.equal((await call('subscription/payments', 'POST', { ...payBase, requestKey: 'sub-pay-req-2' }, a3.cookie)).status, 409);
+    assert.equal((await call('data', 'GET', null, a3.cookie)).data.company.expires, expiryBefore);
+    // Tenant isolation on receipt & invoice
+    const receiptA = await fetch(base + '/api/subscription/payments/' + sub1Id + '/receipt', { headers: { Cookie: a3.cookie }, signal: AbortSignal.timeout(5000) });
+    assert.equal(receiptA.status, 200);
+    assert.equal(receiptA.headers.get('content-type'), 'image/png');
+    assert.equal(receiptA.headers.get('x-content-type-options'), 'nosniff');
+    assert.ok(receiptA.headers.get('content-security-policy').includes('sandbox'));
+    assert.equal((await fetch(base + '/api/subscription/payments/' + sub1Id + '/receipt', { headers: { Cookie: b.cookie }, signal: AbortSignal.timeout(5000) })).status, 404);
+    assert.equal((await call('subscription/payments/' + sub1Id + '/invoice', 'GET', null, a3.cookie)).status, 400);
+    // Admin rejects without reason -> 400; rejects with reason -> 200, expiry unchanged, audit logged
+    assert.equal((await call('admin/subscription-payments/' + sub1Id + '/reject', 'PATCH', { adminNote: '' }, adminLogin.cookie)).status, 400);
+    assert.equal((await call('admin/subscription-payments/' + sub1Id + '/reject', 'PATCH', { adminNote: 'UTR not found in bank statement' }, adminLogin.cookie)).status, 200);
+    assert.equal((await call('data', 'GET', null, a3.cookie)).data.company.expires, expiryBefore);
+    // Resubmit with new UTR, admin approves -> activates/renews for 30 days & generates invoice
+    const sub2 = await call('subscription/payments', 'POST', { ...payBase, utrNumber: 'UTR999888777', requestKey: 'sub-pay-req-3' }, a3.cookie);
+    assert.equal(sub2.status, 201);
+    const sub2Id = sub2.data.id;
+    const approve1 = await call('admin/subscription-payments/' + sub2Id + '/approve', 'PATCH', { adminNote: 'Matched HDFC statement' }, adminLogin.cookie);
+    assert.equal(approve1.status, 200);
+    assert.match(approve1.data.invoiceNumber, /^PL-INV-\d{6}-\d{4}$/);
+    const diffDays1 = Math.round((Date.parse(approve1.data.periodEnd) - Date.parse(approve1.data.periodStart)) / 86400000);
+    assert.equal(diffDays1, 30);
+    // Double approve rejected with 409
+    assert.equal((await call('admin/subscription-payments/' + sub2Id + '/approve', 'PATCH', { adminNote: 'Again' }, adminLogin.cookie)).status, 409);
+    const dataAfterApprove = (await call('data', 'GET', null, a3.cookie)).data;
+    assert.equal(dataAfterApprove.company.plan, 'Monthly');
+    assert.equal(dataAfterApprove.company.expires, approve1.data.periodEnd);
+    assert.ok(dataAfterApprove.subscriptionAudit.some(x => x.action === 'Submitted payment'));
+    assert.ok(dataAfterApprove.subscriptionAudit.some(x => x.action === 'Rejected payment'));
+    assert.ok(dataAfterApprove.subscriptionAudit.some(x => x.action === 'Approved payment'));
+    // Download invoice HTML & verify tenant isolation
+    const invRes = await fetch(base + '/api/subscription/payments/' + sub2Id + '/invoice?download=1', { headers: { Cookie: a3.cookie }, signal: AbortSignal.timeout(5000) });
+    assert.equal(invRes.status, 200);
+    assert.ok(invRes.headers.get('content-disposition').includes('attachment'));
+    const invHtml = await invRes.text();
+    assert.ok(invHtml.includes(approve1.data.invoiceNumber));
+    assert.ok(invHtml.includes('1,500.00'));
+    assert.ok(invHtml.includes('500.00'));
+    assert.ok(invHtml.includes('2,000.00'));
+    assert.ok(invHtml.includes('UTR999888777'));
+    assert.equal((await fetch(base + '/api/subscription/payments/' + sub2Id + '/invoice', { headers: { Cookie: b.cookie }, signal: AbortSignal.timeout(5000) })).status, 404);
+    // Second approved payment extends by +30 days from existing future expiry (no days lost!)
+    const sub3 = await call('subscription/payments', 'POST', { ...payBase, paymentMode: 'NEFT', utrNumber: 'NEFT11223344', requestKey: 'sub-pay-req-4' }, a3.cookie);
+    assert.equal(sub3.status, 201);
+    const approve2 = await call('admin/subscription-payments/' + sub3.data.id + '/approve', 'PATCH', { adminNote: 'Renewal verified' }, adminLogin.cookie);
+    assert.equal(approve2.status, 200);
+    assert.equal(approve2.data.periodStart, approve1.data.periodEnd);
+    assert.equal(Math.round((Date.parse(approve2.data.periodEnd) - Date.parse(approve1.data.periodEnd)) / 86400000), 30);
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
@@ -638,6 +729,24 @@ test('Workspace screens render with sample records', () => {
   vm.runInContext('S.lang=setLang("en"); S.user={id:1,companyId:1,name:"Owner",role:"owner"}; S.auth="login"; S.recoverStep="request";', context);
   vm.runInContext('detailForm(S.purchases[0]); receiptForm(S.purchases[0]); saleForm(); salePaymentForm(S.sales[0]);',context);
   assert.ok(elements['#modal-content'].innerHTML.includes('Record mill receipt'));
+  vm.runInContext(`
+    S.bankDetails={accountHolder:'PaddyLedger Agro',accountNumber:'123456789012',ifsc:'HDFC0001234',bankName:'HDFC Bank',branch:'Guntur',upiId:'paddyledger@hdfcbank'};
+    S.subscriptionPricing={plan:'Monthly',subscriptionFee:150000,maintenanceFee:50000,totalAmount:200000,durationDays:30};
+    S.manualPayments=[{id:1,companyId:1,companyName:'Test trader',submittedByName:'Owner',ownerEmail:'owner@test.com',plan:'Monthly',subscriptionFee:150000,maintenanceFee:50000,amount:200000,paymentMode:'UPI',utrNumber:'UTR123456789',paidAt:new Date().toISOString(),notes:'',receiptName:'r.png',receiptMime:'image/png',hasReceipt:true,status:'Pending',adminNote:'',invoiceNumber:'',periodStart:null,periodEnd:null}];
+    S.subscriptionAudit=[{id:1,companyName:'Test trader',actor_name:'Owner',action:'Submitted payment',details:{utrNumber:'UTR123456789'},at:new Date().toISOString()}];
+    S.admin.bankDetails=S.bankDetails; S.admin.subscriptionPricing=S.subscriptionPricing; S.admin.manualPayments=S.manualPayments; S.admin.subscriptionAudit=S.subscriptionAudit;
+    S.settingsUnlocked=true; S.page='Settings'; S.settingsTab='Subscription'; render();
+  `, context);
+  const traderSubHtml = elements['#app'].innerHTML;
+  assert.ok(traderSubHtml.includes('1,500.00'));
+  assert.ok(traderSubHtml.includes('500.00'));
+  assert.ok(traderSubHtml.includes('2,000.00'));
+  assert.ok(traderSubHtml.includes('123456789012'));
+  assert.ok(traderSubHtml.includes('HDFC0001234'));
+  assert.ok(traderSubHtml.includes('paddyledger@hdfcbank'));
+  assert.ok(traderSubHtml.includes('id="manual-sub-pay-form"'));
+  assert.ok(traderSubHtml.includes('sub-receipt-file'));
+  assert.ok(!traderSubHtml.includes('undefined'));
   vm.runInContext("S.user={id:99,role:'admin',name:'Admin'};",context);
   for (const lang of ['en','te','hi']) {
     vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+');',context);
@@ -648,6 +757,10 @@ test('Workspace screens render with sample records', () => {
       assert.ok(!elements['#app'].innerHTML.includes('undefined'),lang+':'+page);
     }
   }
+  vm.runInContext('S.lang=setLang("en"); adminReviewPaymentModal(1);', context);
+  assert.ok(elements['#modal-content'].innerHTML.includes('Approve &amp; activate 30 days'));
+  assert.ok(elements['#modal-content'].innerHTML.includes('Reject payment'));
+  assert.ok(elements['#modal-content'].innerHTML.includes('UTR123456789'));
 });
 
 test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', async () => {

@@ -718,14 +718,16 @@ async function sessionUser(req) {
   }
   return u;
 }
-function readBody(req) {
+function readBody(req, maxBytes = 100000) {
   if (req.body !== undefined) {
     if (Buffer.isBuffer(req.body)) {
+      if (req.body.length > maxBytes) return Promise.reject(Object.assign(Error('Request too large.'), { status: 413 }));
       const raw = req.body.toString('utf8');
       try { return Promise.resolve(raw ? JSON.parse(raw) : {}); }
       catch { return Promise.reject(Object.assign(Error('Invalid JSON.'), { status: 400 })); }
     }
     if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > maxBytes) return Promise.reject(Object.assign(Error('Request too large.'), { status: 413 }));
       try { return Promise.resolve(req.body ? JSON.parse(req.body) : {}); }
       catch { return Promise.reject(Object.assign(Error('Invalid JSON.'), { status: 400 })); }
     }
@@ -733,10 +735,217 @@ function readBody(req) {
   }
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', chunk => { raw += chunk; if (raw.length > 100000) { reject(Object.assign(Error('Request too large.'), { status: 413 })); req.destroy(); } });
+    req.on('data', chunk => { raw += chunk; if (raw.length > maxBytes) { reject(Object.assign(Error('Request too large.'), { status: 413 })); req.destroy(); } });
     req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch { reject(Object.assign(Error('Invalid JSON.'), { status: 400 })); } });
     req.on('error', reject);
   });
+}
+
+const SUBSCRIPTION_PRICING = {
+  plan: 'Monthly',
+  subscriptionFee: 150000,
+  maintenanceFee: 50000,
+  totalAmount: 200000,
+  durationDays: 30
+};
+const PAYMENT_MODES = ['UPI', 'NEFT', 'IMPS', 'RTGS', 'Bank Transfer'];
+const DEFAULT_BANK_DETAILS = {
+  accountHolder: 'PaddyLedger Technologies',
+  accountNumber: 'Configure in Admin Portal',
+  ifsc: 'Configure in Admin Portal',
+  bankName: 'Configure in Admin Portal',
+  branch: 'Configure in Admin Portal',
+  upiId: 'paddyledger@upi'
+};
+const ALLOWED_RECEIPT_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'application/pdf']);
+const escHtml = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+async function getBankDetails() {
+  let saved = {};
+  try {
+    const row = await db.get("SELECT value FROM platform_settings WHERE key='bank_details'");
+    if (row) saved = JSON.parse(row.value);
+  } catch {}
+  return {
+    accountHolder: saved.accountHolder || DEFAULT_BANK_DETAILS.accountHolder,
+    accountNumber: saved.accountNumber || DEFAULT_BANK_DETAILS.accountNumber,
+    ifsc: saved.ifsc || DEFAULT_BANK_DETAILS.ifsc,
+    bankName: saved.bankName || DEFAULT_BANK_DETAILS.bankName,
+    branch: saved.branch || DEFAULT_BANK_DETAILS.branch,
+    upiId: saved.upiId || DEFAULT_BANK_DETAILS.upiId
+  };
+}
+
+function validateReceiptUpload(body) {
+  const mime = String(body?.receiptMime || '').trim().toLowerCase();
+  if (!ALLOWED_RECEIPT_MIMES.has(mime)) {
+    fail(400, 'Upload a valid PNG, JPEG, WebP image or PDF receipt.');
+  }
+  const rawBase64 = String(body?.receiptBase64 || '').trim();
+  if (!rawBase64) fail(400, 'Payment screenshot or transaction receipt is required.');
+  const stripped = rawBase64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+  let buf;
+  try {
+    buf = Buffer.from(stripped, 'base64');
+  } catch {
+    fail(400, 'Receipt file encoding is invalid.');
+  }
+  if (!buf.length) fail(400, 'Receipt file is empty.');
+  if (buf.length > 2 * 1024 * 1024) fail(400, 'Receipt file must be 2 MB or smaller.');
+  let validMagic = false;
+  if (mime === 'image/png') {
+    validMagic = buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  } else if (mime === 'image/jpeg') {
+    validMagic = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  } else if (mime === 'image/webp') {
+    validMagic = buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  } else if (mime === 'application/pdf') {
+    validMagic = buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === '%PDF';
+  }
+  if (!validMagic) fail(400, 'Uploaded receipt file content does not match the declared file type.');
+  const cleanName = String(body?.receiptName || 'receipt').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'receipt';
+  return { receiptName: cleanName, receiptMime: mime, receiptData: buf.toString('base64') };
+}
+
+function serializeManualPayment(row) {
+  return {
+    id: row.id,
+    companyId: row.company_id,
+    companyName: row.companyName || '',
+    ownerName: row.ownerName || '',
+    ownerEmail: row.ownerEmail || '',
+    submittedBy: row.submitted_by,
+    submittedByName: row.submittedByName || '',
+    plan: row.plan,
+    subscriptionFee: Number(row.subscription_fee || SUBSCRIPTION_PRICING.subscriptionFee),
+    maintenanceFee: Number(row.maintenance_fee || SUBSCRIPTION_PRICING.maintenanceFee),
+    amount: Number(row.amount || SUBSCRIPTION_PRICING.totalAmount),
+    paymentMode: row.payment_mode,
+    utrNumber: row.utr_number,
+    paidAt: row.paid_at,
+    notes: row.notes || '',
+    receiptName: row.receipt_name || '',
+    receiptMime: row.receipt_mime || '',
+    hasReceipt: Boolean(row.receipt_name || row.receipt_mime),
+    status: row.status,
+    adminNote: row.admin_note || '',
+    reviewedBy: row.reviewed_by || null,
+    reviewedByName: row.reviewedByName || '',
+    reviewedAt: row.reviewed_at || null,
+    invoiceNumber: row.invoice_number || '',
+    periodStart: row.period_start || null,
+    periodEnd: row.period_end || null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function renderSubscriptionInvoiceHtml(pay, comp, ownerRow, bank) {
+  const fmtDt = iso => iso ? new Date(iso).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }) : '—';
+  const fmtDtTime = iso => iso ? new Date(iso).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '—';
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Invoice ${escHtml(pay.invoice_number)} · PaddyLedger</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;padding:28px 16px;background:#f4f5f0;color:#1d3326;font-family:Inter,Segoe UI,Arial,sans-serif;line-height:1.5}
+  .inv{max-width:760px;margin:0 auto;background:#fff;border:1px solid #d9e1d2;border-radius:16px;overflow:hidden;box-shadow:0 8px 28px rgba(24,62,48,.06)}
+  .head{background:#183e30;color:#fff;padding:28px 32px;display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+  .brand{font-size:22px;font-weight:700;letter-spacing:-.02em}
+  .tag{display:inline-block;margin-top:8px;padding:4px 10px;border-radius:999px;background:#d8eb9c;color:#183e30;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
+  .inv-meta{text-align:right;font-size:13px;color:#e6efdf}
+  .inv-meta .num{font-size:18px;font-weight:700;color:#fff;margin-bottom:4px}
+  .body{padding:28px 32px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-bottom:24px}
+  .box{background:#f8faf5;border:1px solid #e2e8db;border-radius:12px;padding:16px}
+  .label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:#556b5d;margin-bottom:6px}
+  table{width:100%;border-collapse:collapse;margin:16px 0}
+  th,td{padding:12px 14px;border-bottom:1px solid #e5ece0;text-align:left;font-size:14px}
+  th{background:#f4f7f1;color:#3d5446;font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+  .num-col{text-align:right;font-variant-numeric:tabular-nums}
+  .total-row td{font-size:16px;font-weight:700;background:#f2f6eb;border-top:2px solid #183e30;border-bottom:0;color:#183e30}
+  .foot{padding:18px 32px;background:#f8faf5;border-top:1px solid #e2e8db;font-size:12px;color:#536658;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
+  @media print{body{background:#fff;padding:0}.inv{border:0;box-shadow:none;border-radius:0}}
+  @media(max-width:600px){.grid{grid-template-columns:1fr}.head,.body,.foot{padding:20px}.inv-meta{text-align:left}}
+</style>
+</head>
+<body>
+  <article class="inv">
+    <header class="head">
+      <div>
+        <div class="brand">PaddyLedger</div>
+        <div style="font-size:13px;color:#cfe0c5;margin-top:2px">Trader Workspace · Subscription Invoice</div>
+        <div class="tag">Paid &amp; Verified</div>
+      </div>
+      <div class="inv-meta">
+        <div class="num">${escHtml(pay.invoice_number)}</div>
+        <div>Issued: ${escHtml(fmtDt(pay.reviewed_at || pay.updated_at))}</div>
+        <div>Validity: ${escHtml(fmtDt(pay.period_start))} – ${escHtml(fmtDt(pay.period_end))} (30 days)</div>
+      </div>
+    </header>
+    <section class="body">
+      <div class="grid">
+        <div class="box">
+          <div class="label">Billed To</div>
+          <div style="font-weight:700;font-size:15px">${escHtml(comp?.name || 'Trader Company')}</div>
+          <div>${escHtml(ownerRow?.name || 'Owner')}</div>
+          <div style="color:#536658;font-size:13px">${escHtml(ownerRow?.email || '')}</div>
+        </div>
+        <div class="box">
+          <div class="label">Payment Reference</div>
+          <div><strong>Mode:</strong> ${escHtml(pay.payment_mode)}</div>
+          <div><strong>UTR / Txn ID:</strong> ${escHtml(pay.utr_number)}</div>
+          <div><strong>Paid On:</strong> ${escHtml(fmtDtTime(pay.paid_at))}</div>
+          <div><strong>Verified On:</strong> ${escHtml(fmtDtTime(pay.reviewed_at))}</div>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Description</th><th>Billing Period</th><th class="num-col">Amount</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Monthly Subscription Fee</strong><div style="font-size:12px;color:#536658">PaddyLedger Trader Workspace (30-day access)</div></td>
+            <td>${escHtml(fmtDt(pay.period_start))} – ${escHtml(fmtDt(pay.period_end))}</td>
+            <td class="num-col">${escHtml(inr(pay.subscription_fee))}</td>
+          </tr>
+          <tr>
+            <td><strong>Maintenance Charges</strong><div style="font-size:12px;color:#536658">Hosting, backups, security &amp; automated alerts</div></td>
+            <td>Monthly</td>
+            <td class="num-col">${escHtml(inr(pay.maintenance_fee))}</td>
+          </tr>
+          <tr class="total-row">
+            <td colspan="2">Total Paid</td>
+            <td class="num-col">${escHtml(inr(pay.amount))}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="box" style="margin-top:20px">
+        <div class="label">Received Into Company Bank Account</div>
+        <div style="font-size:13px">
+          <strong>${escHtml(bank.accountHolder)}</strong> · ${escHtml(bank.bankName)} (${escHtml(bank.branch)})<br>
+          A/C: ${escHtml(bank.accountNumber)} · IFSC: ${escHtml(bank.ifsc)} · UPI: ${escHtml(bank.upiId)}
+        </div>
+      </div>
+      ${pay.admin_note ? `<p style="margin-top:16px;font-size:13px;color:#3d5446"><strong>Verification note:</strong> ${escHtml(pay.admin_note)}</p>` : ''}
+    </section>
+    <footer class="foot">
+      <span>This is a computer-generated invoice issued after manual bank verification by PaddyLedger Admin.</span>
+      <span>No payment gateway used</span>
+    </footer>
+  </article>
+</body>
+</html>`;
+}
+
+async function logSubPaymentAudit(paymentId, companyId, actor, action, detailsObj) {
+  await db.run(
+    'INSERT INTO subscription_payment_audit(payment_id, company_id, actor_id, actor_name, action, details, at) VALUES(?,?,?,?,?,?,?)',
+    [paymentId, companyId, actor.id, actor.name || actor.email || 'User', action, JSON.stringify(detailsObj || {}), now()]
+  );
 }
 function maybeCompressAndSend(req, res, status, headers, payloadBuf) {
   const accept = String(req?.headers?.['accept-encoding'] || '');
@@ -996,7 +1205,51 @@ async function api(req, res, url) {
     }
     return json(res, 200, { ok: true });
   }
-  if ((route === '/api/admin/metrics' || route === '/api/admin/emails/retry') && u.role !== 'admin') admin(u);
+  const subReceiptMatch = /^\/api\/subscription\/payments\/(\d+)\/receipt$/.exec(route);
+  if (subReceiptMatch && method === 'GET') {
+    const pid = Number(subReceiptMatch[1]);
+    if (u.role !== 'admin') owner(u);
+    const row = u.role === 'admin'
+      ? await db.get('SELECT company_id, receipt_name, receipt_mime, receipt_data FROM manual_subscription_payments WHERE id=?', [pid])
+      : await db.get('SELECT company_id, receipt_name, receipt_mime, receipt_data FROM manual_subscription_payments WHERE id=? AND company_id=?', [pid, u.company_id]);
+    if (!row || !row.receipt_data) fail(404, 'Receipt not found.');
+    const buf = Buffer.from(row.receipt_data, 'base64');
+    const safeFile = String(row.receipt_name || 'receipt').replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.writeHead(200, {
+      'Content-Type': row.receipt_mime || 'application/octet-stream',
+      'Content-Disposition': 'inline; filename="' + safeFile + '"',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Content-Length': buf.length
+    });
+    return res.end(buf);
+  }
+  const subInvoiceMatch = /^\/api\/subscription\/payments\/(\d+)\/invoice$/.exec(route);
+  if (subInvoiceMatch && method === 'GET') {
+    const pid = Number(subInvoiceMatch[1]);
+    if (u.role !== 'admin') owner(u);
+    const row = u.role === 'admin'
+      ? await db.get('SELECT * FROM manual_subscription_payments WHERE id=?', [pid])
+      : await db.get('SELECT * FROM manual_subscription_payments WHERE id=? AND company_id=?', [pid, u.company_id]);
+    if (!row) fail(404, 'Payment record not found.');
+    if (row.status !== 'Approved') fail(400, 'Invoice is only available for approved payments.');
+    const compRow = await db.get('SELECT id, name FROM companies WHERE id=?', [row.company_id]);
+    const ownerRow = await db.get("SELECT name, email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", [row.company_id]);
+    const bank = await getBankDetails();
+    const htmlBuf = Buffer.from(renderSubscriptionInvoiceHtml(row, compRow, ownerRow, bank), 'utf8');
+    const download = url.searchParams.get('download') === '1';
+    const invName = String(row.invoice_number || ('PL-INV-' + row.id)).replace(/[^a-zA-Z0-9_-]/g, '_');
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...(download ? { 'Content-Disposition': 'attachment; filename="' + invName + '.html"' } : {}),
+      'Content-Length': htmlBuf.length
+    });
+    return res.end(htmlBuf);
+  }
+  if ((route === '/api/admin/metrics' || route === '/api/admin/emails/retry' || route === '/api/admin/bank-details' || route.startsWith('/api/admin/subscription-payments/')) && u.role !== 'admin') admin(u);
   if (u.role === 'admin') {
     const buildCompanySummary = (cRow, ownerRow, teamStat, pRows, sRows, pendingRequests) => {
       const boughtQtl = pRows.reduce((s, p) => s + Number(p.quintals || 0), 0);
@@ -1121,14 +1374,126 @@ async function api(req, res, url) {
       const revenueRow = await db.get('SELECT COALESCE(SUM(amount),0) AS total FROM subscription_payments');
       const notifications = await db.all('SELECT * FROM notifications WHERE company_id IS NULL ORDER BY id DESC LIMIT 50');
       const emails = await db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs ORDER BY id DESC LIMIT 50');
+      const manualPaymentsRaw = await db.all(`
+        SELECT m.id, m.company_id, m.submitted_by, m.plan, m.subscription_fee, m.maintenance_fee, m.amount,
+               m.payment_mode, m.utr_number, m.paid_at, m.notes, m.receipt_name, m.receipt_mime, m.status,
+               m.admin_note, m.reviewed_by, m.reviewed_at, m.invoice_number, m.period_start, m.period_end,
+               m.created_at, m.updated_at,
+               c.name AS "companyName",
+               su.name AS "submittedByName",
+               su.email AS "ownerEmail",
+               ru.name AS "reviewedByName"
+        FROM manual_subscription_payments m
+        JOIN companies c ON c.id = m.company_id
+        LEFT JOIN users su ON su.id = m.submitted_by
+        LEFT JOIN users ru ON ru.id = m.reviewed_by
+        ORDER BY m.id DESC LIMIT 100
+      `);
+      const manualPayments = manualPaymentsRaw.map(r => ({ ...serializeManualPayment(r), ownerName: r.submittedByName || '—' }));
+      const subscriptionAudit = (await db.all(`
+        SELECT a.*, c.name AS "companyName"
+        FROM subscription_payment_audit a
+        JOIN companies c ON c.id = a.company_id
+        ORDER BY a.id DESC LIMIT 100
+      `)).map(a => ({ ...a, details: (() => { try { return JSON.parse(a.details || '{}'); } catch { return {}; } })() }));
       return json(res, 200, {
         companies, platformStats, plans, requests, payments,
         revenue: Number(revenueRow?.total || 0),
         notifications, emails,
+        bankDetails: await getBankDetails(),
+        subscriptionPricing: SUBSCRIPTION_PRICING,
+        manualPayments,
+        subscriptionAudit,
         storage: { engine: db.engine, persistent: db.isPersistent },
         emailSettings: await publicEmailSettings(),
         festivals: mailer.FESTIVALS.map(f => ({ id: f.id, en: f.en, te: f.te, hi: f.hi }))
       });
+    }
+    if (route === '/api/admin/bank-details' && method === 'PUT') {
+      const b = await readBody(req);
+      const next = {
+        accountHolder: str(b.accountHolder, 'Account Holder Name', 160),
+        accountNumber: str(b.accountNumber, 'Account Number', 60),
+        ifsc: str(b.ifsc, 'IFSC Code', 20).toUpperCase(),
+        bankName: str(b.bankName, 'Bank Name', 120),
+        branch: str(b.branch, 'Branch', 120),
+        upiId: str(b.upiId, 'UPI ID', 120)
+      };
+      await db.run(
+        "INSERT INTO platform_settings(key,value) VALUES('bank_details',?) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+        [JSON.stringify(next)]
+      );
+      cache.invalidateAdmin();
+      return json(res, 200, { ok: true, bankDetails: next });
+    }
+    const adminSubPayMatch = /^\/api\/admin\/subscription-payments\/(\d+)\/(approve|reject)$/.exec(route);
+    if (adminSubPayMatch && method === 'PATCH') {
+      const pid = Number(adminSubPayMatch[1]);
+      const action = adminSubPayMatch[2];
+      const b = await readBody(req);
+      const adminNote = action === 'reject' ? str(b.adminNote, 'Rejection reason', 300) : optStr(b.adminNote, 300);
+      let payRow, compName = '', periodStart = null, periodEnd = null, invoiceNumber = '';
+      await transaction(async () => {
+        payRow = await db.get('SELECT * FROM manual_subscription_payments WHERE id=?', [pid]);
+        if (!payRow) fail(404, 'Subscription payment not found.');
+        if (payRow.status !== 'Pending') fail(409, 'Payment has already been ' + payRow.status.toLowerCase() + '.');
+        await db.lockRow('companies', payRow.company_id);
+        const compRow = await db.get('SELECT id, name, expires FROM companies WHERE id=?', [payRow.company_id]);
+        if (!compRow) fail(404, 'Company not found.');
+        compName = compRow.name;
+        const nowIso = now();
+        if (action === 'approve') {
+          const curExpMs = Date.parse(compRow.expires);
+          const baseMs = Number.isFinite(curExpMs) && curExpMs > Date.now() ? curExpMs : Date.now();
+          periodStart = new Date(baseMs).toISOString();
+          periodEnd = new Date(baseMs + SUBSCRIPTION_PRICING.durationDays * 86400000).toISOString();
+          invoiceNumber = 'PL-INV-' + nowIso.slice(0, 7).replace('-', '') + '-' + String(pid).padStart(4, '0');
+          await db.run(
+            `UPDATE manual_subscription_payments
+             SET status='Approved', admin_note=?, reviewed_by=?, reviewed_at=?, invoice_number=?, period_start=?, period_end=?, updated_at=?
+             WHERE id=?`,
+            [adminNote, u.id, nowIso, invoiceNumber, periodStart, periodEnd, nowIso, pid]
+          );
+          await db.run('UPDATE companies SET plan=?, expires=?, active=1 WHERE id=?', ['Monthly', periodEnd, payRow.company_id]);
+          await db.run('INSERT INTO subscription_payments(company_id,plan,amount,at) VALUES(?,?,?,?)',
+            [payRow.company_id, 'Monthly', Number(payRow.amount || SUBSCRIPTION_PRICING.totalAmount), nowIso]);
+          await db.run('UPDATE subscription_requests SET resolved=1 WHERE company_id=? AND resolved=0', [payRow.company_id]);
+          await logSubPaymentAudit(pid, payRow.company_id, u, 'Approved payment', {
+            utrNumber: payRow.utr_number, paymentMode: payRow.payment_mode, amount: Number(payRow.amount),
+            invoiceNumber, periodStart, periodEnd, adminNote
+          });
+          await notify(payRow.company_id, 'admin', 'Subscription payment approved',
+            'Invoice ' + invoiceNumber + ' · ' + inr(payRow.amount) + ' verified. Active until ' + periodEnd.slice(0, 10) + (adminNote ? ' · ' + adminNote : ''),
+            'subscription', payRow.company_id);
+        } else {
+          await db.run(
+            `UPDATE manual_subscription_payments
+             SET status='Rejected', admin_note=?, reviewed_by=?, reviewed_at=?, updated_at=?
+             WHERE id=?`,
+            [adminNote, u.id, nowIso, nowIso, pid]
+          );
+          await logSubPaymentAudit(pid, payRow.company_id, u, 'Rejected payment', {
+            utrNumber: payRow.utr_number, paymentMode: payRow.payment_mode, amount: Number(payRow.amount),
+            adminNote
+          });
+          await notify(payRow.company_id, 'admin', 'Subscription payment rejected',
+            'UTR ' + payRow.utr_number + ' was rejected: ' + adminNote,
+            'subscription', payRow.company_id);
+        }
+      });
+      cache.invalidateCompany(payRow.company_id);
+      cache.invalidateAdmin();
+      metrics.recordBusiness(action === 'approve' ? 'subscription.approved' : 'subscription.rejected', 'success');
+      const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [payRow.company_id])).map(r => r.email);
+      await dispatchEmail({
+        companyId: payRow.company_id,
+        eventType: action === 'approve' ? 'subscription_approved' : 'subscription_rejected',
+        recipients: [...owners, ...(await adminEmails())],
+        build: (viewUrl, sender) => action === 'approve'
+          ? mailer.subscriptionUpdateEmail(compName, 'Monthly', periodEnd, Number(payRow.amount), true, 'Invoice ' + invoiceNumber + (adminNote ? ' · ' + adminNote : ''), viewUrl, sender)
+          : mailer.adminNoticeEmail(compName, 'Subscription payment rejected', 'Your manual payment (UTR: ' + payRow.utr_number + ') was rejected by Admin. Reason: ' + adminNote, viewUrl, sender)
+      });
+      return json(res, 200, action === 'approve' ? { ok: true, invoiceNumber, periodStart, periodEnd } : { ok: true });
     }
     const detailMatch = /^\/api\/admin\/companies\/(\d+)$/.exec(route);
     if (detailMatch && method === 'GET') {
@@ -1294,7 +1659,95 @@ async function api(req, res, url) {
       plans = (await db.all('SELECT * FROM plans')).map(p => ({ ...p, price: Number(p.price || 0), months: Number(p.months || 0) }));
       await cache.set('plans', plans, 60000);
     }
-    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans });
+    const manualPaymentsRaw = await db.all(`
+      SELECT m.id, m.company_id, m.submitted_by, m.plan, m.subscription_fee, m.maintenance_fee, m.amount,
+             m.payment_mode, m.utr_number, m.paid_at, m.notes, m.receipt_name, m.receipt_mime, m.status,
+             m.admin_note, m.reviewed_by, m.reviewed_at, m.invoice_number, m.period_start, m.period_end,
+             m.created_at, m.updated_at,
+             su.name AS "submittedByName",
+             ru.name AS "reviewedByName"
+      FROM manual_subscription_payments m
+      LEFT JOIN users su ON su.id = m.submitted_by
+      LEFT JOIN users ru ON ru.id = m.reviewed_by
+      WHERE m.company_id = ?
+      ORDER BY m.id DESC LIMIT 50
+    `, [c.id]);
+    const manualPayments = manualPaymentsRaw.map(serializeManualPayment);
+    const subscriptionAudit = (await db.all(
+      'SELECT * FROM subscription_payment_audit WHERE company_id=? ORDER BY id DESC LIMIT 50',
+      [c.id]
+    )).map(a => ({ ...a, details: (() => { try { return JSON.parse(a.details || '{}'); } catch { return {}; } })() }));
+    const bankDetails = await getBankDetails();
+    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans, bankDetails, subscriptionPricing: SUBSCRIPTION_PRICING, manualPayments, subscriptionAudit });
+  }
+  if (route === '/api/subscription/payments' && method === 'POST') {
+    owner(u);
+    await checkRateLimit(req, 'sub_pay', 15, 60000);
+    const b = await readBody(req, 3500000);
+    const paymentMode = str(b.paymentMode, 'Payment mode', 30);
+    if (!PAYMENT_MODES.includes(paymentMode)) fail(400, 'Select a valid payment mode (UPI, NEFT, IMPS, RTGS, or Bank Transfer).');
+    const utrNumber = str(b.utrNumber, 'UTR / Transaction ID', 64).toUpperCase().replace(/\s+/g, '');
+    if (!/^[A-Z0-9_-]{6,64}$/.test(utrNumber)) fail(400, 'Enter a valid UTR / Transaction ID (6–64 alphanumeric characters).');
+    const paidAt = timestamp(b.paidAt || now(), 'Payment date & time');
+    const notes = optStr(b.notes, 300);
+    const requestKey = optStr(b.requestKey, 100);
+    const receipt = validateReceiptUpload(b);
+    let deduplicated = false;
+    let newId;
+    await transaction(async () => {
+      if (requestKey) {
+        const existingKey = await db.get(
+          'SELECT id FROM manual_subscription_payments WHERE company_id=? AND request_key=?',
+          [c.id, requestKey]
+        );
+        if (existingKey) { newId = existingKey.id; deduplicated = true; return; }
+      }
+      const dupUtr = await db.get(
+        "SELECT id FROM manual_subscription_payments WHERE utr_number=? AND status IN ('Pending','Approved')",
+        [utrNumber]
+      );
+      if (dupUtr) fail(409, 'This UTR / Transaction ID has already been submitted.');
+      const stamp = now();
+      newId = await db.insert(
+        `INSERT INTO manual_subscription_payments(
+          company_id, submitted_by, plan, subscription_fee, maintenance_fee, amount,
+          payment_mode, utr_number, paid_at, notes, receipt_name, receipt_mime, receipt_data,
+          status, request_key, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Pending',?,?,?)`,
+        [
+          c.id, u.id, SUBSCRIPTION_PRICING.plan,
+          SUBSCRIPTION_PRICING.subscriptionFee, SUBSCRIPTION_PRICING.maintenanceFee, SUBSCRIPTION_PRICING.totalAmount,
+          paymentMode, utrNumber, paidAt, notes,
+          receipt.receiptName, receipt.receiptMime, receipt.receiptData,
+          requestKey, stamp, stamp
+        ]
+      );
+      await logSubPaymentAudit(newId, c.id, u, 'Submitted payment', {
+        utrNumber, paymentMode, amount: SUBSCRIPTION_PRICING.totalAmount,
+        subscriptionFee: SUBSCRIPTION_PRICING.subscriptionFee,
+        maintenanceFee: SUBSCRIPTION_PRICING.maintenanceFee,
+        receiptName: receipt.receiptName
+      });
+      await notify(null, 'admin', 'Manual subscription payment submitted',
+        c.name + ' submitted ' + inr(SUBSCRIPTION_PRICING.totalAmount) + ' via ' + paymentMode + ' (UTR: ' + utrNumber + ')',
+        'subscription', c.id);
+    });
+    if (deduplicated) return json(res, 201, { ok: true, id: newId, status: 'Pending', deduplicated: true });
+    cache.invalidateCompany(c.id);
+    cache.invalidateAdmin();
+    metrics.recordBusiness('subscription.submitted', 'success');
+    const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [c.id])).map(r => r.email);
+    await dispatchEmail({
+      companyId: c.id, eventType: 'subscription_payment_submitted',
+      recipients: [...owners, ...(await adminEmails())],
+      build: (viewUrl, sender) => mailer.manualPaymentSubmittedEmail(c.name, u.name, {
+        subscriptionFee: SUBSCRIPTION_PRICING.subscriptionFee,
+        maintenanceFee: SUBSCRIPTION_PRICING.maintenanceFee,
+        amount: SUBSCRIPTION_PRICING.totalAmount,
+        paymentMode, utrNumber
+      }, viewUrl, sender)
+    });
+    return json(res, 201, { ok: true, id: newId, status: 'Pending', amount: SUBSCRIPTION_PRICING.totalAmount });
   }
   if (route === '/api/purchases' && method === 'GET') {
     const page = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
