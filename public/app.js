@@ -83,8 +83,43 @@ const app = document.querySelector('#app'), dialog = document.querySelector('#mo
 const opModalHost = document.querySelector('#op-modal-host');
 const isAdminPortal = typeof location !== 'undefined' && location.pathname.startsWith('/admin');
 let opPopupCallback = null, opPopupCancel = null;
+function normalizePhoneDigits(v) {
+  let digits = String(v ?? '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  return digits;
+}
+function farmerIdFromPhone(v) {
+  const digits = normalizePhoneDigits(v);
+  return digits.length >= 10 && digits.length <= 15 ? 'FRM-' + digits : '';
+}
+function stripCcText(v) {
+  return String(v ?? '')
+    .replace(/\s*[·•|-]?\s*\bCC\b\s*[\d.]*\s*%?/gi, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\bCash\s*cutting\b\s*[\d.]*\s*%?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s·•|-]+|[\s·•|-]+$/g, '')
+    .trim();
+}
+function getStoredPref(key, fallback) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const val = localStorage.getItem(key);
+      if (val !== null && val !== '') return val;
+    }
+  } catch {}
+  return fallback;
+}
+function setStoredPref(key, val) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, String(val));
+  } catch {}
+}
 const S = {
   user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
+  purchaseView: getStoredPref('pl_purchase_view', 'grid') === 'list' ? 'list' : 'grid',
+  purchaseGridCols: Number(getStoredPref('pl_grid_cols', '2')) === 3 ? 3 : 2,
   bankDetails: null, subscriptionPricing: { plan: 'Monthly', subscriptionFee: 150000, maintenanceFee: 50000, totalAmount: 200000, durationDays: 30 },
   manualPayments: [], subscriptionAudit: [], adminPayFilter: 'All',
   settingsTab: 'Company', settingsUnlocked: false, pinResetMode: false,
@@ -462,7 +497,8 @@ function empty(title, text) { return '<div class="empty"><b>' + esc(title) + '</
 function filteredRows() {
   return S.purchases.filter(p => {
     const date = dayKey(p.purchaseAt);
-    return (!S.query || [p.farmer, p.location, p.variety, p.employee, String(p.id)].join(' ').toLowerCase().includes(S.query.toLowerCase())) &&
+    const fid = p.farmerId || farmerIdFromPhone(p.phone || '');
+    return (!S.query || [p.farmer, fid, p.phone, p.location, p.variety, p.employee, String(p.id)].join(' ').toLowerCase().includes(S.query.toLowerCase())) &&
       (S.status === 'All statuses' || (S.status === 'Overdue' ? p.overdue : p.status === S.status)) &&
       (!S.farmer || p.farmer === S.farmer) && (!S.employee || p.employee === S.employee) &&
       (!S.variety || p.variety === S.variety) && (!S.location || p.location === S.location) &&
@@ -572,6 +608,7 @@ function firstMissingInstallmentPrereq(f) {
   if (!el) return null;
   if (!el.farmer?.value?.trim()) return el.farmer;
   if (!el.location?.value?.trim()) return el.location;
+  if (!farmerIdFromPhone(el.phone?.value)) return el.phone;
   if (!el.variety?.value?.trim()) return el.variety;
   if (!el.purchaseAt?.value?.trim()) return el.purchaseAt;
   if (el.bagWeight?.value?.trim() === '' || !(Number(el.bagWeight?.value) > 0)) return el.bagWeight;
@@ -584,10 +621,14 @@ function firstMissingInstallmentPrereq(f) {
 function installmentPrerequisitesMet(f) {
   return Boolean(f?.elements) && !firstMissingInstallmentPrereq(f);
 }
+function farmerIdBadge(p) {
+  const fid = p?.farmerId || farmerIdFromPhone(p?.phone || '');
+  return fid ? '<span class="farmer-id-pill">' + esc(fid) + '</span>' : '';
+}
 function card(p) {
   const amountLabel = t(p.overpaid ? 'Overpaid' : 'Outstanding');
-  return '<article class="purchase-card"><div class="card-top"><div><div class="eyebrow">' + esc(t('Purchase #{id}', { id: p.id })) + '</div><h3>' +
-    esc(p.farmer) + '</h3><div class="muted small">' + esc(p.location) + ' · ' + esc(timeText(p.purchaseAt)) + '</div></div>' + badge(p) +
+  return '<article class="purchase-card"><div class="card-top"><div><div class="eyebrow">' + esc(t('Purchase #{id}', { id: p.id })) + ' ' + farmerIdBadge(p) + '</div><h3>' +
+    esc(p.farmer) + '</h3><div class="muted small">' + esc(p.location) + (p.phone ? ' · ' + esc(p.phone) : '') + ' · ' + esc(timeText(p.purchaseAt)) + '</div></div>' + badge(p) +
     '</div><div class="detail-grid"><div><small>' + esc(t('Quantity')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(p.bags), extra: count(p.extraKg) })) + '</b></div>' +
     '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Price / quintal')) + '</small><b>' + money(p.price * 100) +
     '</b></div><div><small>' + esc(t('Gross Purchase Value (GPV)')) + '</small><b>' + money(p.gross) + '</b><div class="cell-sub">' + esc(t('Net payable')) + ': <b>' + money(p.net) + '</b></div></div><div><small>' + esc(t('Market fees')) + '</small><b>' +
@@ -599,44 +640,86 @@ function card(p) {
     btn(t('Edit Details'), 'edit', 'edit', 'secondary', 'data-id="' + p.id + '"') +
     btn(t('Edits'), 'audit', 'history', 'ghost', 'data-id="' + p.id + '"') + '</div></article>';
 }
+function purchaseListRow(p) {
+  const fid = p.farmerId || farmerIdFromPhone(p.phone || '');
+  return '<tr>' +
+    '<td class="cell-main">#' + p.id + '<div class="cell-sub">' + esc(timeText(p.purchaseAt)) + '</div></td>' +
+    '<td class="rt-primary"><div class="cell-main">' + esc(p.farmer) + '</div><div class="cell-sub">' + (fid ? '<span class="farmer-id-pill">' + esc(fid) + '</span> ' : '') + esc(p.location) + (p.phone ? ' · ' + esc(p.phone) : '') + '</div></td>' +
+    '<td data-label="' + esc(t('Variety')) + '"><div>' + esc(p.variety) + '</div><div class="cell-sub">' + esc(t('{bags} bags + {extra} kg', { bags: count(p.bags), extra: count(p.extraKg) })) + '</div></td>' +
+    '<td data-label="' + esc(t('Price / quintal')) + '">' + money(p.price * 100) + '</td>' +
+    '<td data-label="' + esc(t('Gross Purchase Value (GPV)')) + '"><div class="cell-main">' + money(p.gross) + '</div><div class="cell-sub">' + esc(t('Net payable')) + ': <b>' + money(p.net) + '</b></div></td>' +
+    '<td data-label="' + esc(t('Paid')) + ' / ' + esc(t('Due')) + '"><div>' + money(p.paid) + '</div><div class="cell-sub">' + esc(t('Due')) + ': <b>' + money(p.overpaid || p.due) + '</b></div></td>' +
+    '<td data-label="' + esc(t('Status')) + '">' + badge(p) + '</td>' +
+    '<td class="rt-action"><div class="row-actions">' +
+      '<button type="button" class="primary" data-action="payment" data-id="' + p.id + '">' + esc(t('Update Payment')) + '</button>' +
+      '<button type="button" class="secondary" data-action="receipt" data-id="' + p.id + '">' + esc(t('Receipt')) + '</button>' +
+      '<button type="button" class="secondary" data-action="edit" data-id="' + p.id + '">' + esc(t('Edit')) + '</button>' +
+      '<button type="button" class="ghost" data-action="audit" data-id="' + p.id + '">' + esc(t('Edits')) + '</button>' +
+    '</div></td>' +
+  '</tr>';
+}
 function cardResults() {
   const rows = filteredRows().filter(p => S.page !== 'Payments' || S.status !== 'All statuses' || p.due > 0);
-  return rows.length ? '<div class="cards">' + rows.map(card).join('') + '</div>' : '<div class="panel">' + empty(t('No matching purchases'), t('Try changing your filters.')) + '</div>';
+  if (!rows.length) return '<div class="panel">' + empty(t('No matching purchases'), t('Try changing your filters.')) + '</div>';
+  if (S.purchaseView === 'list') {
+    return '<section class="panel"><div class="table-wrap"><table class="responsive-table purchase-list-table"><thead><tr>' +
+      '<th>' + esc(t('Purchase #')) + '</th><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Variety')) + ' / ' + esc(t('Quantity')) + '</th>' +
+      '<th>' + esc(t('Price / quintal')) + '</th><th>' + esc(t('GPV / Net payable')) + '</th><th>' + esc(t('Paid')) + ' / ' + esc(t('Due')) + '</th>' +
+      '<th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th>' +
+    '</tr></thead><tbody>' + rows.map(purchaseListRow).join('') + '</tbody></table></div></section>';
+  }
+  const cols = S.purchaseGridCols === 3 ? 3 : 2;
+  return '<div class="cards cols-' + cols + '">' + rows.map(card).join('') + '</div>';
 }
 function statusOptions() {
   return ['All statuses', 'Unpaid', 'Partially Paid', 'Paid', 'Overdue', 'Overpaid'].map(x => '<option value="' + esc(x) + '" ' + (S.status === x ? 'selected' : '') + '>' + esc(t(x)) + '</option>').join('');
 }
 function purchasesPage() {
   const isPay = S.page === 'Payments';
+  const viewControls = '<div class="view-controls">' +
+    '<div class="segments" role="group" aria-label="' + esc(t('View mode')) + '">' +
+      '<button type="button" data-action="set-purchase-view" data-value="grid" class="' + (S.purchaseView === 'grid' ? 'selected' : '') + '">' + esc(t('Grid View')) + '</button>' +
+      '<button type="button" data-action="set-purchase-view" data-value="list" class="' + (S.purchaseView === 'list' ? 'selected' : '') + '">' + esc(t('List View')) + '</button>' +
+    '</div>' +
+    (S.purchaseView === 'grid'
+      ? '<div class="segments" role="group" aria-label="' + esc(t('Cards per row')) + '">' +
+          '<button type="button" data-action="set-grid-cols" data-value="2" class="' + (S.purchaseGridCols === 2 ? 'selected' : '') + '">' + esc(t('2 / row')) + '</button>' +
+          '<button type="button" data-action="set-grid-cols" data-value="3" class="' + (S.purchaseGridCols === 3 ? 'selected' : '') + '">' + esc(t('3 / row')) + '</button>' +
+        '</div>'
+      : '') +
+  '</div>';
   return head(t(isPay ? 'Payment register' : 'Purchase register'), t(isPay ? 'Track farmer payments and committed balances.' : 'Review and manage individual paddy purchases.'),
     '<div class="head-actions">' + btn(t('Export CSV'), 'export-purchases', 'download', 'secondary') + (isPay ? '' : btn(t('New purchase'), 'new')) + '</div>') +
-    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search farmer, village or employee')) + '" value="' + esc(S.query) +
+    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search farmer, ID, phone, village or employee')) + '" value="' + esc(S.query) +
     '"><select id="status-filter" aria-label="' + esc(t('Payment status')) + '">' + statusOptions() + '</select>' +
     '<input type="date" id="filter-from" aria-label="' + esc(t('From date')) + '" value="' + esc(S.from) + '">' +
     '<input type="date" id="filter-to" aria-label="' + esc(t('To date')) + '" value="' + esc(S.to) + '">' +
-    btn(t('Clear'), 'clear-filters', '', 'ghost') + '</div><div id="card-results">' + cardResults() + '</div>';
+    btn(t('Clear'), 'clear-filters', '', 'ghost') + viewControls + '</div><div id="card-results">' + cardResults() + '</div>';
 }
 function farmerLedgerRows() {
   const map = new Map();
   for (const p of S.purchases) {
-    const key = p.farmer.toLowerCase() + '|' + p.location.toLowerCase();
-    const cur = map.get(key) || { farmer: p.farmer, location: p.location, phone: '', count: 0, bags: 0, quintals: 0, net: 0, paid: 0, due: 0, lastAt: p.purchaseAt };
+    const fid = p.farmerId || farmerIdFromPhone(p.phone || '');
+    const key = fid || (p.farmer.toLowerCase() + '|' + p.location.toLowerCase());
+    const cur = map.get(key) || { farmerId: fid, farmer: p.farmer, location: p.location, phone: p.phone || '', count: 0, bags: 0, quintals: 0, net: 0, paid: 0, due: 0, lastAt: p.purchaseAt };
     cur.count++; cur.bags += p.bags; cur.quintals += p.quintals; cur.net += p.net; cur.paid += p.paid; cur.due += p.due;
     if (p.phone && !cur.phone) cur.phone = p.phone;
+    if (fid && !cur.farmerId) cur.farmerId = fid;
     if (Date.parse(p.purchaseAt) > Date.parse(cur.lastAt)) cur.lastAt = p.purchaseAt;
     map.set(key, cur);
   }
   const q = S.query.toLowerCase();
-  return [...map.values()].filter(f => !q || [f.farmer, f.location, f.phone].join(' ').toLowerCase().includes(q))
+  return [...map.values()].filter(f => !q || [f.farmerId, f.farmer, f.location, f.phone].join(' ').toLowerCase().includes(q))
     .sort((a, b) => b.due - a.due || b.net - a.net);
 }
 function farmersTable() {
   const rows = farmerLedgerRows();
   if (!rows.length) return empty(t('No farmers found'), t('Record a purchase to build your farmer ledger.'));
-  return '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Phone')) + '</th><th>' + esc(t('Purchases')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Net payable')) + '</th><th>' + esc(t('Paid')) + '</th><th>' + esc(t('Outstanding')) + '</th><th></th></tr></thead><tbody>' +
+  return '<div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Farmer')) + '</th><th>' + esc(t('Farmer ID')) + '</th><th>' + esc(t('Mobile number')) + '</th><th>' + esc(t('Purchases')) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Net payable')) + '</th><th>' + esc(t('Paid')) + '</th><th>' + esc(t('Outstanding')) + '</th><th></th></tr></thead><tbody>' +
     rows.map(f => '<tr><td class="rt-primary"><div class="farmer-cell"><span class="initial">' + esc(initials(f.farmer)) +
-      '</span><div><div class="cell-main">' + esc(f.farmer) + '</div><div class="cell-sub">' + esc(f.location) + '</div></div></div></td><td data-label="' + esc(t('Phone')) + '">' +
-      esc(f.phone || '—') + '</td><td data-label="' + esc(t('Purchases')) + '">' + count(f.count) + '</td><td data-label="' + esc(t('Quantity')) + '">' + esc(t('{n} qtl', { n: count(f.quintals) })) + '<div class="cell-sub">' + esc(t('{n} bags', { n: count(f.bags) })) + '</div></td>' +
+      '</span><div><div class="cell-main">' + esc(f.farmer) + '</div><div class="cell-sub">' + esc(f.location) + '</div></div></div></td>' +
+      '<td data-label="' + esc(t('Farmer ID')) + '">' + (f.farmerId ? '<span class="farmer-id-pill">' + esc(f.farmerId) + '</span>' : '—') + '</td>' +
+      '<td data-label="' + esc(t('Mobile number')) + '">' + esc(f.phone || '—') + '</td><td data-label="' + esc(t('Purchases')) + '">' + count(f.count) + '</td><td data-label="' + esc(t('Quantity')) + '">' + esc(t('{n} qtl', { n: count(f.quintals) })) + '<div class="cell-sub">' + esc(t('{n} bags', { n: count(f.bags) })) + '</div></td>' +
       '<td class="cell-main" data-label="' + esc(t('Net payable')) + '">' + money(f.net) + '</td><td data-label="' + esc(t('Paid')) + '">' + money(f.paid) + '</td><td class="cell-main" data-label="' + esc(t('Outstanding')) + '">' +
       (f.due > 0 ? '<span class="badge partial">' + money(f.due) + '</span>' : '<span class="badge">' + esc(t('Settled')) + '</span>') +
       '</td><td class="rt-action"><button class="link-btn" data-action="view-farmer" data-value="' + esc(f.farmer) + '">' + esc(t('Ledger')) + ' ' + icon('chevron') + '</button></td></tr>').join('') +
@@ -1044,12 +1127,13 @@ function purchaseForm(p) {
     ? '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + '</h3><span class="muted small">' + esc(t('Manage installments in Update Payment.')) + '</span></div>' +
       commitChips(p) + '</div>'
     : '';
+  const initFarmerId = d.farmerId || farmerIdFromPhone(d.phone || '');
   modal(t(p ? 'Edit purchase details' : 'New purchase'),
     '<form id="purchase-form" data-id="' + (p?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
-    '<div class="form-section"><h3>' + esc(t('Farmer details')) + '</h3><div class="form-grid cols-4">' +
+    '<div class="form-section"><div class="fee-head"><h3>' + esc(t('Farmer details')) + '</h3><span id="farmer-id-preview" class="farmer-id-pill" style="display:' + (initFarmerId ? 'inline-flex' : 'none') + '">' + esc(t('Farmer ID')) + ': ' + esc(initFarmerId) + '</span></div><div class="form-grid cols-4">' +
     field(t('Farmer name'), 'farmer', d.farmer, 'text', 'required list="farmer-list" maxlength="160" placeholder="' + esc(t('Enter name')) + '"') +
     field(t('Location'), 'location', d.location, 'text', 'required list="location-list" maxlength="160" placeholder="' + esc(t('Village / town')) + '"') +
-    field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30" placeholder="' + esc(t('Optional')) + '"') +
+    field(t('Mobile number'), 'phone', d.phone || '', 'tel', 'required maxlength="20" inputmode="tel" pattern="[0-9+\\-\\s]{10,20}" placeholder="' + esc(t('10-digit mobile number')) + '"') +
     field(t('Remarks'), 'notes', d.notes || '', 'text', 'maxlength="500" placeholder="' + esc(t('Optional')) + '"') +
     '</div><datalist id="farmer-list">' + [...new Set(S.purchases.map(x => x.farmer))].map(v => '<option value="' + esc(v) + '">').join('') +
     '</datalist><datalist id="location-list">' + [...new Set(S.purchases.map(x => x.location))].map(v => '<option value="' + esc(v) + '">').join('') +
@@ -1254,7 +1338,6 @@ function purchaseUnallocatedPaise(p) {
 function paymentForm(p, activeInstAction = null) {
   const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
   const insts = Array.isArray(p.installments) ? p.installments : [];
-  const existingCommits = (Array.isArray(p.commitments) && p.commitments.length) ? p.commitments : (p.dueAt ? [{ dueAt: p.dueAt, amount: p.due }] : []);
   const unallocated = purchaseUnallocatedPaise(p);
   const instTableHtml = insts.length
     ? '<div class="table-wrap"><table class="responsive-table inst-table"><thead><tr>' +
@@ -1275,6 +1358,7 @@ function paymentForm(p, activeInstAction = null) {
           '<td data-label="' + esc(t(done ? 'Paid On Date & Time' : 'Due Date & Time')) + '">' + esc(formatDateTime24(i.scheduledAt)) + '</td>' +
           '<td class="rt-action"><div class="row-actions">' +
             '<button type="button" class="secondary" data-action="open-edit-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Edit')) + '</button>' +
+            '<button type="button" class="ghost" data-action="print-inst-receipt" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + icon('printer') + esc(t('Print')) + '</button>' +
             (!done ? '<button type="button" class="primary" data-action="open-pay-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Mark as Paid')) + '</button>' +
               '<button type="button" class="ghost" data-action="open-del-inst" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Delete')) + '</button>' : '') +
           '</div></td>' +
@@ -1316,16 +1400,10 @@ function paymentForm(p, activeInstAction = null) {
         '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
         '<button type="submit" class="danger">' + esc(t('Delete')) + '</button></div></form></div>';
     }
-  } else if (activeInstAction?.type === 'commit') {
-    actionPanelHtml = '<div class="inst-action-panel"><form id="commit-form" data-id="' + p.id + '">' +
-      '<div class="inst-action-head"><h4>' + esc(t('Payment commitment')) + '</h4>' + actorBadge + '</div>' +
-      '<div class="form-grid" style="margin-top:8px">' + commitCountSelect(existingCommits.length) + '</div><div id="commit-rows"></div>' +
-      '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="cancel-inst-action" data-id="' + p.id + '">' + esc(t('Cancel')) + '</button>' +
-      '<button type="submit" class="primary">' + esc(t('Save commitment')) + '</button></div></form></div>';
   }
   const ccModeLabel = p.ccOnGpv ? t('CC') + ' (GPV ' + count(p.cashPercent ?? 1) + '%)' : t('CC') + ' (' + t('Installments') + ')';
   modal(t('Update payment'),
-    '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + '</p>' +
+    '<p class="muted">' + esc(t('Purchase #{id}', { id: p.id })) + ' · ' + esc(p.farmer) + ' ' + farmerIdBadge(p) + '</p>' +
     '<div class="calc">' +
       '<div class="calc-row gpv-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) + '</b></div>' +
       '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + '</span><b>' + money(mfPaise) + '</b></div>' +
@@ -1337,7 +1415,7 @@ function paymentForm(p, activeInstAction = null) {
     '</div>' +
     '<div class="form-section"><div class="inst-section-head"><h3>' + esc(t('Installments')) + ' (' + insts.length + ')</h3>' +
       '<div class="head-actions">' +
-      (!insts.length ? '<button type="button" class="ghost inst-add-btn" data-action="open-commit" data-id="' + p.id + '">' + esc(t('Payment commitment')) + '</button>' : '') +
+      btn(t('Print Receipt'), 'receipt', 'printer', 'secondary', 'data-id="' + p.id + '"') +
       ((p.due > 0 || unallocated > 0) ? '<button type="button" class="primary inst-add-btn" data-action="open-add-inst" data-id="' + p.id + '">' + icon('plus') + esc(t('Add Installment')) + '</button>' : '') +
       '</div></div>' + instTableHtml + actionPanelHtml + '</div>' +
     '<div class="form-section"><h3>' + esc(t('Payment history')) + '</h3>' + (p.payments.length ? p.payments.map(x =>
@@ -1345,7 +1423,6 @@ function paymentForm(p, activeInstAction = null) {
       (x.ccAmount > 0 ? ' <span class="small muted">(' + esc(t('Gross')) + ': ' + money(x.grossAmount) + ', ' + esc(t('CC')) + ': −' + money(x.ccAmount) + ')</span>' : '') +
       '<div class="muted small">' + esc(formatDateTime24(x.paid_at)) + ' · ' + esc(x.userName) + (x.notes ? ' · ' + esc(x.notes) : '') + '</div></div>').join('') :
       '<p class="muted small">' + esc(t('No payments recorded.')) + '</p>') + '</div>', true);
-  if (activeInstAction?.type === 'commit') renderCommitRows(document.querySelector('#commit-rows'), existingCommits.length, p.due, existingCommits);
   const activeForm = document.querySelector('#add-inst-form') || document.querySelector('#edit-inst-form') || document.querySelector('#pay-inst-form');
   if (activeForm) syncSingleInstallmentForm(activeForm);
 }
@@ -1377,7 +1454,8 @@ async function auditForm(p) {
 }
 function detailForm(p) {
   const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
-  const entries = [[t('Farmer location'), p.location], ...(p.phone ? [[t('Phone'), p.phone]] : []), ...(p.farmerEmail ? [[t('Farmer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
+  const fid = p.farmerId || farmerIdFromPhone(p.phone || '');
+  const entries = [...(fid ? [[t('Farmer ID'), fid]] : []), [t('Farmer location'), p.location], ...(p.phone ? [[t('Mobile number'), p.phone]] : []), ...(p.farmerEmail ? [[t('Farmer email'), p.farmerEmail]] : []), [t('Purchase date'), timeText(p.purchaseAt)], [t('Variety'), p.variety],
   [t('Bags'), count(p.bags)], [t('Weight per bag'), t('{n} kg', { n: count(p.bagWeight) })], [t('Extra weight'), t('{n} kg', { n: count(p.extraKg) })],
   ...(p.feesApplicable && Number(p.extraFeeBag || 0) > 0 ? [[t('Fee-counted bags'), t('{n} (+1 extra)', { n: count(p.feeBags ?? (p.bags + 1)) })]] : []),
   [t('Total weight'), t('{n} kg', { n: count(p.totalKg) })], [t('Price / quintal'), money(p.price * 100)], [t('Gross Purchase Value (GPV)'), money(p.gross)],
@@ -1394,35 +1472,99 @@ function detailForm(p) {
     btn(t('Edit Details'), 'edit', 'edit', 'secondary', 'data-id="' + p.id + '"') +
     btn(t('Edits'), 'audit', 'history', 'ghost', 'data-id="' + p.id + '"') + '</div>');
 }
-function receiptForm(p) {
-  const mfPaise = p.marketFee ?? ((p.daduvai || 0) + (p.labour || 0));
-  const mfRate = p.marketFeeRate ?? 23;
-  const hasCash = Number(p.cash || 0) > 0;
-  const instList = Array.isArray(p.installments) ? p.installments : [];
-  const ccReceiptLabel = p.ccOnGpv ? esc(t('CC')) + ' (GPV ' + count(p.cashPercent) + '%)' : esc(t('CC')) + ' (' + esc(t('Installments')) + ')';
-  const instTable = instList.length
-    ? '<div class="form-section"><h3>' + esc(t('Installments')) + '</h3><div class="table-wrap"><table><thead><tr><th>#</th><th>' + esc(t('Payment status')) + '</th><th>' + esc(t('Payment method')) + '</th><th>' + esc(t('Paid On')) + ' / ' + esc(t('Due Date')) + '</th><th>' + esc(t('Amount')) + '</th><th>' + esc(t('CC')) + '</th><th>' + esc(t('Net amount')) + '</th></tr></thead><tbody>' +
-      instList.map(i => '<tr><td>#' + i.seq + '</td><td>' + esc(t(i.status)) + '</td><td>' + esc(t(i.method)) + '</td><td>' + esc(formatDateTime24(i.scheduledAt)) + '</td><td>' + money(i.amount) + '</td><td>' + (i.ccApplicable ? '−' + money(i.ccAmount) : '—') + '</td><td>' + money(i.netAmount) + '</td></tr>').join('') +
+function receiptForm(p, selectedInstId = null) {
+  const fid = p.farmerId || farmerIdFromPhone(p.phone || '');
+  const instList = Array.isArray(p.installments) ? [...p.installments].sort((a, b) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt) || a.seq - b.seq) : [];
+  const selectedInst = selectedInstId ? instList.find(x => x.id === Number(selectedInstId)) : null;
+  const standalonePays = (Array.isArray(p.payments) ? p.payments : []).filter(x => !x.installmentId);
+  const modeBar = instList.length
+    ? '<div class="receipt-mode-bar no-print">' +
+        '<button type="button" class="' + (!selectedInst ? 'primary' : 'secondary') + '" data-action="receipt" data-id="' + p.id + '">' + esc(t('Full Purchase Receipt')) + '</button>' +
+        instList.map(i => '<button type="button" class="' + (selectedInst && selectedInst.id === i.id ? 'primary' : 'secondary') + '" data-action="print-inst-receipt" data-id="' + p.id + '" data-inst-id="' + i.id + '">' + esc(t('Installment #{n}', { n: i.seq })) + '</button>').join('') +
+      '</div>'
+    : '';
+  let upToInsts = instList;
+  let upToStandalone = standalonePays;
+  let paidSummaryLabel = t('Total paid');
+  let dueSummaryLabel = t('Outstanding due');
+  let paidSummaryAmount = Number(p.paid || 0);
+  let dueSummaryAmount = Number(p.due || 0);
+  let selectedInstBox = '';
+  if (selectedInst) {
+    const selMs = Date.parse(selectedInst.scheduledAt);
+    upToInsts = instList.filter(i => {
+      const iMs = Date.parse(i.scheduledAt);
+      return iMs < selMs || (iMs === selMs && i.seq <= selectedInst.seq) || i.id === selectedInst.id;
+    });
+    upToStandalone = standalonePays.filter(x => Date.parse(x.paid_at) <= selMs);
+    paidSummaryAmount = upToInsts.filter(i => i.status === 'PAID').reduce((s, i) => s + Number(i.netAmount || 0), 0) +
+      upToStandalone.reduce((s, x) => s + Number(x.amount || 0), 0);
+    dueSummaryAmount = Math.max(0, Number(p.net || 0) - paidSummaryAmount);
+    paidSummaryLabel = t('Paid up to this date');
+    dueSummaryLabel = t('Balance remaining as of this date');
+    const cleanSelNote = stripCcText(selectedInst.notes || '');
+    selectedInstBox = '<div class="inst-highlight-box">' +
+      '<div class="eyebrow">' + esc(t('Installment #{n} Receipt', { n: selectedInst.seq })) + '</div>' +
+      '<div class="detail-grid">' +
+        '<div><small>' + esc(t('Installment #')) + '</small><b>#' + selectedInst.seq + '</b></div>' +
+        '<div><small>' + esc(t('Payment status')) + '</small><b>' + esc(t(selectedInst.status)) + '</b></div>' +
+        '<div><small>' + esc(t('Payment method')) + '</small><b>' + esc(t(selectedInst.method)) + '</b></div>' +
+        '<div><small>' + esc(t(selectedInst.status === 'PAID' ? 'Paid On Date & Time' : 'Due Date & Time')) + '</small><b>' + esc(formatDateTime24(selectedInst.scheduledAt)) + '</b></div>' +
+        '<div><small>' + esc(t('Amount')) + '</small><b>' + money(selectedInst.netAmount) + '</b></div>' +
+        '<div><small>' + esc(t('Recorded by')) + '</small><b>' + esc(selectedInst.userName || p.employee || '—') + '</b></div>' +
+        (cleanSelNote ? '<div><small>' + esc(t('Remarks')) + '</small><b>' + esc(cleanSelNote) + '</b></div>' : '') +
+      '</div></div>';
+  }
+  const instTable = upToInsts.length
+    ? '<div class="form-section"><h3>' + esc(t(selectedInst ? 'Installments & payments up to this date' : 'Installments')) + '</h3>' +
+      '<div class="table-wrap"><table class="print-table"><thead><tr>' +
+        '<th>#</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Method')) + '</th>' +
+        '<th>' + esc(t('Date & Time')) + '</th><th>' + esc(t('Amount')) + '</th><th>' + esc(t('Recorded by')) + '</th><th>' + esc(t('Notes')) + '</th>' +
+      '</tr></thead><tbody>' +
+      upToInsts.map(i => '<tr><td>#' + i.seq + '</td><td>' + esc(t(i.status)) + '</td><td>' + esc(t(i.method)) + '</td><td>' + esc(formatDateTime24(i.scheduledAt)) + '</td><td>' + money(i.netAmount) + '</td><td>' + esc(i.userName || p.employee || '—') + '</td><td>' + esc(stripCcText(i.notes || '') || '—') + '</td></tr>').join('') +
       '</tbody></table></div></div>'
     : '';
-  modal(t('Purchase slip · #{id}', { id: p.id }),
-    '<div class="receipt-sheet"><div class="receipt-head"><div><h3>' + esc(S.company.name) + '</h3><div class="small muted">' + esc(t('Paddy Purchase Slip #{id}', { id: p.id })) +
-    '</div></div><div class="small muted" style="text-align:right">' + esc(timeText(p.purchaseAt)) + '</div></div>' +
-    '<div class="detail-grid"><div><small>' + esc(t('Farmer')) + '</small><b>' + esc(p.farmer) + '</b></div><div><small>' + esc(t('Village / Location')) + '</small><b>' + esc(p.location) +
-    '</b></div>' + (p.phone ? '<div><small>' + esc(t('Phone')) + '</small><b>' + esc(p.phone) + '</b></div>' : '') +
-    '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div><div><small>' + esc(t('Weight')) + '</small><b>' + count(p.bags) + ' × ' + esc(t('{n} kg', { n: count(p.bagWeight) })) +
-    ' + ' + esc(t('{n} kg', { n: count(p.extraKg) })) + ' = ' + esc(t('{n} kg', { n: count(p.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(p.quintals) })) + ')</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' +
-    money(p.price * 100) + '</b></div></div><div class="calc"><div class="calc-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) +
-    '</b></div>' + (p.feesApplicable ? '<div class="calc-row"><span>' + esc(t('Market fees (MF)')) + ' (' + (Number(p.extraFeeBag || 0) > 0 ? count(p.feeBags ?? (p.bags + 1)) + ' ' + esc(t('bags')) + ' · +1 · ' : '') + money(mfRate * 100) + '/bag)</span><b>− ' + money(mfPaise) + '</b></div>' : '') +
-    (hasCash ? '<div class="calc-row"><span>' + ccReceiptLabel + '</span><b>− ' + money(p.cash) + '</b></div>' : '') +
-    '<div class="calc-row total"><span>' + esc(t('Net payable')) + '</span><b>' + money(p.net) + '</b></div>' +
-    '<div class="calc-row"><span>' + esc(t('Total paid')) + '</span><b>' + money(p.paid) + '</b></div>' +
-    '<div class="calc-row"><span>' + esc(t('Outstanding due')) + '</span><b>' + money(p.due) + '</b></div></div>' +
+  const standaloneTable = upToStandalone.length
+    ? '<div class="form-section"><h3>' + esc(t('Payment history')) + '</h3>' +
+      '<div class="table-wrap"><table class="print-table"><thead><tr>' +
+        '<th>' + esc(t('Date & Time')) + '</th><th>' + esc(t('Method')) + '</th><th>' + esc(t('Amount')) + '</th><th>' + esc(t('Recorded by')) + '</th><th>' + esc(t('Notes')) + '</th>' +
+      '</tr></thead><tbody>' +
+      upToStandalone.map(x => '<tr><td>' + esc(formatDateTime24(x.paid_at)) + '</td><td>' + esc(t(x.method)) + '</td><td>' + money(x.amount) + '</td><td>' + esc(x.userName || '—') + '</td><td>' + esc(stripCcText(x.notes || '') || '—') + '</td></tr>').join('') +
+      '</tbody></table></div></div>'
+    : '';
+  const cleanNotes = stripCcText(p.notes || '');
+  const titleText = selectedInst ? t('Installment #{n} Receipt', { n: selectedInst.seq }) + ' · #' + p.id : t('Purchase slip · #{id}', { id: p.id });
+  modal(titleText,
+    modeBar +
+    '<div class="receipt-sheet"><div class="receipt-head"><div><h3>' + esc(S.company.name) + '</h3><div class="small muted">' + esc(selectedInst ? t('Paddy Purchase #{id} · Installment #{n}', { id: p.id, n: selectedInst.seq }) : t('Paddy Purchase Slip #{id}', { id: p.id })) +
+    '</div></div><div class="small muted" style="text-align:right"><div>' + esc(timeText(p.purchaseAt)) + '</div><div><b>' + esc(t(p.status)) + '</b></div></div></div>' +
+    '<div class="detail-grid">' +
+      (fid ? '<div><small>' + esc(t('Farmer ID')) + '</small><b>' + esc(fid) + '</b></div>' : '') +
+      '<div><small>' + esc(t('Farmer')) + '</small><b>' + esc(p.farmer) + '</b></div>' +
+      (p.phone ? '<div><small>' + esc(t('Mobile number')) + '</small><b>' + esc(p.phone) + '</b></div>' : '') +
+      '<div><small>' + esc(t('Village / Location')) + '</small><b>' + esc(p.location) + '</b></div>' +
+      '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(p.variety) + '</b></div>' +
+      '<div><small>' + esc(t('Bags')) + '</small><b>' + count(p.bags) + '</b></div>' +
+      '<div><small>' + esc(t('Weight / bag (kg)')) + '</small><b>' + esc(t('{n} kg', { n: count(p.bagWeight) })) + '</b></div>' +
+      '<div><small>' + esc(t('Extra kgs')) + '</small><b>' + esc(t('{n} kg', { n: count(p.extraKg) })) + '</b></div>' +
+      '<div><small>' + esc(t('Total weight')) + '</small><b>' + esc(t('{n} kg', { n: count(p.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(p.quintals) })) + ')</b></div>' +
+      '<div><small>' + esc(t('Rate / quintal')) + '</small><b>' + money(p.price * 100) + '</b></div>' +
+      '<div><small>' + esc(t('Recorded by')) + '</small><b>' + esc(p.employee) + '</b></div>' +
+      '<div><small>' + esc(t('Purchase date')) + '</small><b>' + esc(formatDateTime24(p.purchaseAt)) + '</b></div>' +
+    '</div>' +
+    '<div class="calc">' +
+      '<div class="calc-row gpv-row"><span>' + esc(t('Gross Purchase Value (GPV)')) + '</span><b>' + money(p.gross) + '</b></div>' +
+      '<div class="calc-row total"><span>' + esc(t('Net Payable Value')) + '</span><b>' + money(p.net) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(paidSummaryLabel) + '</span><b>' + money(paidSummaryAmount) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(dueSummaryLabel) + '</span><b>' + money(dueSummaryAmount) + '</b></div>' +
+    '</div>' +
+    selectedInstBox +
     instTable +
-    (p.notes ? '<p class="small muted" style="margin-top:8px">' + esc(t('Notes: {notes}', { notes: p.notes })) + '</p>' : '') +
+    standaloneTable +
+    (cleanNotes ? '<p class="small muted" style="margin-top:8px">' + esc(t('Remarks')) + ': ' + esc(cleanNotes) + '</p>' : '') +
     '<div class="receipt-foot small muted"><span>' + esc(t('Recorded by: {name}', { name: p.employee })) + '</span><span>' + esc(t('Farmer signature: _______________')) + '</span></div></div>' +
     '<div class="form-actions no-print"><button type="button" class="ghost" data-action="close">' + esc(t('Close')) + '</button>' +
-    btn(t('Print / Save PDF'), 'print-receipt', 'printer', 'primary') + '</div>');
+    btn(t('Print / Save PDF'), 'print-receipt', 'printer', 'primary') + '</div>', true);
 }
 function saleForm(s) {
   const cfg = S.company.settings, d = s || {
@@ -2174,9 +2316,17 @@ document.addEventListener('click', async e => {
         if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; paymentForm(p, { type: 'delete', instId }); } });
         break;
       }
-      case 'open-commit': if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; paymentForm(p, { type: 'commit' }); } }); break;
       case 'cancel-inst-action': if (p) paymentForm(p); break;
-      case 'receipt': if (p) receiptForm(p); break;
+      case 'receipt': if (p) receiptForm(p, null); break;
+      case 'print-inst-receipt': if (p) receiptForm(p, Number(el.dataset.instId)); break;
+      case 'set-purchase-view':
+        S.purchaseView = el.dataset.value === 'list' ? 'list' : 'grid';
+        setStoredPref('pl_purchase_view', S.purchaseView);
+        render(); break;
+      case 'set-grid-cols':
+        S.purchaseGridCols = Number(el.dataset.value) === 3 ? 3 : 2;
+        setStoredPref('pl_grid_cols', S.purchaseGridCols);
+        render(); break;
       case 'print-receipt': window.print(); break;
       case 'audit': if (p) await auditForm(p); break;
       case 'detail': if (p) detailForm(p); break;
@@ -2185,12 +2335,12 @@ document.addEventListener('click', async e => {
       case 'edit-sale': { const s = S.sales.find(x => x.id === id); if (s) saleForm(s); break; }
       case 'sale-payment': { const s = S.sales.find(x => x.id === id); if (s) salePaymentForm(s); break; }
       case 'export-purchases':
-        exportCsv('paddy-purchases.csv', ['ID', 'Date', 'Farmer', 'Location', 'Phone', 'Variety', 'Bags', 'Bag kg', 'Extra kg', 'Total kg', 'Price/qtl', 'Gross Purchase Value (GPV)', 'MF', 'CC', 'Net payable', 'Paid', 'Due', 'Status', 'Employee', 'Notes'],
-          filteredRows().map(x => [x.id, formatDateTime24(x.purchaseAt), x.farmer, x.location, x.phone || '', x.variety, x.bags, x.bagWeight, x.extraKg, x.totalKg, x.price, x.gross / 100, (x.marketFee ?? 0) / 100, (x.cash ?? 0) / 100, x.net / 100, x.paid / 100, x.due / 100, x.status, x.employee, x.notes || '']));
+        exportCsv('paddy-purchases.csv', ['ID', 'Farmer ID', 'Date', 'Farmer', 'Location', 'Mobile number', 'Variety', 'Bags', 'Bag kg', 'Extra kg', 'Total kg', 'Price/qtl', 'Gross Purchase Value (GPV)', 'MF', 'CC', 'Net payable', 'Paid', 'Due', 'Status', 'Employee', 'Notes'],
+          filteredRows().map(x => [x.id, x.farmerId || farmerIdFromPhone(x.phone || ''), formatDateTime24(x.purchaseAt), x.farmer, x.location, x.phone || '', x.variety, x.bags, x.bagWeight, x.extraKg, x.totalKg, x.price, x.gross / 100, (x.marketFee ?? 0) / 100, (x.cash ?? 0) / 100, x.net / 100, x.paid / 100, x.due / 100, x.status, x.employee, x.notes || '']));
         toast(t('Purchases exported to CSV.')); break;
       case 'export-farmers':
-        exportCsv('farmer-ledger.csv', ['Farmer', 'Location', 'Phone', 'Purchases', 'Bags', 'Quintals', 'Net Payable', 'Paid', 'Outstanding'],
-          farmerLedgerRows().map(f => [f.farmer, f.location, f.phone, f.count, f.bags, f.quintals, f.net / 100, f.paid / 100, f.due / 100]));
+        exportCsv('farmer-ledger.csv', ['Farmer ID', 'Farmer', 'Location', 'Mobile number', 'Purchases', 'Bags', 'Quintals', 'Net Payable', 'Paid', 'Outstanding'],
+          farmerLedgerRows().map(f => [f.farmerId || '', f.farmer, f.location, f.phone, f.count, f.bags, f.quintals, f.net / 100, f.paid / 100, f.due / 100]));
         toast(t('Farmer ledger exported to CSV.')); break;
       case 'export-sales':
         exportCsv('mill-dispatches.csv', ['ID', 'Date', 'Mill / Buyer', 'Location', 'Phone', 'Vehicle', 'Variety', 'Bags', 'Total kg', 'Rate/qtl', 'Gross', 'Expenses', 'Net Receivable', 'Received', 'Pending', 'Status', 'Notes'],
@@ -2290,6 +2440,22 @@ const filterMap = {
   'filter-farmer': 'farmer', 'filter-location': 'location', 'filter-employee': 'employee', 'filter-variety': 'variety'
 };
 document.addEventListener('input', e => {
+  if (e.target.id === 'f-phone' && e.target.form?.id === 'purchase-form') {
+    const f = e.target.form;
+    const fid = farmerIdFromPhone(e.target.value);
+    const pill = document.querySelector('#farmer-id-preview');
+    if (pill) {
+      pill.style.display = fid ? 'inline-flex' : 'none';
+      pill.textContent = t('Farmer ID') + ': ' + fid;
+    }
+    if (fid && !f.dataset.id) {
+      const existing = S.purchases.find(x => (x.farmerId || farmerIdFromPhone(x.phone || '')) === fid);
+      if (existing) {
+        if (!f.elements.farmer?.value?.trim() && f.elements.farmer) f.elements.farmer.value = existing.farmer;
+        if (!f.elements.location?.value?.trim() && f.elements.location) f.elements.location.value = existing.location;
+      }
+    }
+  }
   if (e.target.name === 'actorPin' && e.target.form && e.target.form.dataset?.verifiedActor) {
     e.target.form.dataset.verifiedActor = '';
     syncOperatorPin(e.target.form);

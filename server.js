@@ -159,14 +159,32 @@ function normalizeInstallment(item, seq, ctx) {
   const netAmount = amount - ccAmount;
   return { seq, amount, ccApplicable, ccPercent, ccAmount, netAmount, method, status, scheduledAt, notes };
 }
+function normalizePhoneDigits(v) {
+  let digits = String(v ?? '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  return digits;
+}
+function normalizePhone(v) {
+  const raw = str(v, 'Mobile number', 30);
+  const digits = normalizePhoneDigits(raw);
+  if (digits.length < 10 || digits.length > 15) fail(400, 'Enter a valid mobile number (10–15 digits).');
+  return digits;
+}
+function farmerIdFromPhone(v) {
+  const digits = normalizePhoneDigits(v);
+  return digits.length >= 10 && digits.length <= 15 ? 'FRM-' + digits : '';
+}
 function calculate(body, settings) {
   const ccOnGpv = body.ccOnGpv !== undefined
     ? body.ccOnGpv === true
     : (body.cashApplicable === undefined ? (body.feesApplicable === true) : body.cashApplicable === true);
+  const phone = normalizePhone(body.phone);
   const d = {
     farmer: str(body.farmer, 'Farmer name'),
     location: str(body.location, 'Farmer location'),
-    phone: optStr(body.phone, 30),
+    phone,
+    farmerId: farmerIdFromPhone(phone),
     farmerEmail: optEmail(body.farmerEmail),
     notes: optStr(body.notes, 500),
     price: num(body.price, 'Price per quintal', 0.01, 1e6),
@@ -351,7 +369,7 @@ function formatSerializedPurchase(p, rawPayments, rawInsts, creatorName) {
   return {
     id: p.id, revision: Number(p.revision), createdAt: p.created_at, createdBy: p.created_by,
     employee: creatorName || '—',
-    ...d, ccOnGpv, cashApplicable: ccOnGpv,
+    ...d, farmerId: d.farmerId || farmerIdFromPhone(d.phone || ''), ccOnGpv, cashApplicable: ccOnGpv,
     dueAt: p.due_at, commitments, installments, payments, paid: totalPaid, paidGross, due, overpaid,
     status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Paid' : totalPaid > 0 ? 'Partially Paid' : 'Unpaid',
     overdue
@@ -1759,7 +1777,7 @@ async function api(req, res, url) {
     const to = url.searchParams.get('to') || '';
     const purchasesRaw = await db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [c.id]);
     let all = await serializePurchasesBatch(purchasesRaw);
-    if (search) all = all.filter(p => [p.farmer, p.location, p.phone, p.variety, p.employee, '#' + p.id].some(x => String(x || '').toLowerCase().includes(search)));
+    if (search) all = all.filter(p => [p.farmer, p.farmerId, p.location, p.phone, p.variety, p.employee, '#' + p.id].some(x => String(x || '').toLowerCase().includes(search)));
     if (statusFilter && statusFilter !== 'All statuses') all = all.filter(p => statusFilter === 'Overdue' ? p.overdue : p.status === statusFilter);
     if (varietyFilter) all = all.filter(p => p.variety === varietyFilter);
     if (from) all = all.filter(p => String(p.purchaseAt || '').slice(0, 10) >= from);
@@ -2234,7 +2252,7 @@ async function api(req, res, url) {
         if (existingInsts.length > 0 && totalExistingGross > updated.gross) {
           fail(400, 'Total of existing installments exceeds the updated Gross Purchase Value (GPV).');
         }
-        const labels = ['farmer','location','phone','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','extraFeeBag','feeBags','marketFee','ccOnGpv','cashApplicable','cashPercent','purchaseAt'];
+        const labels = ['farmer','location','phone','farmerId','farmerEmail','notes','price','bags','bagWeight','extraKg','variety','feesApplicable','marketFeeRate','extraFeeBag','feeBags','marketFee','ccOnGpv','cashApplicable','cashPercent','purchaseAt'];
         changedList = labels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
         await db.run('UPDATE purchases SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
         await recalcPurchaseTotals(id);

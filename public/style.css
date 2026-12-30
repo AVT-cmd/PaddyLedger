@@ -370,12 +370,29 @@ input:disabled,select:disabled,textarea:disabled{cursor:not-allowed;background:#
 .receipt-sheet{border:1px solid var(--line);border-radius:12px;padding:18px;background:#fff}
 .receipt-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding-bottom:12px;border-bottom:1px dashed var(--line);margin-bottom:12px}
 .receipt-foot{display:flex;justify-content:space-between;gap:12px;margin-top:18px;padding-top:14px;border-top:1px dashed var(--line);flex-wrap:wrap}
+.receipt-mode-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.receipt-mode-bar button{min-height:34px;padding:6px 12px;font-size:12.5px}
+.inst-highlight-box{background:#f4f8ee;border:1px solid #cfe0be;border-radius:10px;padding:12px 14px;margin-top:12px}
+.print-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.print-table th,.print-table td{padding:7px 8px;border:1px solid #d5dfd0;text-align:left;vertical-align:top;white-space:normal;word-break:break-word}
+.print-table th{background:#f3f6ef;color:var(--forest);font-size:11.5px;text-transform:uppercase;letter-spacing:.03em}
+.cards.cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.cards.cols-3{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.cards.cols-3 .purchase-card{padding:14px}
+.cards.cols-3 .detail-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.view-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}
+.farmer-id-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#edf4e3;color:var(--forest);font-size:11px;font-weight:700;letter-spacing:.03em}
+@media(max-width:1180px){.cards.cols-3{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media print{
-  body *{visibility:hidden}
-  #modal,#modal *{visibility:visible}
-  #modal{position:fixed;inset:0;width:100%;max-width:none;border:0;box-shadow:none;padding:0;margin:0}
-  .modal-head,.no-print{display:none!important}
-  .receipt-sheet{border:0;padding:0}
+  #app,#toast,.modal-head,.no-print{display:none!important}
+  html,body{background:#fff!important;margin:0!important;padding:0!important;overflow:visible!important;height:auto!important}
+  #modal{position:static!important;display:block!important;inset:auto!important;width:100%!important;max-width:none!important;height:auto!important;max-height:none!important;overflow:visible!important;border:0!important;box-shadow:none!important;padding:0!important;margin:0!important}
+  #modal-content{padding:0!important;overflow:visible!important}
+  .receipt-sheet{border:0;padding:0;overflow:visible!important}
+  .receipt-sheet .table-wrap,.table-wrap{overflow:visible!important;max-width:100%!important}
+  .print-table{width:100%!important;border-collapse:collapse!important;table-layout:auto!important;font-size:11px!important}
+  .print-table th,.print-table td{white-space:normal!important;word-break:break-word!important;padding:6px 6px!important;border:1px solid #cfd8c8!important}
+  .print-table tr,.inst-highlight-box,.receipt-head,.receipt-foot{page-break-inside:avoid;break-inside:avoid}
 }
 @media(min-width:1500px){.content{padding:36px 46px}.topbar{padding:0 46px}}
 @media(max-width:1100px){.shell{grid-template-columns:208px minmax(0,1fr)}.sidebar{padding-left:12px;padding-right:12px}.content{padding:24px 22px}.topbar{padding:0 22px}.stats{gap:9px}.stat{padding:13px 11px}.stat.stat-split{padding:0}.stat-half{padding:12px 10px}.stat-icon{width:31px;height:31px}.panels{grid-template-columns:minmax(0,1.5fr) minmax(210px,.85fr)}}
@@ -533,6 +550,10 @@ input:disabled,select:disabled,textarea:disabled{cursor:not-allowed;background:#
 @media(max-width:850px){
   .bank-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .verify-split{grid-template-columns:1fr}
+}
+@media(max-width:680px){
+  .cards.cols-2,.cards.cols-3{grid-template-columns:1fr}
+  .view-controls{margin-left:0;width:100%}
 }
 @media(max-width:560px){
   .bank-grid{grid-template-columns:1fr}

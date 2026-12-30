@@ -65,11 +65,16 @@ test('Company purchase, payments, edits and isolation', async () => {
     ]},employee.cookie)).status,200);
     assert.equal((await call('data','GET',null,a.cookie)).data.purchases[0].commitments.length,3);
     // Independent Market fee (MF) and Cash cutting checkboxes + settings default update
-    const mfOnly = await call('purchases','POST',{farmer:'Suresh',location:'Bhimavaram',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:true,cashApplicable:false},employee.cookie);
+    // Also verify Mobile Number is mandatory and Farmer Unique ID normalizes across formats
+    assert.equal((await call('purchases','POST',{farmer:'NoPhone',location:'Bhimavaram',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:true,cashApplicable:false},employee.cookie)).status,400);
+    assert.equal((await call('purchases','POST',{farmer:'ShortPhone',location:'Bhimavaram',phone:'12345',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:true,cashApplicable:false},employee.cookie)).status,400);
+    assert.equal(p.farmerId,'FRM-9848011223');
+    const mfOnly = await call('purchases','POST',{farmer:'Suresh',location:'Bhimavaram',phone:'+91 98480-22334',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:true,cashApplicable:false},employee.cookie);
     assert.equal(mfOnly.status,201);
     const mfOnlyRow = (await call('data','GET',null,a.cookie)).data.purchases.find(x=>x.id===mfOnly.data.id);
+    assert.equal(mfOnlyRow.phone,'9848022334'); assert.equal(mfOnlyRow.farmerId,'FRM-9848022334');
     assert.equal(mfOnlyRow.marketFee,23000); assert.equal(mfOnlyRow.cash,0); assert.equal(mfOnlyRow.fees,23000);
-    const cashOnly = await call('purchases','POST',{farmer:'Naresh',location:'Eluru',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:false,cashApplicable:true,cashPercent:1},employee.cookie);
+    const cashOnly = await call('purchases','POST',{farmer:'Naresh',location:'Eluru',phone:'9848033445',price:2000,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:false,cashApplicable:true,cashPercent:1},employee.cookie);
     assert.equal(cashOnly.status,201);
     const cashOnlyRow = (await call('data','GET',null,a.cookie)).data.purchases.find(x=>x.id===cashOnly.data.id);
     assert.equal(cashOnlyRow.marketFee,0); assert.equal(cashOnlyRow.cash,13000); assert.equal(cashOnlyRow.fees,13000);
@@ -98,7 +103,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     const teamList = (await call('data','GET',null,a.cookie)).data.team;
     const suresh = teamList.find(t => t.email === 'suresh@example.com');
     assert.ok(suresh); assert.equal(suresh.hasPin, true); assert.equal(suresh.pin_hash, undefined);
-    const baseOp = {farmer:'Kiran',location:'Tanuku',price:2100,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:false,cashApplicable:false};
+    const baseOp = {farmer:'Kiran',location:'Tanuku',phone:'9848044556',price:2100,bags:10,bagWeight:65,extraKg:0,variety:'Common',feesApplicable:false,cashApplicable:false};
     assert.equal((await call('team/verify-pin','POST',{actedBy:suresh.id},a.cookie)).status,400);
     assert.equal((await call('team/verify-pin','POST',{actedBy:suresh.id,actorPin:'9999'},a.cookie)).status,401);
     const verifiedOp = await call('team/verify-pin','POST',{actedBy:suresh.id,actorPin:'2468'},a.cookie);
@@ -291,7 +296,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     const tomorrowIso = new Date(Date.now() + 86400000).toISOString();
     const afterCoolingIso = new Date(Date.now() + 10 * 86400000).toISOString();
     const baseFiveLakh = {
-      farmer: 'Venkatesh', location: 'Guntur', price: 2000, bags: 250, bagWeight: 100, extraKg: 0,
+      farmer: 'Venkatesh', location: 'Guntur', phone: '9848055667', price: 2000, bags: 250, bagWeight: 100, extraKg: 0,
       variety: 'Common', feesApplicable: false, ccOnGpv: false, cashPercent: 1, purchaseAt: todayIso,
       actorPin: '4321'
     };
@@ -437,7 +442,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('data', 'GET', null, a3.cookie)).data.company.settings.extraKgFeeEnabled, true);
     assert.equal((await call('data', 'GET', null, a3.cookie)).data.company.settings.extraKgThreshold, 15);
     assert.equal((await call('data', 'GET', null, b.cookie)).data.company.settings.extraKgFeeEnabled, false);
-    const feeBase = { farmer: 'Satish', location: 'Kakinada', price: 2000, bags: 40, bagWeight: 65, variety: 'Common', feesApplicable: true, marketFeeRate: 23, ccOnGpv: false, actorPin: '4321' };
+    const feeBase = { farmer: 'Satish', location: 'Kakinada', phone: '9848066778', price: 2000, bags: 40, bagWeight: 65, variety: 'Common', feesApplicable: true, marketFeeRate: 23, ccOnGpv: false, actorPin: '4321' };
     const r10 = await call('purchases', 'POST', { ...feeBase, extraKg: 10 }, a3.cookie, '10.0.0.6');
     const r15 = await call('purchases', 'POST', { ...feeBase, extraKg: 15 }, a3.cookie, '10.0.0.6');
     const r30 = await call('purchases', 'POST', { ...feeBase, extraKg: 30 }, a3.cookie, '10.0.0.6');
@@ -459,7 +464,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok(p10Audit.some(a => Array.isArray(a.changes) && a.changes.some(c => c.field === 'feeBags' && c.old === 40 && c.new === 41)));
     assert.ok(p10Audit.some(a => Array.isArray(a.changes) && a.changes.some(c => c.field === 'marketFee' && c.old === 92000 && c.new === 94300)));
     // Company B remains unaffected (setting disabled)
-    const b30 = await call('purchases', 'POST', { farmer: 'B Farmer', location: 'Eluru', price: 2000, bags: 40, bagWeight: 65, extraKg: 30, variety: 'Common', feesApplicable: true, marketFeeRate: 23, ccOnGpv: false }, b.cookie, '10.0.0.7');
+    const b30 = await call('purchases', 'POST', { farmer: 'B Farmer', location: 'Eluru', phone: '9848077889', price: 2000, bags: 40, bagWeight: 65, extraKg: 30, variety: 'Common', feesApplicable: true, marketFeeRate: 23, ccOnGpv: false }, b.cookie, '10.0.0.7');
     assert.equal(b30.status, 201);
     const pb30 = (await call('data', 'GET', null, b.cookie)).data.purchases.find(x => x.id === b30.data.id);
     assert.equal(pb30.extraFeeBag, 0); assert.equal(pb30.feeBags, 40); assert.equal(pb30.marketFee, 92000);
@@ -611,12 +616,15 @@ test('Workspace screens render with sample records', () => {
     S.user={id:1,companyId:1,name:'Owner',role:'owner'};
     S.company={name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),
       settings:{bagWeight:65,marketFee:23,cashPercent:1,extraKgFeeEnabled:true,extraKgThreshold:15,varieties:['Common']}};
-    S.purchases=[{id:1,revision:1,farmer:'Ramesh',location:'Village',price:2200,bags:40,bagWeight:65,
+    S.purchases=[{id:1,revision:1,farmer:'Ramesh',farmerId:'FRM-9848011223',phone:'9848011223',location:'Village',price:2200,bags:40,bagWeight:65,
       extraKg:30,extraFeeBag:1,feeBags:41,variety:'Common',feesApplicable:true,marketFeeRate:23,marketFee:94300,ccOnGpv:false,cashApplicable:false,cash:100000,cashPercent:1,
       purchaseAt:new Date().toISOString(),gross:5786000,fees:194300,net:5591700,paid:990000,
       due:4601700,overpaid:0,totalKg:2630,quintals:26.3,status:'Partially Paid',payments:[],employee:'Buyer',
-      installments:[{id:1,seq:1,amount:1000000,ccApplicable:true,ccPercent:1,ccAmount:10000,netAmount:990000,method:'Cash',status:'PAID',scheduledAt:new Date().toISOString(),notes:'',paymentId:1,userName:'Buyer'}],
-      commitments:[{dueAt:new Date(Date.now()+5*86400000).toISOString(),amount:636140}]}];
+      installments:[
+        {id:1,seq:1,amount:1000000,ccApplicable:true,ccPercent:1,ccAmount:10000,netAmount:990000,method:'Cash',status:'PAID',scheduledAt:new Date(Date.now()-86400000).toISOString(),notes:'Installment #1 · CC 1%',paymentId:1,userName:'Buyer'},
+        {id:2,seq:2,amount:2000000,ccApplicable:false,ccPercent:0,ccAmount:0,netAmount:2000000,method:'UPI',status:'DUE',scheduledAt:new Date(Date.now()+86400000).toISOString(),notes:'Second settlement',paymentId:null,userName:'Buyer'}
+      ],
+      commitments:[]}];
     S.sales=[{id:1,revision:1,buyer:'Sri Mill',location:'Eluru',phone:'9848011223',vehicle:'AP 37 TC 1234',
       price:2350,bags:20,bagWeight:65,extraKg:0,variety:'Common',transport:500,saleAt:new Date().toISOString(),
       gross:3055000,expenses:50000,net:3005000,received:2000000,due:1005000,overpaid:0,totalKg:1300,quintals:13,
@@ -657,14 +665,17 @@ test('Workspace screens render with sample records', () => {
   assert.ok(pfHtml.includes('Extra kgs'));
   assert.ok(pfHtml.includes('inst-farmer-hint'));
   assert.ok(pfHtml.includes('Fill all required Farmer details and Purchase details before creating installments.'));
-  // Prerequisite check for Farmer details & Purchase details
+  // Prerequisite check for Farmer details (including mandatory mobile number) & Purchase details
   const makeForm = vals => ({ elements: Object.fromEntries(Object.entries(vals).map(([k, v]) => [k, { value: String(v ?? '') }])) });
-  const complete = { farmer: 'Ramesh', location: 'Kothapeta', variety: 'Common', purchaseAt: '2026-12-26T10:00', bagWeight: '65', price: '2200', bags: '40', extraKg: '' };
+  const complete = { farmer: 'Ramesh', location: 'Kothapeta', phone: '9848011223', variety: 'Common', purchaseAt: '2026-12-26T10:00', bagWeight: '65', price: '2200', bags: '40', extraKg: '' };
   assert.equal(context.installmentPrerequisitesMet(makeForm(complete)), true);
   assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, extraKg: '0' })), true);
-  for (const key of ['farmer', 'location', 'variety', 'purchaseAt', 'bagWeight', 'price', 'bags']) {
+  assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, phone: '12345' })), false, 'Short mobile number');
+  for (const key of ['farmer', 'location', 'phone', 'variety', 'purchaseAt', 'bagWeight', 'price', 'bags']) {
     assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, [key]: '' })), false, 'Missing ' + key);
   }
+  assert.ok(pfHtml.includes('Mobile number'));
+  assert.ok(pfHtml.includes('farmer-id-preview'));
   assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, bags: '0', extraKg: '0' })), false, 'Zero total weight');
   assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, bagWeight: '0' })), false, 'Zero bagWeight');
   assert.equal(context.installmentPrerequisitesMet(makeForm({ ...complete, price: '0' })), false, 'Zero price');
@@ -694,7 +705,40 @@ test('Workspace screens render with sample records', () => {
   assert.ok(payHtml.includes('inst-table'));
   assert.ok(payHtml.includes('open-edit-inst'));
   assert.ok(payHtml.includes('open-add-inst'));
+  assert.ok(payHtml.includes('print-inst-receipt'), 'Installment rows must have individual Print button');
+  assert.ok(payHtml.includes('Print Receipt'), 'Update Payment must include Print Receipt button');
+  assert.ok(!payHtml.includes('open-commit'), 'Payment commitment option must be removed from Update Payment');
+  assert.ok(!payHtml.includes('Payment commitment'), 'Payment commitment label must be removed from Update Payment');
   assert.ok(!payHtml.includes('inst-summary-grid'), 'Installments should render in single-row table, not separate cards');
+  // Purchase Register View Options (Grid 2/row, Grid 3/row, List View)
+  vm.runInContext('S.page="Purchases"; S.purchaseView="grid"; S.purchaseGridCols=2; render();', context);
+  assert.ok(elements['#app'].innerHTML.includes('cards cols-2'));
+  assert.ok(elements['#app'].innerHTML.includes('FRM-9848011223'));
+  vm.runInContext('S.purchaseGridCols=3; render();', context);
+  assert.ok(elements['#app'].innerHTML.includes('cards cols-3'));
+  vm.runInContext('S.purchaseView="list"; render();', context);
+  assert.ok(elements['#app'].innerHTML.includes('purchase-list-table'));
+  vm.runInContext('S.purchaseView="grid"; S.purchaseGridCols=2;', context);
+  // Print Receipt (Full & Individual Installment): NO CC anywhere, ONLY GPV & Net Payable Value, includes all installments
+  vm.runInContext('receiptForm(S.purchases[0], null);', context);
+  const fullRecHtml = elements['#modal-content'].innerHTML;
+  const fullSheet = fullRecHtml.slice(fullRecHtml.indexOf('<div class="receipt-sheet">'));
+  assert.ok(fullSheet.includes('Gross Purchase Value (GPV)'));
+  assert.ok(fullSheet.includes('Net Payable Value'));
+  assert.ok(fullSheet.includes('FRM-9848011223'));
+  assert.ok(fullSheet.includes('print-table'));
+  assert.ok(fullSheet.includes('#1') && fullSheet.includes('#2'));
+  assert.ok(!/\bCC\b/.test(fullSheet), 'Full printed receipt must not mention CC anywhere');
+  assert.ok(!/Cash cutting/i.test(fullSheet), 'Full printed receipt must not mention Cash cutting');
+  assert.ok(!/Market fees/i.test(fullSheet), 'Full printed receipt must only show GPV and Net Payable Value');
+  vm.runInContext('receiptForm(S.purchases[0], 1);', context);
+  const instRecHtml = elements['#modal-content'].innerHTML;
+  const instSheet = instRecHtml.slice(instRecHtml.indexOf('<div class="receipt-sheet">'));
+  assert.ok(instSheet.includes('Installment #1 Receipt'));
+  assert.ok(instSheet.includes('Paid up to this date'));
+  assert.ok(instSheet.includes('Balance remaining as of this date'));
+  assert.ok(!/\bCC\b/.test(instSheet), 'Individual installment receipt must not mention CC anywhere');
+  assert.ok(!instSheet.includes('Second settlement'), 'Installment #1 up-to-date receipt must exclude future installment #2');
   // Mobile responsive markup & CSS assertions
   vm.runInContext('S.page="Overview"; render();',context);
   assert.ok(elements['#app'].innerHTML.includes('op-trigger-btn'), 'Topbar must render Handled By & PIN button');
@@ -709,7 +753,7 @@ test('Workspace screens render with sample records', () => {
   const indexHtml=fs.readFileSync(path.join(__dirname,'public','index.html'),'utf8');
   assert.ok(indexHtml.includes('viewport-fit=cover'));
   const styleCss=fs.readFileSync(path.join(__dirname,'public','style.css'),'utf8');
-  for (const token of ['@media(max-width:960px)','@media(max-width:850px)','@media(max-width:680px)','@media(max-width:620px)','@media(max-width:390px)','table.responsive-table','display:contents','font-size:16px','.mobile-nav']) {
+  for (const token of ['@media(max-width:960px)','@media(max-width:850px)','@media(max-width:680px)','@media(max-width:620px)','@media(max-width:390px)','table.responsive-table','display:contents','font-size:16px','.mobile-nav','.cards.cols-3','overflow:visible!important','position:static!important']) {
     assert.ok(styleCss.includes(token), 'Missing CSS rule: '+token);
   }
   assert.ok(!source.includes('grid-template-columns:repeat(4'));
@@ -820,7 +864,7 @@ test('Vercel serverless handler responds with VERCEL=1 and pre-parsed body', asy
         method: 'POST', url: '/api/index.js?__path=/api/purchases',
         headers: { host: 'example.vercel.app', cookie, 'content-type': 'application/json' },
         body: {
-          farmer: 'Ravi', location: 'Eluru', farmerEmail: '', price: 2200,
+          farmer: 'Ravi', location: 'Eluru', phone: '9848088990', farmerEmail: '', price: 2200,
           bags: 10, bagWeight: 65, extraKg: 0, variety: 'Common', feesApplicable: false
         },
         socket: {}

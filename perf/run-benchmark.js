@@ -120,7 +120,7 @@ async function main() {
       companies.push({ idx: c, cookie: s.cookie });
       for (let p = 1; p <= 20; p++) {
         const pr = await req(base, 'purchases', 'POST', {
-          farmer: `Farmer ${p}`, location: `Village ${p % 5}`, price: 2200,
+          farmer: `Farmer ${p}`, location: `Village ${p % 5}`, phone: `98480${String(10000 + c * 100 + p)}`, price: 2200,
           bags: 25, bagWeight: 65, extraKg: p % 20, variety: 'Common',
           feesApplicable: true, ccOnGpv: p % 2 === 0, requestKey: `seed-p-${c}-${p}`
         }, s.cookie, `10.10.0.${c}`);
@@ -174,7 +174,7 @@ async function main() {
     const writeRun = await runPool(20, 40, async idx => {
       const c = companies[idx % companies.length];
       const res = await req(base, 'purchases', 'POST', {
-        farmer: `Bench Writer ${idx}`, location: 'Yard', price: 2150,
+        farmer: `Bench Writer ${idx}`, location: 'Yard', phone: `98481${String(10000 + idx)}`, price: 2150,
         bags: 10, bagWeight: 65, extraKg: 0, variety: 'Common',
         feesApplicable: true, ccOnGpv: false, requestKey: `bench-write-${idx}`
       }, c.cookie, `10.20.0.${(idx % 200) + 1}`);
@@ -184,7 +184,7 @@ async function main() {
 
     // 6. Concurrent payment race-condition test (10 parallel payments trying to pay full net each)
     const racePurchase = await req(base, 'purchases', 'POST', {
-      farmer: 'Race Test Farmer', location: 'Guntur', price: 2000,
+      farmer: 'Race Test Farmer', location: 'Guntur', phone: '9848999999', price: 2000,
       bags: 10, bagWeight: 100, extraKg: 0, variety: 'Common',
       feesApplicable: false, ccOnGpv: false, requestKey: 'race-test-1'
     }, primaryCookie, '10.30.0.1');
