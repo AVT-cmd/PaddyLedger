@@ -932,6 +932,16 @@ test('Workspace screens render with sample records', () => {
   for (const token of ['@media(max-width:960px)','@media(max-width:850px)','@media(max-width:680px)','@media(max-width:620px)','@media(max-width:390px)','table.responsive-table','display:contents','font-size:16px','.mobile-nav','.cards.cols-3','overflow:visible!important','position:static!important']) {
     assert.ok(styleCss.includes(token), 'Missing CSS rule: '+token);
   }
+  const rootMatch = /:root\{([^}]+)\}/.exec(styleCss);
+  assert.ok(rootMatch, 'Missing :root block in style.css');
+  const definedVars = new Set([...rootMatch[1].matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)].map(m => m[1]));
+  const usedVars = new Set([
+    ...[...styleCss.matchAll(/var\((--[a-zA-Z0-9_-]+)/g)].map(m => m[1]),
+    ...[...source.matchAll(/var\((--[a-zA-Z0-9_-]+)/g)].map(m => m[1])
+  ]);
+  for (const v of usedVars) {
+    assert.ok(definedVars.has(v), 'Undefined CSS variable used: ' + v);
+  }
   assert.ok(!source.includes('grid-template-columns:repeat(4'));
   // Verify CSV formula-injection neutralization
   assert.ok(source.includes("if (/^[=+\\-@\\t\\r]/.test(s) && !/^-\\d+(\\.\\d+)?$/.test(s)) return \"'\" + s;"));

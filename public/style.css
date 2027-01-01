@@ -1,4 +1,4 @@
-:root{--bg:#f4f5f0;--surface:#fff;--ink:#20362b;--muted:#66766b;--line:#e0e5da;--forest:#183e30;--forest2:#23503c;--lime:#d8eb9c;--soft:#edf3e4;--gold:#e6ad51;--red:#a44935;--radius:16px;--shadow:0 3px 12px #263e2810}
+:root{--bg:#f4f5f0;--surface:#fff;--ink:#20362b;--muted:#66766b;--line:#e0e5da;--forest:#183e30;--forest2:#23503c;--green:#183e30;--lime:#d8eb9c;--soft:#edf3e4;--gold:#e6ad51;--red:#a44935;--rose:#b42318;--radius:16px;--shadow:0 3px 12px #263e2810}
 *{box-sizing:border-box}
 html,body{overflow-x:clip}
 body{margin:0;background:var(--bg);color:var(--ink);font-family:Inter, "Segoe UI", Arial, sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
@@ -582,7 +582,7 @@ input:disabled,select:disabled,textarea:disabled{cursor:not-allowed;background:#
 /* BIN Archive & Delete Actions */
 .link-danger,.danger-link{color:var(--rose)!important}
 .link-danger:hover,.danger-link:hover{background:#fdeaea}
-.danger-btn{background:var(--rose);color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.danger-btn{background:var(--rose,#b42318);color:#fff;border:0;border-radius:10px;padding:10px 16px;min-height:42px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
 .danger-btn:hover{filter:brightness(.94)}
 .danger-btn:disabled{opacity:.6;cursor:not-allowed}
 .bin-banner{display:flex;align-items:center;gap:10px;padding:12px 16px;background:#fdf4f4;border:1px solid #ecd0d0;color:#7a1f1f;border-radius:12px;margin-bottom:16px;font-size:13px;font-weight:500}
