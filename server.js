@@ -165,10 +165,10 @@ function normalizePhoneDigits(v) {
   else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
   return digits;
 }
-function normalizePhone(v) {
-  const raw = str(v, 'Mobile number', 30);
+function normalizePhone(v, label = 'Mobile number') {
+  const raw = str(v, label, 30);
   const digits = normalizePhoneDigits(raw);
-  if (digits.length < 10 || digits.length > 15) fail(400, 'Enter a valid mobile number (10–15 digits).');
+  if (digits.length < 10 || digits.length > 15) fail(400, 'Enter a valid ' + label.toLowerCase() + ' (10–15 digits).');
   return digits;
 }
 function farmerIdFromPhone(v) {
@@ -441,7 +441,7 @@ async function companyEmails(cid) {
   return (await db.all('SELECT email FROM users WHERE company_id=? AND active=1', [cid])).map(r => r.email);
 }
 async function purchaseRecipients(cid, farmerEmail, actorId) {
-  const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [cid])).map(r => r.email);
+  const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role IN ('owner','co_owner') AND active=1", [cid])).map(r => r.email);
   const actor = actorId ? (await db.get('SELECT email FROM users WHERE id=?', [actorId]))?.email : '';
   return [...new Set([farmerEmail, ...owners, actor, ...(await adminEmails())].filter(Boolean).map(x => String(x).toLowerCase()))];
 }
@@ -600,11 +600,67 @@ async function saleReceived(id) {
   const row = await db.get('SELECT COALESCE(SUM(amount),0) AS n FROM sale_payments WHERE sale_id=?', [id]);
   return Number(row?.n || 0);
 }
+function normalizeSaleDispatch(item, seq) {
+  const vehicleNumber = str(item?.vehicleNumber, 'Vehicle Number', 60);
+  const dropLocation = str(item?.dropLocation, 'Drop Location', 160);
+  const driverMobile1 = normalizePhone(item?.driverMobile1, "Driver's Mobile 1");
+  const rawM2 = optStr(item?.driverMobile2, 30);
+  const driverMobile2 = rawM2 ? normalizePhone(rawM2, "Driver's Mobile 2") : '';
+  const bags = num(item?.bags ?? 0, 'No. of Bags', 0, 1e6, true);
+  const weightKg = num(item?.weightKg ?? item?.weight, 'Weight', 0.01, 1e7);
+  const travelExpenses = cents(num(item?.travelExpenses ?? 0, 'Travel Expenses for this Dispatch', 0, 1e8));
+  const dispatchValue = cents(num(item?.dispatchValue ?? 0, 'Value of the Dispatch', 0, 1e8));
+  const dispatchedAt = timestamp(item?.dispatchedAt || now(), 'Dispatch Date & Time');
+  const notes = optStr(item?.notes, 500);
+  const paymentMethod = str(item?.paymentMethod || 'Bank Transfer', 'Payment Method', 40);
+  const rawStatus = String(item?.paymentStatus || 'DUE').trim().toUpperCase();
+  if (rawStatus !== 'PAID' && rawStatus !== 'DUE') fail(400, 'Payment Status must be PAID or DUE.');
+  const paymentReceivedBy = optStr(item?.paymentReceivedBy, 120);
+  return {
+    seq, vehicleNumber, dropLocation, driverMobile1, driverMobile2, bags, weightKg,
+    travelExpenses, dispatchValue, dispatchedAt, notes, paymentMethod,
+    paymentStatus: rawStatus, paymentReceivedBy
+  };
+}
+function formatDispatchPaymentNote(d) {
+  const parts = ['Dispatch #' + d.seq];
+  if (d.vehicleNumber) parts.push(d.vehicleNumber);
+  if (d.paymentReceivedBy) parts.push('Received by: ' + d.paymentReceivedBy);
+  if (d.notes) parts.push(d.notes);
+  return parts.join(' · ').slice(0, 500);
+}
+async function insertSaleDispatch(saleId, companyId, uid, item, seq) {
+  const d = normalizeSaleDispatch(item, seq);
+  const stamp = now();
+  const dispId = await db.insert(
+    `INSERT INTO sale_dispatches(
+      sale_id, seq, vehicle_number, drop_location, driver_mobile_1, driver_mobile_2,
+      bags, weight_kg, travel_expenses, dispatch_value, dispatched_at, notes,
+      payment_method, payment_status, payment_received_by, payment_id,
+      created_by, created_at, updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)`,
+    [
+      saleId, d.seq, d.vehicleNumber, d.dropLocation, d.driverMobile1, d.driverMobile2,
+      d.bags, d.weightKg, d.travelExpenses, d.dispatchValue, d.dispatchedAt, d.notes,
+      d.paymentMethod, d.paymentStatus, d.paymentReceivedBy,
+      uid, stamp, stamp
+    ]
+  );
+  if (d.paymentStatus === 'PAID' && d.dispatchValue > 0) {
+    const payId = await db.insert(
+      'INSERT INTO sale_payments(sale_id,user_id,amount,paid_at,method,notes,request_key) VALUES(?,?,?,?,?,?,?)',
+      [saleId, uid, d.dispatchValue, d.dispatchedAt, d.paymentMethod, formatDispatchPaymentNote(d), 'dispatch:' + dispId]
+    );
+    await db.run('UPDATE sale_dispatches SET payment_id=? WHERE id=?', [payId, dispId]);
+  }
+  return dispId;
+}
 async function serializeSalesBatch(sRows) {
   if (!sRows || !sRows.length) return [];
   const ids = sRows.map(s => s.id);
   const creatorIds = [...new Set(sRows.map(s => s.created_by).filter(Boolean))];
   const payMap = new Map();
+  const dispMap = new Map();
   const userMap = new Map();
   for (const chunk of chunkArray(ids, 400)) {
     const ph = chunk.map(() => '?').join(',');
@@ -612,6 +668,33 @@ async function serializeSalesBatch(sRows) {
     for (const x of pays) {
       if (!payMap.has(x.sale_id)) payMap.set(x.sale_id, []);
       payMap.get(x.sale_id).push({ ...x, amount: Number(x.amount || 0) });
+    }
+    const disps = await db.all(`SELECT d.*, u.name AS "createdByName" FROM sale_dispatches d JOIN users u ON u.id=d.created_by WHERE sale_id IN (${ph}) ORDER BY seq, d.id`, chunk);
+    for (const x of disps) {
+      if (!dispMap.has(x.sale_id)) dispMap.set(x.sale_id, []);
+      dispMap.get(x.sale_id).push({
+        id: x.id,
+        saleId: x.sale_id,
+        seq: Number(x.seq),
+        vehicleNumber: x.vehicle_number || '',
+        dropLocation: x.drop_location || '',
+        driverMobile1: x.driver_mobile_1 || '',
+        driverMobile2: x.driver_mobile_2 || '',
+        bags: Number(x.bags || 0),
+        weightKg: Number(x.weight_kg || 0),
+        travelExpenses: Number(x.travel_expenses || 0),
+        dispatchValue: Number(x.dispatch_value || 0),
+        dispatchedAt: x.dispatched_at,
+        notes: x.notes || '',
+        paymentMethod: x.payment_method || 'Bank Transfer',
+        paymentStatus: x.payment_status || 'DUE',
+        paymentReceivedBy: x.payment_received_by || '',
+        paymentId: x.payment_id || null,
+        createdBy: x.created_by,
+        createdByName: x.createdByName || '—',
+        createdAt: x.created_at,
+        updatedAt: x.updated_at
+      });
     }
   }
   for (const chunk of chunkArray(creatorIds, 400)) {
@@ -621,13 +704,19 @@ async function serializeSalesBatch(sRows) {
   }
   return sRows.map(s => {
     const payments = payMap.get(s.id) || [];
+    const dispatches = dispMap.get(s.id) || [];
     const d = JSON.parse(s.details);
     const received = payments.reduce((sum, x) => sum + x.amount, 0);
     const due = Math.max(0, d.net - received), overpaid = Math.max(0, received - d.net);
+    const dispatchedBags = dispatches.reduce((sum, x) => sum + x.bags, 0);
+    const dispatchedKg = Math.round(dispatches.reduce((sum, x) => sum + x.weightKg, 0) * 1000) / 1000;
+    const totalTravelExpenses = dispatches.reduce((sum, x) => sum + x.travelExpenses, 0);
+    const totalDispatchValue = dispatches.reduce((sum, x) => sum + x.dispatchValue, 0);
     return {
       id: s.id, revision: Number(s.revision), createdAt: s.created_at, createdBy: s.created_by,
       employee: userMap.get(s.created_by) || '—',
-      ...d, payments, received, due, overpaid,
+      ...d, payments, dispatches, dispatchedBags, dispatchedKg, totalTravelExpenses, totalDispatchValue,
+      received, due, overpaid,
       status: overpaid > 0 ? 'Overpaid' : due <= 0 ? 'Received' : received > 0 ? 'Partially Received' : 'Pending'
     };
   });
@@ -675,6 +764,12 @@ async function addSale(cid, uid, body) {
     if (Number(body.initialReceived) > 0) await writeSalePayment(newId, uid, {
       amount: body.initialReceived, paidAt: body.paidAt, method: body.method, requestKey: 'initial'
     }, { skipEmail: true });
+    if (Array.isArray(body.dispatches) && body.dispatches.length > 0) {
+      if (body.dispatches.length > 50) fail(400, 'Maximum 50 dispatches per submission.');
+      for (let i = 0; i < body.dispatches.length; i++) {
+        await insertSaleDispatch(newId, cid, uid, body.dispatches[i], i + 1);
+      }
+    }
     created = { c, sale: await serializeSale(await getSale(newId, cid)), actor: (await db.get('SELECT name FROM users WHERE id=?', [uid])).name };
     return newId;
   });
@@ -759,13 +854,50 @@ function readBody(req, maxBytes = 100000) {
   });
 }
 
+const TRIAL_DAYS = 14;
+const SUBSCRIPTION_PLANS = [
+  { name: 'Monthly', price: 79900, months: 1, durationDays: 30 },
+  { name: '6 Months', price: 549900, months: 6, durationDays: 180 },
+  { name: 'Annually', price: 999900, months: 12, durationDays: 365 }
+];
 const SUBSCRIPTION_PRICING = {
-  plan: 'Monthly',
-  subscriptionFee: 150000,
-  maintenanceFee: 50000,
-  totalAmount: 200000,
-  durationDays: 30
+  trialDays: TRIAL_DAYS,
+  plans: SUBSCRIPTION_PLANS
 };
+function planDurationDays(months, name = '') {
+  const n = String(name || '').trim().toLowerCase();
+  const m = Number(months || 0);
+  if (m === 1 || n === 'monthly') return 30;
+  if (m === 6 || n === '6 months') return 180;
+  if (m === 12 || n === 'annually' || n === 'yearly') return 365;
+  return Math.max(1, Math.round((m || 1) * 30));
+}
+async function getSubscriptionPlans() {
+  const rows = (await db.all('SELECT * FROM plans')).map(p => ({
+    name: p.name,
+    price: Number(p.price || 0),
+    months: Number(p.months || 1),
+    durationDays: planDurationDays(p.months, p.name)
+  }));
+  const byName = new Map(rows.map(p => [p.name.toLowerCase(), p]));
+  const ordered = [];
+  for (const def of SUBSCRIPTION_PLANS) {
+    const found = byName.get(def.name.toLowerCase());
+    if (found) {
+      ordered.push({ ...found, price: found.price > 0 ? found.price : def.price, durationDays: planDurationDays(found.months || def.months, found.name) });
+      byName.delete(def.name.toLowerCase());
+    } else {
+      ordered.push({ ...def });
+    }
+  }
+  for (const extra of byName.values()) ordered.push(extra);
+  return ordered;
+}
+function findPlanConfig(planName, plans) {
+  const target = String(planName || '').trim().toLowerCase();
+  if (!target) return null;
+  return (plans || SUBSCRIPTION_PLANS).find(p => p.name.toLowerCase() === target) || null;
+}
 const PAYMENT_MODES = ['UPI', 'NEFT', 'IMPS', 'RTGS', 'Bank Transfer'];
 const DEFAULT_BANK_DETAILS = {
   accountHolder: 'PaddyLedger Technologies',
@@ -826,6 +958,11 @@ function validateReceiptUpload(body) {
 }
 
 function serializeManualPayment(row) {
+  const pStart = row.period_start ? Date.parse(row.period_start) : NaN;
+  const pEnd = row.period_end ? Date.parse(row.period_end) : NaN;
+  const computedDays = Number.isFinite(pStart) && Number.isFinite(pEnd) && pEnd > pStart
+    ? Math.round((pEnd - pStart) / 86400000)
+    : planDurationDays(0, row.plan);
   return {
     id: row.id,
     companyId: row.company_id,
@@ -835,9 +972,10 @@ function serializeManualPayment(row) {
     submittedBy: row.submitted_by,
     submittedByName: row.submittedByName || '',
     plan: row.plan,
-    subscriptionFee: Number(row.subscription_fee || SUBSCRIPTION_PRICING.subscriptionFee),
-    maintenanceFee: Number(row.maintenance_fee || SUBSCRIPTION_PRICING.maintenanceFee),
-    amount: Number(row.amount || SUBSCRIPTION_PRICING.totalAmount),
+    durationDays: computedDays,
+    subscriptionFee: Number(row.subscription_fee ?? 0),
+    maintenanceFee: Number(row.maintenance_fee ?? 0),
+    amount: Number(row.amount ?? 0),
     paymentMode: row.payment_mode,
     utrNumber: row.utr_number,
     paidAt: row.paid_at,
@@ -861,6 +999,14 @@ function serializeManualPayment(row) {
 function renderSubscriptionInvoiceHtml(pay, comp, ownerRow, bank) {
   const fmtDt = iso => iso ? new Date(iso).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }) : '—';
   const fmtDtTime = iso => iso ? new Date(iso).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '—';
+  const pStart = pay.period_start ? Date.parse(pay.period_start) : NaN;
+  const pEnd = pay.period_end ? Date.parse(pay.period_end) : NaN;
+  const days = Number.isFinite(pStart) && Number.isFinite(pEnd) && pEnd > pStart
+    ? Math.round((pEnd - pStart) / 86400000)
+    : planDurationDays(0, pay.plan);
+  const maintFee = Number(pay.maintenance_fee ?? 0);
+  const subFee = Number(pay.subscription_fee ?? pay.amount ?? 0);
+  const planName = pay.plan || 'Monthly';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -901,7 +1047,7 @@ function renderSubscriptionInvoiceHtml(pay, comp, ownerRow, bank) {
       <div class="inv-meta">
         <div class="num">${escHtml(pay.invoice_number)}</div>
         <div>Issued: ${escHtml(fmtDt(pay.reviewed_at || pay.updated_at))}</div>
-        <div>Validity: ${escHtml(fmtDt(pay.period_start))} – ${escHtml(fmtDt(pay.period_end))} (30 days)</div>
+        <div>Validity: ${escHtml(fmtDt(pay.period_start))} – ${escHtml(fmtDt(pay.period_end))} (${escHtml(days)} days)</div>
       </div>
     </header>
     <section class="body">
@@ -926,15 +1072,15 @@ function renderSubscriptionInvoiceHtml(pay, comp, ownerRow, bank) {
         </thead>
         <tbody>
           <tr>
-            <td><strong>Monthly Subscription Fee</strong><div style="font-size:12px;color:#536658">PaddyLedger Trader Workspace (30-day access)</div></td>
+            <td><strong>${escHtml(planName)} Subscription</strong><div style="font-size:12px;color:#536658">PaddyLedger Trader Workspace (${escHtml(days)}-day access)</div></td>
             <td>${escHtml(fmtDt(pay.period_start))} – ${escHtml(fmtDt(pay.period_end))}</td>
-            <td class="num-col">${escHtml(inr(pay.subscription_fee))}</td>
+            <td class="num-col">${escHtml(inr(subFee))}</td>
           </tr>
-          <tr>
+          ${maintFee > 0 ? `<tr>
             <td><strong>Maintenance Charges</strong><div style="font-size:12px;color:#536658">Hosting, backups, security &amp; automated alerts</div></td>
-            <td>Monthly</td>
-            <td class="num-col">${escHtml(inr(pay.maintenance_fee))}</td>
-          </tr>
+            <td>${escHtml(planName)}</td>
+            <td class="num-col">${escHtml(inr(maintFee))}</td>
+          </tr>` : ''}
           <tr class="total-row">
             <td colspan="2">Total Paid</td>
             <td class="num-col">${escHtml(inr(pay.amount))}</td>
@@ -985,7 +1131,9 @@ function json(res, status, value) {
     'X-Content-Type-Options': 'nosniff'
   }, buf);
 }
-function owner(u) { if (u.role !== 'owner') fail(403, 'Owner access required.'); }
+const TEAM_ROLES = new Set(['employee', 'co_owner']);
+function isOwnerOrCoOwner(u) { return Boolean(u && (u.role === 'owner' || u.role === 'co_owner')); }
+function owner(u) { if (!isOwnerOrCoOwner(u)) fail(403, 'Owner access required.'); }
 function admin(u) { if (u.role !== 'admin') fail(403, 'Platform admin access required.'); }
 const attempts = new Map();
 function clientIp(req) {
@@ -1386,7 +1534,7 @@ async function api(req, res, url) {
         emailsSent: Number(emailCounts?.sent || 0),
         emailsFailed: Number(emailCounts?.failed || 0)
       };
-      const plans = (await db.all('SELECT * FROM plans')).map(p => ({ ...p, price: Number(p.price || 0), months: Number(p.months || 0) }));
+      const plans = await getSubscriptionPlans();
       const requests = await db.all('SELECT r.*,c.name AS "companyName" FROM subscription_requests r JOIN companies c ON c.id=r.company_id ORDER BY r.id DESC');
       const payments = (await db.all('SELECT p.*,c.name AS "companyName" FROM subscription_payments p JOIN companies c ON c.id=p.company_id ORDER BY p.id DESC LIMIT 100')).map(p => ({ ...p, amount: Number(p.amount || 0) }));
       const revenueRow = await db.get('SELECT COALESCE(SUM(amount),0) AS total FROM subscription_payments');
@@ -1419,7 +1567,7 @@ async function api(req, res, url) {
         revenue: Number(revenueRow?.total || 0),
         notifications, emails,
         bankDetails: await getBankDetails(),
-        subscriptionPricing: SUBSCRIPTION_PRICING,
+        subscriptionPricing: { trialDays: TRIAL_DAYS, plans },
         manualPayments,
         subscriptionAudit,
         storage: { engine: db.engine, persistent: db.isPersistent },
@@ -1450,7 +1598,8 @@ async function api(req, res, url) {
       const action = adminSubPayMatch[2];
       const b = await readBody(req);
       const adminNote = action === 'reject' ? str(b.adminNote, 'Rejection reason', 300) : optStr(b.adminNote, 300);
-      let payRow, compName = '', periodStart = null, periodEnd = null, invoiceNumber = '';
+      let payRow, compName = '', periodStart = null, periodEnd = null, invoiceNumber = '', approvedPlan = 'Monthly', approvedDays = 30;
+      const allPlans = await getSubscriptionPlans();
       await transaction(async () => {
         payRow = await db.get('SELECT * FROM manual_subscription_payments WHERE id=?', [pid]);
         if (!payRow) fail(404, 'Subscription payment not found.');
@@ -1459,12 +1608,15 @@ async function api(req, res, url) {
         const compRow = await db.get('SELECT id, name, expires FROM companies WHERE id=?', [payRow.company_id]);
         if (!compRow) fail(404, 'Company not found.');
         compName = compRow.name;
+        const planCfg = findPlanConfig(payRow.plan, allPlans) || { name: payRow.plan || 'Monthly', durationDays: planDurationDays(0, payRow.plan) };
+        approvedPlan = planCfg.name;
+        approvedDays = planCfg.durationDays;
         const nowIso = now();
         if (action === 'approve') {
           const curExpMs = Date.parse(compRow.expires);
           const baseMs = Number.isFinite(curExpMs) && curExpMs > Date.now() ? curExpMs : Date.now();
           periodStart = new Date(baseMs).toISOString();
-          periodEnd = new Date(baseMs + SUBSCRIPTION_PRICING.durationDays * 86400000).toISOString();
+          periodEnd = new Date(baseMs + approvedDays * 86400000).toISOString();
           invoiceNumber = 'PL-INV-' + nowIso.slice(0, 7).replace('-', '') + '-' + String(pid).padStart(4, '0');
           await db.run(
             `UPDATE manual_subscription_payments
@@ -1472,16 +1624,17 @@ async function api(req, res, url) {
              WHERE id=?`,
             [adminNote, u.id, nowIso, invoiceNumber, periodStart, periodEnd, nowIso, pid]
           );
-          await db.run('UPDATE companies SET plan=?, expires=?, active=1 WHERE id=?', ['Monthly', periodEnd, payRow.company_id]);
+          await db.run('UPDATE companies SET plan=?, expires=?, active=1 WHERE id=?', [approvedPlan, periodEnd, payRow.company_id]);
           await db.run('INSERT INTO subscription_payments(company_id,plan,amount,at) VALUES(?,?,?,?)',
-            [payRow.company_id, 'Monthly', Number(payRow.amount || SUBSCRIPTION_PRICING.totalAmount), nowIso]);
+            [payRow.company_id, approvedPlan, Number(payRow.amount ?? 0), nowIso]);
           await db.run('UPDATE subscription_requests SET resolved=1 WHERE company_id=? AND resolved=0', [payRow.company_id]);
           await logSubPaymentAudit(pid, payRow.company_id, u, 'Approved payment', {
-            utrNumber: payRow.utr_number, paymentMode: payRow.payment_mode, amount: Number(payRow.amount),
+            plan: approvedPlan, durationDays: approvedDays,
+            utrNumber: payRow.utr_number, paymentMode: payRow.payment_mode, amount: Number(payRow.amount ?? 0),
             invoiceNumber, periodStart, periodEnd, adminNote
           });
           await notify(payRow.company_id, 'admin', 'Subscription payment approved',
-            'Invoice ' + invoiceNumber + ' · ' + inr(payRow.amount) + ' verified. Active until ' + periodEnd.slice(0, 10) + (adminNote ? ' · ' + adminNote : ''),
+            'Invoice ' + invoiceNumber + ' · ' + approvedPlan + ' (' + approvedDays + ' days) · ' + inr(payRow.amount) + ' verified. Active until ' + periodEnd.slice(0, 10) + (adminNote ? ' · ' + adminNote : ''),
             'subscription', payRow.company_id);
         } else {
           await db.run(
@@ -1491,7 +1644,8 @@ async function api(req, res, url) {
             [adminNote, u.id, nowIso, nowIso, pid]
           );
           await logSubPaymentAudit(pid, payRow.company_id, u, 'Rejected payment', {
-            utrNumber: payRow.utr_number, paymentMode: payRow.payment_mode, amount: Number(payRow.amount),
+            plan: approvedPlan, durationDays: approvedDays,
+            utrNumber: payRow.utr_number, paymentMode: payRow.payment_mode, amount: Number(payRow.amount ?? 0),
             adminNote
           });
           await notify(payRow.company_id, 'admin', 'Subscription payment rejected',
@@ -1502,16 +1656,16 @@ async function api(req, res, url) {
       cache.invalidateCompany(payRow.company_id);
       cache.invalidateAdmin();
       metrics.recordBusiness(action === 'approve' ? 'subscription.approved' : 'subscription.rejected', 'success');
-      const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [payRow.company_id])).map(r => r.email);
+      const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role IN ('owner','co_owner') AND active=1", [payRow.company_id])).map(r => r.email);
       await dispatchEmail({
         companyId: payRow.company_id,
         eventType: action === 'approve' ? 'subscription_approved' : 'subscription_rejected',
         recipients: [...owners, ...(await adminEmails())],
         build: (viewUrl, sender) => action === 'approve'
-          ? mailer.subscriptionUpdateEmail(compName, 'Monthly', periodEnd, Number(payRow.amount), true, 'Invoice ' + invoiceNumber + (adminNote ? ' · ' + adminNote : ''), viewUrl, sender)
+          ? mailer.subscriptionUpdateEmail(compName, approvedPlan, periodEnd, Number(payRow.amount ?? 0), true, 'Invoice ' + invoiceNumber + ' (' + approvedDays + ' days)' + (adminNote ? ' · ' + adminNote : ''), viewUrl, sender)
           : mailer.adminNoticeEmail(compName, 'Subscription payment rejected', 'Your manual payment (UTR: ' + payRow.utr_number + ') was rejected by Admin. Reason: ' + adminNote, viewUrl, sender)
       });
-      return json(res, 200, action === 'approve' ? { ok: true, invoiceNumber, periodStart, periodEnd } : { ok: true });
+      return json(res, 200, action === 'approve' ? { ok: true, plan: approvedPlan, durationDays: approvedDays, invoiceNumber, periodStart, periodEnd } : { ok: true });
     }
     const detailMatch = /^\/api\/admin\/companies\/(\d+)$/.exec(route);
     if (detailMatch && method === 'GET') {
@@ -1612,7 +1766,7 @@ async function api(req, res, url) {
         }
       });
       for (const row of targets) {
-        const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [row.id])).map(r => r.email);
+        const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role IN ('owner','co_owner') AND active=1", [row.id])).map(r => r.email);
         await dispatchEmail({
           companyId: row.id, eventType: 'admin_notice',
           recipients: [...owners, ...(await adminEmails())],
@@ -1643,7 +1797,7 @@ async function api(req, res, url) {
           (note ? ' · ' + note : '');
         await notify(cid, 'admin', 'Subscription updated by Admin', summary, 'subscription', cid);
       });
-      const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [cid])).map(r => r.email);
+      const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role IN ('owner','co_owner') AND active=1", [cid])).map(r => r.email);
       await dispatchEmail({
         companyId: cid, eventType: 'subscription_update',
         recipients: [...owners, ...(await adminEmails())],
@@ -1674,7 +1828,7 @@ async function api(req, res, url) {
     }));
     let plans = await cache.get('plans');
     if (!plans) {
-      plans = (await db.all('SELECT * FROM plans')).map(p => ({ ...p, price: Number(p.price || 0), months: Number(p.months || 0) }));
+      plans = await getSubscriptionPlans();
       await cache.set('plans', plans, 60000);
     }
     const manualPaymentsRaw = await db.all(`
@@ -1696,12 +1850,15 @@ async function api(req, res, url) {
       [c.id]
     )).map(a => ({ ...a, details: (() => { try { return JSON.parse(a.details || '{}'); } catch { return {}; } })() }));
     const bankDetails = await getBankDetails();
-    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans, bankDetails, subscriptionPricing: SUBSCRIPTION_PRICING, manualPayments, subscriptionAudit });
+    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans, bankDetails, subscriptionPricing: { trialDays: TRIAL_DAYS, plans }, manualPayments, subscriptionAudit });
   }
   if (route === '/api/subscription/payments' && method === 'POST') {
     owner(u);
     await checkRateLimit(req, 'sub_pay', 15, 60000);
     const b = await readBody(req, 3500000);
+    const allPlans = await getSubscriptionPlans();
+    const planCfg = findPlanConfig(b.plan, allPlans);
+    if (!planCfg) fail(400, 'Select a valid subscription plan (Monthly, 6 Months, or Annually).');
     const paymentMode = str(b.paymentMode, 'Payment mode', 30);
     if (!PAYMENT_MODES.includes(paymentMode)) fail(400, 'Select a valid payment mode (UPI, NEFT, IMPS, RTGS, or Bank Transfer).');
     const utrNumber = str(b.utrNumber, 'UTR / Transaction ID', 64).toUpperCase().replace(/\s+/g, '');
@@ -1733,39 +1890,42 @@ async function api(req, res, url) {
           status, request_key, created_at, updated_at
         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Pending',?,?,?)`,
         [
-          c.id, u.id, SUBSCRIPTION_PRICING.plan,
-          SUBSCRIPTION_PRICING.subscriptionFee, SUBSCRIPTION_PRICING.maintenanceFee, SUBSCRIPTION_PRICING.totalAmount,
+          c.id, u.id, planCfg.name,
+          planCfg.price, 0, planCfg.price,
           paymentMode, utrNumber, paidAt, notes,
           receipt.receiptName, receipt.receiptMime, receipt.receiptData,
           requestKey, stamp, stamp
         ]
       );
       await logSubPaymentAudit(newId, c.id, u, 'Submitted payment', {
-        utrNumber, paymentMode, amount: SUBSCRIPTION_PRICING.totalAmount,
-        subscriptionFee: SUBSCRIPTION_PRICING.subscriptionFee,
-        maintenanceFee: SUBSCRIPTION_PRICING.maintenanceFee,
+        plan: planCfg.name, durationDays: planCfg.durationDays,
+        utrNumber, paymentMode, amount: planCfg.price,
+        subscriptionFee: planCfg.price,
+        maintenanceFee: 0,
         receiptName: receipt.receiptName
       });
       await notify(null, 'admin', 'Manual subscription payment submitted',
-        c.name + ' submitted ' + inr(SUBSCRIPTION_PRICING.totalAmount) + ' via ' + paymentMode + ' (UTR: ' + utrNumber + ')',
+        c.name + ' submitted ' + inr(planCfg.price) + ' for ' + planCfg.name + ' via ' + paymentMode + ' (UTR: ' + utrNumber + ')',
         'subscription', c.id);
     });
     if (deduplicated) return json(res, 201, { ok: true, id: newId, status: 'Pending', deduplicated: true });
     cache.invalidateCompany(c.id);
     cache.invalidateAdmin();
     metrics.recordBusiness('subscription.submitted', 'success');
-    const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [c.id])).map(r => r.email);
+    const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role IN ('owner','co_owner') AND active=1", [c.id])).map(r => r.email);
     await dispatchEmail({
       companyId: c.id, eventType: 'subscription_payment_submitted',
       recipients: [...owners, ...(await adminEmails())],
       build: (viewUrl, sender) => mailer.manualPaymentSubmittedEmail(c.name, u.name, {
-        subscriptionFee: SUBSCRIPTION_PRICING.subscriptionFee,
-        maintenanceFee: SUBSCRIPTION_PRICING.maintenanceFee,
-        amount: SUBSCRIPTION_PRICING.totalAmount,
+        plan: planCfg.name,
+        durationDays: planCfg.durationDays,
+        subscriptionFee: planCfg.price,
+        maintenanceFee: 0,
+        amount: planCfg.price,
         paymentMode, utrNumber
       }, viewUrl, sender)
     });
-    return json(res, 201, { ok: true, id: newId, status: 'Pending', amount: SUBSCRIPTION_PRICING.totalAmount });
+    return json(res, 201, { ok: true, id: newId, status: 'Pending', plan: planCfg.name, amount: planCfg.price, durationDays: planCfg.durationDays });
   }
   if (route === '/api/purchases' && method === 'GET') {
     const page = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
@@ -1794,7 +1954,10 @@ async function api(req, res, url) {
     const statusFilter = String(url.searchParams.get('status') || '').trim();
     const salesRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id]);
     let all = await serializeSalesBatch(salesRaw);
-    if (search) all = all.filter(s => [s.buyer, s.location, s.vehicle, s.variety, '#' + s.id].some(x => String(x || '').toLowerCase().includes(search)));
+    if (search) all = all.filter(s => [
+      s.buyer, s.location, s.vehicle, s.variety, '#' + s.id,
+      ...(s.dispatches || []).flatMap(d => [d.vehicleNumber, d.dropLocation, d.driverMobile1, d.driverMobile2, d.paymentReceivedBy])
+    ].some(x => String(x || '').toLowerCase().includes(search)));
     if (statusFilter && statusFilter !== 'All statuses') all = all.filter(s => s.status === statusFilter);
     const total = all.length;
     const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -1907,35 +2070,49 @@ async function api(req, res, url) {
   if (route === '/api/team' && method === 'POST') {
     owner(u);
     const b = await readBody(req);
-    await makeUser(c.id, str(b.name, 'Employee name'), email(b.email), password(b.password), 'employee', b.pin || '');
+    const role = b.role ? String(b.role).trim() : 'employee';
+    if (!TEAM_ROLES.has(role)) fail(400, 'Select a valid team role (Employee or Co-owner).');
+    await makeUser(c.id, str(b.name, 'Member name'), email(b.email), password(b.password), role, b.pin || '');
     cache.invalidateCompany(c.id); cache.invalidateAdmin();
-    return json(res, 201, { ok: true });
+    return json(res, 201, { ok: true, role });
   }
   if (route === '/api/team/verify-pin' && method === 'POST') {
     await checkRateLimit(req, 'team_pin', 15, 60000);
     const b = await readBody(req);
     const actor = await resolveActor(req, c.id, u, b);
-    return json(res, 200, { ok: true, actor: { id: actor.id, name: actor.name } });
+    return json(res, 200, { ok: true, actor: { id: actor.id, name: actor.name, role: actor.role } });
   }
   const teamMatch = /^\/api\/team\/(\d+)$/.exec(route);
   if (teamMatch && method === 'PATCH') {
     owner(u); const b = await readBody(req);
+    const targetId = Number(teamMatch[1]);
+    if (b.role !== undefined) {
+      if (targetId === u.id) fail(400, 'You cannot change your own role.');
+      const role = String(b.role).trim();
+      if (!TEAM_ROLES.has(role)) fail(400, 'Select a valid team role (Employee or Co-owner).');
+      const r = await db.run("UPDATE users SET role=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')",
+        [role, targetId, c.id]);
+      if (!r.changes) fail(404, 'Team member not found.');
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      return json(res, 200, { ok: true, role });
+    }
     if (b.pin !== undefined) {
-      const r = await db.run("UPDATE users SET pin_hash=? WHERE id=? AND company_id=? AND role='employee'",
-        [await hashPassword(pinCode(String(b.pin))), Number(teamMatch[1]), c.id]);
-      if (!r.changes) fail(404, 'Employee not found.');
+      const r = await db.run("UPDATE users SET pin_hash=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')",
+        [await hashPassword(pinCode(String(b.pin))), targetId, c.id]);
+      if (!r.changes) fail(404, 'Team member not found.');
       return json(res, 200, { ok: true });
     }
     if (b.password) {
-      const r = await db.run("UPDATE users SET password=? WHERE id=? AND company_id=? AND role='employee'",
-        [await hashPassword(password(b.password)), Number(teamMatch[1]), c.id]);
-      if (!r.changes) fail(404, 'Employee not found.');
-      await db.run('DELETE FROM sessions WHERE user_id=?', [Number(teamMatch[1])]);
+      const r = await db.run("UPDATE users SET password=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')",
+        [await hashPassword(password(b.password)), targetId, c.id]);
+      if (!r.changes) fail(404, 'Team member not found.');
+      await db.run('DELETE FROM sessions WHERE user_id=?', [targetId]);
       return json(res, 200, { ok: true });
     }
-    const r = await db.run("UPDATE users SET active=? WHERE id=? AND company_id=? AND role='employee'", [b.active ? 1 : 0, Number(teamMatch[1]), c.id]);
-    if (!r.changes) fail(404, 'Employee not found.');
-    if (!b.active) await db.run('DELETE FROM sessions WHERE user_id=?', [Number(teamMatch[1])]);
+    if (targetId === u.id && !b.active) fail(400, 'You cannot disable your own account.');
+    const r = await db.run("UPDATE users SET active=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')", [b.active ? 1 : 0, targetId, c.id]);
+    if (!r.changes) fail(404, 'Team member not found.');
+    if (!b.active) await db.run('DELETE FROM sessions WHERE user_id=?', [targetId]);
     cache.invalidateCompany(c.id); cache.invalidateAdmin();
     return json(res, 200, { ok: true });
   }
@@ -2277,11 +2454,12 @@ async function api(req, res, url) {
     metrics.recordBusiness('sales.created', 'success');
     return json(res, 201, { id });
   }
-  const sm = /^\/api\/sales\/(\d+)(?:\/(payments))?$/.exec(route);
+  const sm = /^\/api\/sales\/(\d+)(?:\/(payments|dispatches)(?:\/(\d+))?)?$/.exec(route);
   if (sm) {
     const id = Number(sm[1]);
     await getSale(id, c.id);
     const sub = sm[2];
+    const dispId = sm[3] ? Number(sm[3]) : null;
     if (sub === 'payments' && method === 'POST') {
       const b = await readBody(req);
       await transaction(async () => {
@@ -2292,16 +2470,89 @@ async function api(req, res, url) {
       metrics.recordBusiness('sales.payment_recorded', 'success');
       return json(res, 201, { ok: true });
     }
+    if (sub === 'dispatches' && !dispId && method === 'POST') {
+      const b = await readBody(req);
+      const newDispId = await transaction(async () => {
+        await db.lockRow('sales', id, c.id);
+        const maxRow = await db.get('SELECT COALESCE(MAX(seq),0) AS n FROM sale_dispatches WHERE sale_id=?', [id]);
+        return insertSaleDispatch(id, c.id, u.id, b, Number(maxRow?.n || 0) + 1);
+      });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      metrics.recordBusiness('sales.dispatch_created', 'success');
+      return json(res, 201, { id: newDispId });
+    }
+    if (sub === 'dispatches' && dispId && method === 'PATCH') {
+      const b = await readBody(req);
+      await transaction(async () => {
+        await db.lockRow('sales', id, c.id);
+        const existing = await db.get('SELECT * FROM sale_dispatches WHERE id=? AND sale_id=?', [dispId, id]);
+        if (!existing) fail(404, 'Dispatch not found.');
+        const d = normalizeSaleDispatch(b, Number(existing.seq));
+        const stamp = now();
+        let nextPaymentId = existing.payment_id || null;
+        if (d.paymentStatus === 'PAID' && d.dispatchValue > 0) {
+          const note = formatDispatchPaymentNote(d);
+          if (nextPaymentId) {
+            await db.run(
+              'UPDATE sale_payments SET amount=?, paid_at=?, method=?, notes=? WHERE id=? AND sale_id=?',
+              [d.dispatchValue, d.dispatchedAt, d.paymentMethod, note, nextPaymentId, id]
+            );
+          } else {
+            nextPaymentId = await db.insert(
+              'INSERT INTO sale_payments(sale_id,user_id,amount,paid_at,method,notes,request_key) VALUES(?,?,?,?,?,?,?)',
+              [id, u.id, d.dispatchValue, d.dispatchedAt, d.paymentMethod, note, 'dispatch:' + dispId + ':' + Date.now()]
+            );
+          }
+        } else if (nextPaymentId) {
+          await db.run('DELETE FROM sale_payments WHERE id=? AND sale_id=?', [nextPaymentId, id]);
+          nextPaymentId = null;
+        }
+        await db.run(
+          `UPDATE sale_dispatches
+           SET vehicle_number=?, drop_location=?, driver_mobile_1=?, driver_mobile_2=?,
+               bags=?, weight_kg=?, travel_expenses=?, dispatch_value=?, dispatched_at=?, notes=?,
+               payment_method=?, payment_status=?, payment_received_by=?, payment_id=?, updated_at=?
+           WHERE id=? AND sale_id=?`,
+          [
+            d.vehicleNumber, d.dropLocation, d.driverMobile1, d.driverMobile2,
+            d.bags, d.weightKg, d.travelExpenses, d.dispatchValue, d.dispatchedAt, d.notes,
+            d.paymentMethod, d.paymentStatus, d.paymentReceivedBy, nextPaymentId, stamp,
+            dispId, id
+          ]
+        );
+      });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      return json(res, 200, { ok: true });
+    }
+    if (sub === 'dispatches' && dispId && method === 'DELETE') {
+      await transaction(async () => {
+        await db.lockRow('sales', id, c.id);
+        const existing = await db.get('SELECT * FROM sale_dispatches WHERE id=? AND sale_id=?', [dispId, id]);
+        if (!existing) fail(404, 'Dispatch not found.');
+        if (existing.payment_status === 'PAID') fail(400, 'Cannot delete a PAID dispatch. Change status to DUE first.');
+        await db.run('DELETE FROM sale_dispatches WHERE id=? AND sale_id=?', [dispId, id]);
+      });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      return json(res, 200, { ok: true });
+    }
     if (!sub && method === 'PATCH') {
       const b = await readBody(req);
       await transaction(async () => {
         await db.lockRow('sales', id, c.id);
         const current = await getSale(id, c.id);
-        if (b.revision !== undefined && Number(b.revision) !== Number(current.revision)) fail(409, 'This dispatch changed. Reopen it before editing.');
+        if (b.revision !== undefined && Number(b.revision) !== Number(current.revision)) fail(409, 'This buyer record changed. Reopen it before editing.');
         const old = JSON.parse(current.details);
         const settings = { ...c.settings, varieties: [...new Set([...c.settings.varieties, old.variety])] };
         const updated = calculateSale(b, settings);
         await db.run('UPDATE sales SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
+        if (Array.isArray(b.dispatches) && b.dispatches.length > 0) {
+          const maxRow = await db.get('SELECT COALESCE(MAX(seq),0) AS n FROM sale_dispatches WHERE sale_id=?', [id]);
+          let nextSeq = Number(maxRow?.n || 0);
+          for (const item of b.dispatches) {
+            nextSeq++;
+            await insertSaleDispatch(id, c.id, u.id, item, nextSeq);
+          }
+        }
       });
       cache.invalidateCompany(c.id); cache.invalidateAdmin();
       return json(res, 200, { ok: true });
@@ -2361,7 +2612,7 @@ async function runAutomatedReminders(force = false, opts = {}) {
       const subKey = 'sub:' + cRow.id + ':' + ymd;
       if (force || !await db.get('SELECT run_key FROM automated_runs WHERE run_key=?', [subKey])) {
         await db.run('INSERT INTO automated_runs(run_key,ran_at) VALUES(?,?) ON CONFLICT(run_key) DO UPDATE SET ran_at=EXCLUDED.ran_at', [subKey, now()]);
-        const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role='owner' AND active=1", [cRow.id])).map(r => r.email);
+        const owners = (await db.all("SELECT email FROM users WHERE company_id=? AND role IN ('owner','co_owner') AND active=1", [cRow.id])).map(r => r.email);
         const res = await dispatchEmail({
           companyId: cRow.id, eventType: 'subscription_reminder',
           recipients: [...owners, ...(await adminEmails())],

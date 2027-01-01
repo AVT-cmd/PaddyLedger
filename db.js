@@ -183,6 +183,28 @@ const PG_DDL = [
     sale_id INTEGER NOT NULL REFERENCES sales(id),
     PRIMARY KEY(company_id, request_key)
   )`,
+  `CREATE TABLE IF NOT EXISTS sale_dispatches (
+    id SERIAL PRIMARY KEY,
+    sale_id INTEGER NOT NULL REFERENCES sales(id),
+    seq INTEGER NOT NULL,
+    vehicle_number TEXT NOT NULL DEFAULT '',
+    drop_location TEXT NOT NULL DEFAULT '',
+    driver_mobile_1 TEXT NOT NULL,
+    driver_mobile_2 TEXT NOT NULL DEFAULT '',
+    bags INTEGER NOT NULL DEFAULT 0,
+    weight_kg DOUBLE PRECISION NOT NULL DEFAULT 0,
+    travel_expenses BIGINT NOT NULL DEFAULT 0,
+    dispatch_value BIGINT NOT NULL DEFAULT 0,
+    dispatched_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    payment_method TEXT NOT NULL DEFAULT 'Bank Transfer',
+    payment_status TEXT NOT NULL DEFAULT 'DUE',
+    payment_received_by TEXT NOT NULL DEFAULT '',
+    payment_id INTEGER REFERENCES sale_payments(id),
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS notifications (
     id SERIAL PRIMARY KEY,
     company_id INTEGER REFERENCES companies(id),
@@ -235,9 +257,9 @@ const PG_DDL = [
     company_id INTEGER NOT NULL REFERENCES companies(id),
     submitted_by INTEGER NOT NULL REFERENCES users(id),
     plan TEXT NOT NULL DEFAULT 'Monthly',
-    subscription_fee BIGINT NOT NULL DEFAULT 150000,
-    maintenance_fee BIGINT NOT NULL DEFAULT 50000,
-    amount BIGINT NOT NULL DEFAULT 200000,
+    subscription_fee BIGINT NOT NULL DEFAULT 79900,
+    maintenance_fee BIGINT NOT NULL DEFAULT 0,
+    amount BIGINT NOT NULL DEFAULT 79900,
     payment_mode TEXT NOT NULL,
     utr_number TEXT NOT NULL,
     paid_at TEXT NOT NULL,
@@ -271,8 +293,9 @@ const PG_DDL = [
   `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 3`,
   `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS next_retry_at TEXT`,
   `ALTER TABLE email_logs ADD COLUMN IF NOT EXISTS idempotency_key TEXT NOT NULL DEFAULT ''`,
-  `INSERT INTO plans(name, price, months) VALUES ('Monthly', 200000, 1), ('Yearly', 0, 12) ON CONFLICT (name) DO NOTHING`,
-  `UPDATE plans SET price=200000 WHERE name='Monthly' AND price=0`,
+  `INSERT INTO plans(name, price, months) VALUES ('Monthly', 79900, 1), ('6 Months', 549900, 6), ('Annually', 999900, 12) ON CONFLICT (name) DO NOTHING`,
+  `UPDATE plans SET price=79900 WHERE name='Monthly' AND price IN (0, 200000)`,
+  `DELETE FROM plans WHERE name='Yearly' AND price=0`,
   `CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id)`,
   `CREATE INDEX IF NOT EXISTS purchases_company_id ON purchases(company_id, id DESC)`,
   `CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id)`,
@@ -284,6 +307,7 @@ const PG_DDL = [
   `CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id)`,
   `CREATE INDEX IF NOT EXISTS sales_company_id ON sales(company_id, id DESC)`,
   `CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id)`,
+  `CREATE INDEX IF NOT EXISTS sale_dispatches_sale ON sale_dispatches(sale_id)`,
   `CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)`,
   `CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires)`,
   `CREATE INDEX IF NOT EXISTS users_company_active ON users(company_id, active)`,
@@ -382,6 +406,28 @@ const SQLITE_DDL = `
     company_id INTEGER NOT NULL REFERENCES companies(id), request_key TEXT NOT NULL,
     sale_id INTEGER NOT NULL REFERENCES sales(id), PRIMARY KEY(company_id,request_key)
   );
+  CREATE TABLE IF NOT EXISTS sale_dispatches (
+    id INTEGER PRIMARY KEY,
+    sale_id INTEGER NOT NULL REFERENCES sales(id),
+    seq INTEGER NOT NULL,
+    vehicle_number TEXT NOT NULL DEFAULT '',
+    drop_location TEXT NOT NULL DEFAULT '',
+    driver_mobile_1 TEXT NOT NULL,
+    driver_mobile_2 TEXT NOT NULL DEFAULT '',
+    bags INTEGER NOT NULL DEFAULT 0,
+    weight_kg REAL NOT NULL DEFAULT 0,
+    travel_expenses INTEGER NOT NULL DEFAULT 0,
+    dispatch_value INTEGER NOT NULL DEFAULT 0,
+    dispatched_at TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    payment_method TEXT NOT NULL DEFAULT 'Bank Transfer',
+    payment_status TEXT NOT NULL DEFAULT 'DUE',
+    payment_received_by TEXT NOT NULL DEFAULT '',
+    payment_id INTEGER REFERENCES sale_payments(id),
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY,
     company_id INTEGER REFERENCES companies(id),
@@ -434,9 +480,9 @@ const SQLITE_DDL = `
     company_id INTEGER NOT NULL REFERENCES companies(id),
     submitted_by INTEGER NOT NULL REFERENCES users(id),
     plan TEXT NOT NULL DEFAULT 'Monthly',
-    subscription_fee INTEGER NOT NULL DEFAULT 150000,
-    maintenance_fee INTEGER NOT NULL DEFAULT 50000,
-    amount INTEGER NOT NULL DEFAULT 200000,
+    subscription_fee INTEGER NOT NULL DEFAULT 79900,
+    maintenance_fee INTEGER NOT NULL DEFAULT 0,
+    amount INTEGER NOT NULL DEFAULT 79900,
     payment_mode TEXT NOT NULL,
     utr_number TEXT NOT NULL,
     paid_at TEXT NOT NULL,
@@ -465,8 +511,9 @@ const SQLITE_DDL = `
     details TEXT NOT NULL,
     at TEXT NOT NULL
   );
-  INSERT INTO plans(name, price, months) VALUES ('Monthly', 200000, 1), ('Yearly', 0, 12) ON CONFLICT(name) DO NOTHING;
-  UPDATE plans SET price=200000 WHERE name='Monthly' AND price=0;
+  INSERT INTO plans(name, price, months) VALUES ('Monthly', 79900, 1), ('6 Months', 549900, 6), ('Annually', 999900, 12) ON CONFLICT(name) DO NOTHING;
+  UPDATE plans SET price=79900 WHERE name='Monthly' AND price IN (0, 200000);
+  DELETE FROM plans WHERE name='Yearly' AND price=0;
   CREATE INDEX IF NOT EXISTS purchases_company ON purchases(company_id);
   CREATE INDEX IF NOT EXISTS purchases_company_id ON purchases(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS payments_purchase ON payments(purchase_id);
@@ -477,6 +524,7 @@ const SQLITE_DDL = `
   CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id);
   CREATE INDEX IF NOT EXISTS sales_company_id ON sales(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id);
+  CREATE INDEX IF NOT EXISTS sale_dispatches_sale ON sale_dispatches(sale_id);
   CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
   CREATE INDEX IF NOT EXISTS users_company_active ON users(company_id, active);
@@ -517,6 +565,9 @@ function migrateSqliteSchema(conn) {
   if (!emailCols.includes('max_attempts')) conn.exec('ALTER TABLE email_logs ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3');
   if (!emailCols.includes('next_retry_at')) conn.exec('ALTER TABLE email_logs ADD COLUMN next_retry_at TEXT');
   if (!emailCols.includes('idempotency_key')) conn.exec("ALTER TABLE email_logs ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''");
+  conn.exec("INSERT INTO plans(name, price, months) VALUES ('Monthly', 79900, 1), ('6 Months', 549900, 6), ('Annually', 999900, 12) ON CONFLICT(name) DO NOTHING");
+  conn.exec("UPDATE plans SET price=79900 WHERE name='Monthly' AND price IN (0, 200000)");
+  conn.exec("DELETE FROM plans WHERE name='Yearly' AND price=0");
   conn.exec(SQLITE_MIGRATION_INDEXES);
 }
 

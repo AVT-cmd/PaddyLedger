@@ -120,7 +120,16 @@ const S = {
   user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
   purchaseView: getStoredPref('pl_purchase_view', 'grid') === 'list' ? 'list' : 'grid',
   purchaseGridCols: Number(getStoredPref('pl_grid_cols', '2')) === 3 ? 3 : 2,
-  bankDetails: null, subscriptionPricing: { plan: 'Monthly', subscriptionFee: 150000, maintenanceFee: 50000, totalAmount: 200000, durationDays: 30 },
+  bankDetails: null,
+  subscriptionPricing: {
+    trialDays: 14,
+    plans: [
+      { name: 'Monthly', price: 79900, months: 1, durationDays: 30 },
+      { name: '6 Months', price: 549900, months: 6, durationDays: 180 },
+      { name: 'Annually', price: 999900, months: 12, durationDays: 365 }
+    ]
+  },
+  selectedSubPlan: '',
   manualPayments: [], subscriptionAudit: [], adminPayFilter: 'All',
   settingsTab: 'Company', settingsUnlocked: false, pinResetMode: false,
   operator: null, opPopoverOpen: false, modalActor: null,
@@ -370,6 +379,22 @@ function topbarOperatorHtml() {
     (S.opPopoverOpen ? '<div id="op-popover" class="op-popover">' + operatorPopupFormHtml({ id: 'topbar-op-form', title: t('Handled by & PIN'), showClear: Boolean(op) }) + '</div>' : '') +
   '</div>';
 }
+function roleLabel(role) {
+  if (role === 'owner') return t('Owner');
+  if (role === 'co_owner') return t('Co-owner');
+  if (role === 'employee') return t('Employee');
+  if (role === 'admin') return t('Platform admin');
+  return t(role || 'Employee');
+}
+function subPlansList(pricing) {
+  const list = pricing?.plans;
+  if (Array.isArray(list) && list.length) return list;
+  return [
+    { name: 'Monthly', price: 79900, months: 1, durationDays: 30 },
+    { name: '6 Months', price: 549900, months: 6, durationDays: 180 },
+    { name: 'Annually', price: 999900, months: 12, durationDays: 365 }
+  ];
+}
 function shell() {
   const groups = S.user.role === 'admin'
     ? [['Platform', [['Admin console', 'grid'], ['Traders', 'users'], ['Billing & plans', 'card'], ['Email automation', 'bell']]]]
@@ -385,7 +410,7 @@ function shell() {
     '<div class="side-bottom"><div class="side-note"><b>' + esc(companyName) + '</b>' +
     esc(S.user.role === 'admin' ? t('Platform admin') : t('Company workspace')) +
     '</div><div class="profile"><div class="avatar">' + esc(initials(S.user.name)) + '</div><div class="profile-text"><b>' + esc(S.user.name) +
-    '</b><small>' + esc(S.user.role === 'owner' ? t('Company owner') : t(S.user.role)) + '</small></div>' +
+    '</b><small>' + esc(S.user.role === 'owner' ? t('Company owner') : roleLabel(S.user.role)) + '</small></div>' +
     '<button class="side-icon" data-action="logout" title="' + esc(t('Log out')) + '" aria-label="' + esc(t('Log out')) + '">' + icon('logout') + '</button></div></div></aside>' +
     '<main class="main"><header class="topbar"><button class="icon-btn menu-btn" data-action="menu" aria-label="' + esc(t('Open menu')) + '">' + icon('menu') + '</button>' +
     '<div class="crumb"><span class="crumb-prefix">' + esc(t('Workspace')) + ' ' + icon('chevron') + '</span><strong>' + esc(t(S.page)) + '</strong></div>' +
@@ -753,17 +778,49 @@ function saleBadge(s) {
   const cls = s.status === 'Overpaid' ? 'overdue' : s.status === 'Partially Received' ? 'partial' : s.status === 'Pending' ? 'unpaid' : '';
   return '<span class="badge ' + cls + '">' + esc(t(s.status)) + '</span>';
 }
+function saleMatchQuery(s, q) {
+  if (!q) return true;
+  const parts = [
+    s.buyer, s.location, s.phone, s.vehicle, s.variety, s.notes, '#' + s.id,
+    ...(s.dispatches || []).flatMap(d => [d.vehicleNumber, d.dropLocation, d.driverMobile1, d.driverMobile2, d.paymentReceivedBy, d.notes])
+  ];
+  return parts.join(' ').toLowerCase().includes(q);
+}
+function dispatchSummaryItemHtml(saleId, d) {
+  const isPaid = d.paymentStatus === 'PAID';
+  return '<div class="dispatch-list-item">' +
+    '<div class="dispatch-list-top"><div><b>' + esc(t('Dispatch #{id}', { id: d.seq })) + ' · ' + esc(d.vehicleNumber) + '</b>' +
+      '<div class="small muted">' + esc(d.dropLocation) + ' · ' + esc(formatDateTime24(d.dispatchedAt)) + '</div></div>' +
+      '<span class="badge ' + (isPaid ? 'approved' : 'pending') + '">' + esc(d.paymentStatus) + '</span></div>' +
+    '<div class="dispatch-meta small">' +
+      '<span><b>' + esc(t('Driver')) + ':</b> ' + esc(d.driverMobile1) + (d.driverMobile2 ? ', ' + esc(d.driverMobile2) : '') + '</span>' +
+      '<span><b>' + esc(t('Qty')) + ':</b> ' + count(d.bags) + ' ' + esc(t('bags')) + ' · ' + count(d.weightKg) + ' kg</span>' +
+      '<span><b>' + esc(t('Travel exp.')) + ':</b> ' + money(d.travelExpenses) + '</span>' +
+      '<span><b>' + esc(t('Value')) + ':</b> ' + money(d.dispatchValue) + '</span>' +
+      '<span><b>' + esc(t('Method')) + ':</b> ' + esc(t(d.paymentMethod)) + '</span>' +
+      (d.paymentReceivedBy ? '<span><b>' + esc(t('Received by')) + ':</b> ' + esc(d.paymentReceivedBy) + '</span>' : '') +
+    '</div>' +
+    (d.notes ? '<div class="small muted" style="margin-top:4px">' + esc(d.notes) + '</div>' : '') +
+    '<div class="dispatch-item-actions">' +
+      '<button type="button" class="link-btn" data-action="edit-dispatch" data-id="' + saleId + '" data-disp-id="' + d.id + '">' + esc(t('Edit')) + '</button>' +
+      (!isPaid ? ' · <button type="button" class="link-btn" style="color:var(--rose)" data-action="delete-dispatch" data-id="' + saleId + '" data-disp-id="' + d.id + '">' + esc(t('Delete')) + '</button>' : '') +
+    '</div></div>';
+}
 function saleCard(s) {
-  return '<article class="purchase-card"><div class="card-top"><div><div class="eyebrow">' + esc(t('Dispatch #{id}', { id: s.id })) + (s.vehicle ? ' · ' + esc(s.vehicle) : '') + '</div><h3>' +
-    esc(s.buyer) + '</h3><div class="muted small">' + esc(s.location || t('Mill dispatch')) + ' · ' + esc(timeText(s.saleAt)) + '</div></div>' + saleBadge(s) +
-    '</div><div class="detail-grid"><div><small>' + esc(t('Quantity')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(s.bags), extra: count(s.extraKg) })) + '</b></div>' +
-    '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(s.variety) + '</b></div><div><small>' + esc(t('Rate / quintal')) + '</small><b>' + money(s.price * 100) +
-    '</b></div><div><small>' + esc(t('Sale value')) + '</small><b>' + money(s.gross) + '</b></div><div><small>' + esc(t('Transport / expenses')) + '</small><b>' +
+  const disps = s.dispatches || [];
+  return '<article class="purchase-card"><div class="card-top"><div><div class="eyebrow">' + esc(t('Buyer #{id}', { id: s.id })) + (s.phone ? ' · ' + esc(s.phone) : '') + (s.vehicle ? ' · ' + esc(s.vehicle) : '') + '</div><h3>' +
+    esc(s.buyer) + '</h3><div class="muted small">' + esc(s.location || t('Buyer record')) + ' · ' + esc(timeText(s.saleAt)) + '</div></div>' + saleBadge(s) +
+    '</div><div class="detail-grid"><div><small>' + esc(t('No. of Bags')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(s.bags), extra: count(s.extraKg) })) + '</b></div>' +
+    '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(s.variety) + '</b></div><div><small>' + esc(t('Selling Price')) + '</small><b>' + money(s.price * 100) +
+    '</b></div><div><small>' + esc(t('Sale value')) + '</small><b>' + money(s.gross) + '</b></div><div><small>' + esc(t('Transport Charges/Expenses')) + '</small><b>' +
     money(s.expenses) + '</b></div><div><small>' + esc(t('Net receivable')) + '</small><b>' + money(s.net) + '</b></div></div>' +
     '<div class="balance-box"><span class="muted small">' + esc(t('Pending receivable')) + '</span><b>' + money(s.due) + '</b></div>' +
     (s.notes ? '<p class="small muted" style="margin-top:8px">' + esc(s.notes) + '</p>' : '') +
-    '<div class="card-actions">' + btn(t('Record Receipt'), 'sale-payment', 'wallet', 'primary', 'data-id="' + s.id + '"') +
-    btn(t('Edit Dispatch'), 'edit-sale', 'edit', 'secondary', 'data-id="' + s.id + '"') + '</div></article>';
+    (disps.length ? '<div class="dispatch-list"><div class="eyebrow" style="margin-bottom:6px">' + esc(t('Dispatch Details')) + ' (' + disps.length + ')</div>' +
+      disps.map(d => dispatchSummaryItemHtml(s.id, d)).join('') + '</div>' : '') +
+    '<div class="card-actions">' + btn(t('Create Dispatch'), 'add-dispatch', 'truck', 'primary', 'data-id="' + s.id + '"') +
+    btn(t('Record Receipt'), 'sale-payment', 'wallet', 'secondary', 'data-id="' + s.id + '"') +
+    btn(t('Edit Buyer'), 'edit-sale', 'edit', 'ghost', 'data-id="' + s.id + '"') + '</div></article>';
 }
 function salesPage() {
   const stock = stockByVariety();
@@ -772,13 +829,13 @@ function salesPage() {
   const avgBuy = sum(S.purchases, 'quintals') ? sum(S.purchases, 'net') / sum(S.purchases, 'quintals') : 0;
   const estMargin = Math.round(totalSalesNet - sum(S.sales, 'quintals') * avgBuy);
   const q = S.query.toLowerCase();
-  const rows = S.sales.filter(s => !q || [s.buyer, s.location, s.vehicle, s.variety, s.notes].join(' ').toLowerCase().includes(q))
+  const rows = S.sales.filter(s => saleMatchQuery(s, q))
     .sort((a, b) => Date.parse(b.saleAt) - Date.parse(a.saleAt));
-  return head(t('Sales & stock'), t('Track rice mill dispatches, inventory on hand and mill receivables.'),
-    '<div class="head-actions">' + btn(t('Export CSV'), 'export-sales', 'download', 'secondary') + btn(t('New dispatch'), 'new-sale', 'truck') + '</div>') +
+  return head(t('Sales & stock'), t('Track rice mill buyers, dispatches, godown stock and receivables.'),
+    '<div class="head-actions">' + btn(t('Export CSV'), 'export-sales', 'download', 'secondary') + btn(t('Add Buyer'), 'new-sale', 'plus') + '</div>') +
     '<div class="stats">' +
     stat(t('Stock on hand'), t('{n} qtl', { n: count(totalStockKg / 100) }), t('{n} bags in godown', { n: count(stock.reduce((a, x) => a + x.stockBags, 0)) }), 'grain', 'green') +
-    stat(t('Total dispatches'), compact(totalSalesNet), t('{n} mill dispatches', { n: S.sales.length }), 'truck', 'blue') +
+    stat(t('Total dispatches'), compact(totalSalesNet), t('{n} buyers · {d} dispatches', { n: S.sales.length, d: S.sales.reduce((a, s) => a + (s.dispatches?.length || 0), 0) }), 'truck', 'blue') +
     stat(t('Mill receivables'), compact(totalReceivable), t('{n} pending bills', { n: S.sales.filter(s => s.due > 0).length }), 'wallet', 'rose') +
     stat(t('Est. trading margin'), compact(estMargin), t('Net sales vs avg buy cost'), 'coins', 'gold') + '</div>' +
     '<section class="panel" style="margin-bottom:18px"><div class="panel-head" style="padding-bottom:12px"><h2>' + esc(t('Stock by variety')) + '</h2></div>' +
@@ -786,9 +843,9 @@ function salesPage() {
     (stock.map(x => '<tr><td class="cell-main rt-primary">' + esc(x.variety) + '</td><td data-label="' + esc(t('Purchased')) + '">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.boughtKg / 100), bags: count(x.boughtBags) })) + '</td><td data-label="' + esc(t('Dispatched')) + '">' +
       esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.soldKg / 100), bags: count(x.soldBags) })) + '</td><td class="cell-main" data-label="' + esc(t('In stock')) + '">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.stockKg / 100), bags: count(x.stockBags) })) + '</td></tr>').join('') ||
       '<tr><td colspan="4" class="muted">' + esc(t('No stock records yet.')) + '</td></tr>') + '</tbody></table></div></section>' +
-    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search mill, vehicle number or variety')) + '" value="' + esc(S.query) + '"></div>' +
+    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search buyer, vehicle number, driver mobile or variety')) + '" value="' + esc(S.query) + '"></div>' +
     '<div id="sales-results">' + (rows.length ? '<div class="cards">' + rows.map(saleCard).join('') + '</div>' :
-      '<div class="panel">' + empty(t('No mill dispatches yet'), t('Record a dispatch to a rice mill to track stock and receivables.')) + '</div>') + '</div>';
+      '<div class="panel">' + empty(t('No buyers added yet'), t('Click Add Buyer to record a sale and optionally add dispatch details.')) + '</div>') + '</div>';
 }
 function selectFilter(id, label, values, current) {
   return '<select id="' + id + '" aria-label="' + esc(label) + '"><option value="">' + esc(label) + '</option>' +
@@ -871,7 +928,7 @@ function operatorPopupFormHtml({ id = 'modal-op-form', title = '', showClear = f
   const curId = S.operator?.id || '';
   const opts = '<option value="" disabled' + (!curId ? ' selected' : '') + '>' + esc(t('Select employee')) + '</option>' +
     list.map(u => {
-      const tag = u.role === 'owner' ? ' (' + t('Owner') + ')' : (!u.hasPin && u.id !== S.user?.id ? ' (' + t('Not set') + ')' : '');
+      const tag = u.role === 'owner' ? ' (' + t('Owner') + ')' : u.role === 'co_owner' ? ' (' + t('Co-owner') + ')' : (!u.hasPin && u.id !== S.user?.id ? ' (' + t('Not set') + ')' : '');
       return '<option value="' + u.id + '" data-has-pin="' + (u.hasPin ? '1' : '0') + '"' + (u.id === curId ? ' selected' : '') + '>' + esc(u.name + tag) + '</option>';
     }).join('');
   return '<div class="op-popover-head"><b>' + esc(title || t('Handled by & PIN')) + '</b>' +
@@ -1566,46 +1623,129 @@ function receiptForm(p, selectedInstId = null) {
     '<div class="form-actions no-print"><button type="button" class="ghost" data-action="close">' + esc(t('Close')) + '</button>' +
     btn(t('Print / Save PDF'), 'print-receipt', 'printer', 'primary') + '</div>', true);
 }
+function dispatchCardHtml(idx, d = {}) {
+  const status = String(d.paymentStatus || 'DUE').toUpperCase() === 'PAID' ? 'PAID' : 'DUE';
+  const method = d.paymentMethod || 'Bank Transfer';
+  const methods = ['Bank Transfer', 'UPI', 'Cash', 'Cheque', 'Other'];
+  const dtVal = d.dispatchedAt ? localInput(d.dispatchedAt) : localInput();
+  const travVal = d.travelExpenses !== undefined && d.travelExpenses !== '' ? (Number(d.travelExpenses) / 100) : 0;
+  const valVal = d.dispatchValue !== undefined && d.dispatchValue !== '' ? (Number(d.dispatchValue) / 100) : '';
+  return '<div class="dispatch-card" data-disp-card="' + idx + '">' +
+    '<div class="dispatch-card-head"><b>' + esc(t('Dispatch #{id}', { id: idx })) + '</b>' +
+      '<button type="button" class="inst-remove" data-action="remove-dispatch" aria-label="' + esc(t('Remove dispatch')) + '">' + icon('close') + '</button></div>' +
+    '<div class="form-grid cols-3">' +
+      '<div class="field"><label>' + esc(t('Vehicle Number')) + '<span class="req">*</span></label><input class="disp-vehicle" type="text" required maxlength="60" value="' + esc(d.vehicleNumber || '') + '" placeholder="e.g. AP 37 TC 1234"></div>' +
+      '<div class="field"><label>' + esc(t('Drop Location')) + '<span class="req">*</span></label><input class="disp-drop" type="text" required maxlength="160" value="' + esc(d.dropLocation || '') + '" placeholder="' + esc(t('Mill / destination')) + '"></div>' +
+      '<div class="field"><label>' + esc(t('Date & Time')) + '<span class="req">*</span></label><input class="disp-date" type="datetime-local" required value="' + esc(dtVal) + '"></div>' +
+    '</div>' +
+    '<div class="driver-pair">' +
+      '<div class="eyebrow" style="margin-bottom:6px">' + esc(t("Driver's Number")) + '</div>' +
+      '<div class="form-grid">' +
+        '<div class="field"><label>' + esc(t('Mobile 1 (Required)')) + '<span class="req">*</span></label><input class="disp-driver1" type="tel" required minlength="10" maxlength="30" inputmode="tel" value="' + esc(d.driverMobile1 || '') + '" placeholder="10-digit mobile"></div>' +
+        '<div class="field"><label>' + esc(t('Mobile 2 (Optional)')) + '</label><input class="disp-driver2" type="tel" maxlength="30" inputmode="tel" value="' + esc(d.driverMobile2 || '') + '" placeholder="' + esc(t('Alternate mobile')) + '"></div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="form-grid cols-4">' +
+      '<div class="field"><label>' + esc(t('No. of Bags')) + '<span class="req">*</span></label><input class="disp-bags" type="number" required min="0" step="1" value="' + esc(d.bags ?? '') + '"></div>' +
+      '<div class="field"><label>' + esc(t('Weight')) + ' (kg)<span class="req">*</span></label><input class="disp-weight" type="number" required min="0.01" step="0.001" value="' + esc(d.weightKg ?? '') + '"' + (d.weightKg ? ' data-manual="1"' : '') + '></div>' +
+      '<div class="field"><label>' + esc(t('Travel Expenses for this Dispatch')) + ' (₹)</label><input class="disp-travel" type="number" required min="0" step="0.01" value="' + esc(travVal) + '"></div>' +
+      '<div class="field"><label>' + esc(t('Value of the Dispatch')) + ' (₹)<span class="req">*</span></label><input class="disp-value" type="number" required min="0" step="0.01" value="' + esc(valVal) + '"' + (d.dispatchValue !== undefined ? ' data-manual="1"' : '') + '></div>' +
+    '</div>' +
+    '<div class="form-grid cols-3">' +
+      '<div class="field"><label>' + esc(t('Payment Method')) + '<span class="req">*</span></label><select class="disp-method" required>' +
+        methods.map(m => '<option value="' + esc(m) + '"' + (m === method ? ' selected' : '') + '>' + esc(t(m)) + '</option>').join('') + '</select></div>' +
+      '<div class="field"><label>' + esc(t('Payment Status')) + '<span class="req">*</span></label>' +
+        '<input type="hidden" class="disp-status" value="' + status + '">' +
+        '<div class="status-toggle">' +
+          '<button type="button" data-disp-status="PAID" class="' + (status === 'PAID' ? 'selected paid' : '') + '">PAID</button>' +
+          '<button type="button" data-disp-status="DUE" class="' + (status === 'DUE' ? 'selected due' : '') + '">DUE</button>' +
+        '</div></div>' +
+      '<div class="field"><label>' + esc(t('Payment Received By')) + '</label><input class="disp-received-by" type="text" maxlength="120" value="' + esc(d.paymentReceivedBy || '') + '" placeholder="' + esc(t('Name of person')) + '"></div>' +
+    '</div>' +
+    '<div class="field"><label>' + esc(t('Notes')) + '</label><input class="disp-notes" type="text" maxlength="500" value="' + esc(d.notes || '') + '" placeholder="' + esc(t('Optional dispatch notes')) + '"></div>' +
+  '</div>';
+}
+function readDispatchCard(card) {
+  return {
+    vehicleNumber: card.querySelector('.disp-vehicle')?.value.trim() || '',
+    dropLocation: card.querySelector('.disp-drop')?.value.trim() || '',
+    driverMobile1: card.querySelector('.disp-driver1')?.value.trim() || '',
+    driverMobile2: card.querySelector('.disp-driver2')?.value.trim() || '',
+    bags: card.querySelector('.disp-bags')?.value || 0,
+    weightKg: card.querySelector('.disp-weight')?.value || 0,
+    travelExpenses: card.querySelector('.disp-travel')?.value || 0,
+    dispatchValue: card.querySelector('.disp-value')?.value || 0,
+    dispatchedAt: iso(card.querySelector('.disp-date')?.value || localInput()),
+    notes: card.querySelector('.disp-notes')?.value.trim() || '',
+    paymentMethod: card.querySelector('.disp-method')?.value || 'Bank Transfer',
+    paymentStatus: (card.querySelector('.disp-status')?.value || 'DUE').toUpperCase(),
+    paymentReceivedBy: card.querySelector('.disp-received-by')?.value.trim() || ''
+  };
+}
+function dispatchForm(sale, disp = null) {
+  const prefill = disp || { bags: '', weightKg: '', travelExpenses: 0, dispatchValue: '', paymentStatus: 'DUE', paymentMethod: 'Bank Transfer', dispatchedAt: new Date().toISOString() };
+  modal(t(disp ? 'Edit Dispatch' : 'Create Dispatch') + ' · ' + sale.buyer,
+    '<form id="dispatch-form" data-sale-id="' + sale.id + '" data-disp-id="' + (disp?.id || '') + '" data-bag-weight="' + (sale.bagWeight || S.company.settings.bagWeight || 65) + '" data-price="' + (sale.price || 0) + '">' +
+    '<div class="form-section"><h3>' + esc(t('Dispatch Details')) + '</h3>' +
+      dispatchCardHtml(disp ? disp.seq : ((sale.dispatches?.length || 0) + 1), prefill).replace(/<button type="button" class="inst-remove"[\s\S]*?<\/button>/, '') +
+    '</div>' + formEnd(t(disp ? 'Update Dispatch' : 'Save Dispatch')), true);
+}
 function saleForm(s) {
   const cfg = S.company.settings, d = s || {
     buyer: '', location: '', phone: '', buyerEmail: '', vehicle: '', notes: '', price: '', bags: '', bagWeight: cfg.bagWeight, extraKg: 0,
     variety: cfg.varieties[0], transport: 0, saleAt: new Date()
   };
-  modal(t(s ? 'Edit mill dispatch' : 'New mill dispatch'),
+  modal(t(s ? 'Edit Buyer' : 'Add Buyer'),
     '<form id="sale-form" data-id="' + (s?.id || '') + '"><div class="purchase-layout"><div class="purchase-main">' +
-    '<div class="form-section"><h3>' + esc(t('Mill / buyer details')) + '</h3><div class="form-grid cols-5">' +
-    field(t('Mill / buyer name'), 'buyer', d.buyer, 'text', 'required list="buyer-list" maxlength="160"') +
+    '<div class="form-section"><h3>' + esc(t('Buyer Details')) + '</h3><div class="form-grid cols-4">' +
+    field(t('Buyer Name'), 'buyer', d.buyer, 'text', 'required list="buyer-list" maxlength="160"') +
     field(t('Location'), 'location', d.location || '', 'text', 'maxlength="160"') +
-    field(t('Phone (optional)'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
-    field(t('Buyer email (optional)'), 'buyerEmail', d.buyerEmail || '', 'email', 'maxlength="254"') +
-    field(t('Vehicle / lorry no.'), 'vehicle', d.vehicle || '', 'text', 'maxlength="40"') +
+    field(t('Mobile No.'), 'phone', d.phone || '', 'tel', 'maxlength="30"') +
+    field(t('Selling Price'), 'price', d.price, 'number', 'required min="0.01" step="0.01" placeholder="₹ / quintal"') +
+    selectField(t('Variety'), 'variety', [...new Set([...cfg.varieties, d.variety])], d.variety, false, { required: true }) +
+    field(t('No. of Bags'), 'bags', d.bags, 'number', 'required min="0" step="1"') +
+    field(t('Extra Kg'), 'extraKg', d.extraKg, 'number', 'required min="0" step="0.001"') +
+    field(t('Weight/Bag (Kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
+    field(t('Transport Charges/Expenses'), 'transport', d.transport ?? 0, 'number', 'required min="0" step="0.01"') +
+    '<div class="field span-2"><label for="f-notes">' + esc(t('Notes')) + '</label><input id="f-notes" name="notes" type="text" value="' + esc(d.notes || '') + '" maxlength="500"></div>' +
+    field(t('Date & Time'), 'saleAt', localInput(d.saleAt), 'datetime-local', 'required') +
     '</div><datalist id="buyer-list">' + [...new Set(S.sales.map(x => x.buyer))].map(v => '<option value="' + esc(v) + '">').join('') +
-    '</datalist></div><div class="form-section"><h3>' + esc(t('Dispatch details')) + '</h3><div class="form-grid cols-4">' +
-    field(t('Selling price / qtl (₹)'), 'price', d.price, 'number', 'required min="0.01" step="0.01"') +
-    selectField(t('Paddy variety'), 'variety', [...new Set([...cfg.varieties, d.variety])], d.variety) +
-    field(t('Number of bags'), 'bags', d.bags, 'number', 'required min="0" step="1"') +
-    field(t('Weight / bag (kg)'), 'bagWeight', d.bagWeight, 'number', 'required min="0.01" step="0.01"') +
-    field(t('Extra kg'), 'extraKg', d.extraKg, 'number', 'required min="0" step="0.001"') +
-    field(t('Transport / expenses (₹)'), 'transport', d.transport ?? 0, 'number', 'required min="0" step="0.01"') +
-    field(t('Dispatch date & time'), 'saleAt', localInput(d.saleAt), 'datetime-local', 'required') +
-    field(t('Notes (optional)'), 'notes', d.notes || '', 'text', 'maxlength="500"') + '</div></div>' +
+    '</datalist></div>' +
+    '<div class="dispatch-trigger-bar">' +
+      '<button type="button" class="secondary" data-action="create-dispatch">' + icon('truck') + esc(t('Create Dispatch')) + '</button>' +
+      '<span class="small muted">' + esc(t('Click Create Dispatch to add vehicle, driver & delivery details.')) + '</span>' +
+    '</div>' +
+    '<div id="dispatch-details-section" class="form-section" style="display:none"><h3>' + esc(t('Dispatch Details')) + '</h3><div id="dispatch-cards-list"></div></div>' +
     (!s ? '<div class="form-section"><h3>' + esc(t('Initial receipt (optional)')) + '</h3><div class="form-grid cols-3">' +
       field(t('Amount received now (₹)'), 'initialReceived', 0, 'number', 'min="0" step="0.01"') +
       field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local') +
       selectField(t('Payment method'), 'method', ['Bank Transfer', 'UPI', 'Cash', 'Cheque', 'Other'], 'Bank Transfer', true) + '</div></div>' : '') +
     '</div><div class="purchase-side"><div id="live-sale-calc" class="calc"></div>' +
     '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
-    '<button type="submit" class="primary">' + esc(t('Save dispatch')) + '</button></div></div></div></form>', true);
+    '<button type="submit" class="primary">' + esc(t(s ? 'Update Buyer' : 'Save Buyer')) + '</button></div></div></div></form>', true);
   updateSaleCalc();
 }
 function updateSaleCalc() {
-  const f = document.querySelector('#sale-form'); if (!f) return;
+  const f = document.querySelector('#sale-form');
+  const box = document.querySelector('#live-sale-calc');
+  if (!f || !box) return;
   const v = formValues(f), kg = (+v.bags || 0) * (+v.bagWeight || 0) + (+v.extraKg || 0);
   const gross = Math.round(kg / 100 * (+v.price || 0) * 100), exp = Math.round((+v.transport || 0) * 100);
-  document.querySelector('#live-sale-calc').innerHTML = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
+  const cards = f.querySelectorAll ? [...f.querySelectorAll('[data-disp-card]')] : [];
+  let dispSummary = '';
+  if (cards.length) {
+    const dBags = cards.reduce((s, c) => s + (+c.querySelector('.disp-bags')?.value || 0), 0);
+    const dKg = Math.round(cards.reduce((s, c) => s + (+c.querySelector('.disp-weight')?.value || 0), 0) * 1000) / 1000;
+    const dTrav = cards.reduce((s, c) => s + Math.round((+c.querySelector('.disp-travel')?.value || 0) * 100), 0);
+    const dVal = cards.reduce((s, c) => s + Math.round((+c.querySelector('.disp-value')?.value || 0) * 100), 0);
+    dispSummary = '<div class="calc-row"><span>' + esc(t('Dispatches')) + '</span><b>' + cards.length + ' · ' + count(dBags) + ' ' + esc(t('bags')) + ' (' + count(dKg) + ' kg)</b></div>' +
+      '<div class="calc-row"><span>' + esc(t('Dispatch travel exp.')) + '</span><b>' + money(dTrav) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(t('Total dispatch value')) + '</span><b>' + money(dVal) + '</b></div>';
+  }
+  box.innerHTML = '<div class="calc-row"><span>' + esc(t('Total weight')) + '</span><b>' + esc(t('{n} kg', { n: count(kg) })) + ' · ' +
     esc(t('{n} qtl', { n: count(kg / 100) })) + '</b></div><div class="calc-row"><span>' + esc(t('Gross sale value')) + '</span><b>' + money(gross) +
-    '</b></div><div class="calc-row"><span>' + esc(t('Transport / expenses')) + '</span><b>' + money(exp) +
-    '</b></div><div class="calc-row total"><span>' + esc(t('Net receivable')) + '</span><b>' + money(gross - exp) + '</b></div>';
+    '</b></div><div class="calc-row"><span>' + esc(t('Transport Charges/Expenses')) + '</span><b>' + money(exp) +
+    '</b></div><div class="calc-row total"><span>' + esc(t('Net receivable')) + '</span><b>' + money(gross - exp) + '</b></div>' + dispSummary;
 }
 function salePaymentForm(s) {
   modal(t('Record mill receipt'),
@@ -1635,13 +1775,19 @@ function exportCsv(filename, headers, rows) {
   document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 function teamPage() {
-  return head(t('Team members'), t('Manage the people buying on behalf of your company.'), btn(t('Add employee'), 'add-team', 'plus')) +
+  return head(t('Team members'), t('Manage the people buying on behalf of your company.'), btn(t('Add team member'), 'add-team', 'plus')) +
     '<section class="panel"><div class="table-wrap"><table><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
-    S.team.map(u => '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc(t(u.role)) +
-      '</td><td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
-      (u.role === 'employee' ? '<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) +
-        '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
-      '</td></tr>').join('') + '</tbody></table></div></section>';
+    S.team.map(u => {
+      const canManage = u.role !== 'owner';
+      const notSelf = u.id !== S.user?.id;
+      const acts = [];
+      if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team-role" data-id="' + u.id + '" data-role="' + (u.role === 'co_owner' ? 'employee' : 'co_owner') + '">' + esc(u.role === 'co_owner' ? t('Set as Employee') : t('Make Co-owner')) + '</button>');
+      if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) + '</button>');
+      if (canManage) acts.push('<button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>');
+      return '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td><span class="badge ' + (u.role === 'owner' || u.role === 'co_owner' ? 'approved' : '') + '">' + esc(roleLabel(u.role)) +
+        '</span></td><td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
+        (acts.length ? acts.join(' · ') : '—') + '</td></tr>';
+    }).join('') + '</tbody></table></div></section>';
 }
 function settingsCompanyPanel() {
   const s = S.company.settings;
@@ -1667,15 +1813,21 @@ function settingsCompanyPanel() {
     '</div></div><div class="form-error" role="alert"></div><div class="form-actions"><button class="secondary" type="submit">' + esc(t('Update PIN')) + '</button></div></form>';
 }
 function settingsTeamPanel() {
-  return '<div class="section-line"><h2>' + esc(t('Team members')) + '</h2>' + btn(t('Add employee'), 'add-team', 'plus') + '</div>' +
+  return '<div class="section-line"><h2>' + esc(t('Team members')) + '</h2>' + btn(t('Add team member'), 'add-team', 'plus') + '</div>' +
     '<section class="panel"><div class="table-wrap"><table class="responsive-table"><thead><tr><th>' + esc(t('Name')) + '</th><th>' + esc(t('Email')) + '</th><th>' + esc(t('Role')) + '</th><th>' + esc(t('PIN')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th></tr></thead><tbody>' +
-    S.team.map(u => '<tr><td class="cell-main rt-primary">' + esc(u.name) + '</td><td data-label="' + esc(t('Email')) + '">' + esc(u.email) + '</td><td data-label="' + esc(t('Role')) + '">' + esc(t(u.role)) +
-      '</td><td data-label="' + esc(t('PIN')) + '"><span class="badge ' + (u.hasPin ? '' : 'partial') + '">' + esc(t(u.hasPin ? 'Set' : 'Not set')) + '</span></td>' +
-      '<td data-label="' + esc(t('Status')) + '"><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td class="rt-action">' +
-      (u.role === 'employee' ? '<button class="link-btn" data-action="reset-team-pin" data-id="' + u.id + '">' + esc(t(u.hasPin ? 'Reset PIN' : 'Set PIN')) +
-        '</button> · <button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) +
-        '</button> · <button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>' : '—') +
-      '</td></tr>').join('') + '</tbody></table></div></section>';
+    S.team.map(u => {
+      const canManage = u.role !== 'owner';
+      const notSelf = u.id !== S.user?.id;
+      const acts = [];
+      if (canManage) acts.push('<button class="link-btn" data-action="reset-team-pin" data-id="' + u.id + '">' + esc(t(u.hasPin ? 'Reset PIN' : 'Set PIN')) + '</button>');
+      if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team-role" data-id="' + u.id + '" data-role="' + (u.role === 'co_owner' ? 'employee' : 'co_owner') + '">' + esc(u.role === 'co_owner' ? t('Set as Employee') : t('Make Co-owner')) + '</button>');
+      if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) + '</button>');
+      if (canManage) acts.push('<button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>');
+      return '<tr><td class="cell-main rt-primary">' + esc(u.name) + '</td><td data-label="' + esc(t('Email')) + '">' + esc(u.email) + '</td><td data-label="' + esc(t('Role')) + '"><span class="badge ' + (u.role === 'owner' || u.role === 'co_owner' ? 'approved' : '') + '">' + esc(roleLabel(u.role)) +
+        '</span></td><td data-label="' + esc(t('PIN')) + '"><span class="badge ' + (u.hasPin ? '' : 'partial') + '">' + esc(t(u.hasPin ? 'Set' : 'Not set')) + '</span></td>' +
+        '<td data-label="' + esc(t('Status')) + '"><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td class="rt-action">' +
+        (acts.length ? acts.join(' · ') : '—') + '</td></tr>';
+    }).join('') + '</tbody></table></div></section>';
 }
 function subPayBadge(status) {
   const s = status || 'Pending';
@@ -1709,7 +1861,9 @@ function readFileAsBase64(file) {
   });
 }
 function settingsSubscriptionPanel() {
-  const pr = S.subscriptionPricing || { subscriptionFee: 150000, maintenanceFee: 50000, totalAmount: 200000, durationDays: 30 };
+  const plans = subPlansList(S.subscriptionPricing);
+  const trialDays = Number(S.subscriptionPricing?.trialDays || 14);
+  const selectedPlan = plans.find(pl => pl.name === S.selectedSubPlan) || null;
   const expMs = Date.parse(S.company.expires);
   const daysLeft = Number.isFinite(expMs) ? Math.ceil((expMs - Date.now()) / 86400000) : 0;
   const subStatus = daysLeft < 0 ? 'Expired' : daysLeft <= 7 ? 'Expiring soon' : 'Active';
@@ -1717,10 +1871,21 @@ function settingsSubscriptionPanel() {
   const latest = payments[0] || null;
   const pendingPay = payments.find(p => p.status === 'Pending');
   const modes = ['UPI', 'NEFT', 'IMPS', 'RTGS', 'Bank Transfer'];
+  const planCardsHtml = '<div class="sub-plan-grid">' + plans.map(pl => {
+    const isSelected = S.selectedSubPlan === pl.name;
+    const tag = pl.name === 'Annually' ? t('Best value') : pl.name === '6 Months' ? t('Popular') : t('Flexible');
+    return '<button type="button" class="sub-plan-card' + (isSelected ? ' selected' : '') + '" data-action="select-sub-plan" data-value="' + esc(pl.name) + '">' +
+      '<div class="sub-plan-top"><span class="eyebrow">' + esc(t(pl.name)) + '</span><span class="badge ' + (isSelected ? 'approved' : '') + '">' + esc(tag) + '</span></div>' +
+      '<div class="sub-plan-price">' + money(pl.price).replace(/\.00$/, '') + '<span>/-</span></div>' +
+      '<div class="small muted">' + esc(t('{days} days full access', { days: pl.durationDays || (pl.months * 30) })) + '</div>' +
+      '<div class="sub-plan-cta">' + esc(isSelected ? t('Selected plan') : t('Choose plan')) + '</div>' +
+    '</button>';
+  }).join('') + '</div>';
   const historyRows = payments.map(p =>
     '<tr>' +
       '<td class="rt-primary"><div class="cell-main">' + esc(formatDateTime24(p.paidAt)) + '</div><div class="cell-sub">' + esc(p.invoiceNumber || ('#' + p.id)) + '</div></td>' +
-      '<td data-label="' + esc(t('Amount (₹)')) + '"><div class="cell-main">' + money(p.amount) + '</div><div class="cell-sub">' + money(p.subscriptionFee) + ' + ' + money(p.maintenanceFee) + '</div></td>' +
+      '<td data-label="' + esc(t('Plan')) + '"><div class="cell-main">' + esc(t(p.plan || 'Monthly')) + '</div><div class="cell-sub">' + esc(t('{days} days', { days: p.durationDays || 30 })) + '</div></td>' +
+      '<td data-label="' + esc(t('Amount (₹)')) + '"><div class="cell-main">' + money(p.amount) + '</div>' + (Number(p.maintenanceFee || 0) > 0 ? '<div class="cell-sub">' + money(p.subscriptionFee) + ' + ' + money(p.maintenanceFee) + '</div>' : '') + '</td>' +
       '<td data-label="' + esc(t('Mode & UTR')) + '"><div>' + esc(p.paymentMode) + '</div><div class="cell-sub">' + esc(p.utrNumber) + '</div></td>' +
       '<td data-label="' + esc(t('Status')) + '">' + subPayBadge(p.status) + (p.adminNote ? '<div class="cell-sub">' + esc(p.adminNote) + '</div>' : '') + '</td>' +
       '<td data-label="' + esc(t('Validity')) + '">' + (p.periodEnd ? esc(dateText(p.periodStart)) + ' – ' + esc(dateText(p.periodEnd)) : '—') + '</td>' +
@@ -1729,9 +1894,10 @@ function settingsSubscriptionPanel() {
         (p.status === 'Approved' ? (p.hasReceipt ? ' · ' : '') + '<a class="link-btn" href="/api/subscription/payments/' + p.id + '/invoice?download=1" target="_blank" rel="noopener">' + esc(t('Download invoice')) + '</a>' : '') +
       '</td>' +
     '</tr>'
-  ).join('') || '<tr><td colspan="6" class="muted">' + esc(t('No manual payments submitted yet.')) + '</td></tr>';
+  ).join('') || '<tr><td colspan="7" class="muted">' + esc(t('No manual payments submitted yet.')) + '</td></tr>';
   const auditHtml = (S.subscriptionAudit || []).map(a =>
     '<div class="history-item"><b>' + esc(t(a.action)) + '</b> · ' + esc(a.actor_name) +
+    (a.details?.plan ? ' · <span class="small muted">' + esc(t(a.details.plan)) + '</span>' : '') +
     (a.details?.utrNumber ? ' · <span class="small muted">UTR: ' + esc(a.details.utrNumber) + '</span>' : '') +
     (a.details?.invoiceNumber ? ' · <span class="small muted">' + esc(a.details.invoiceNumber) + '</span>' : '') +
     '<div class="muted small">' + esc(timeText(a.at)) + (a.details?.adminNote ? ' · ' + esc(a.details.adminNote) : '') + '</div></div>'
@@ -1739,45 +1905,48 @@ function settingsSubscriptionPanel() {
   return '<div class="sub-stack">' +
     '<section class="panel form-panel">' +
       '<div class="sub-status-head"><div><div class="eyebrow">' + esc(t('Current plan')) + '</div>' +
-      '<h2>' + esc(S.company.plan) + ' ' + companyStatusBadge(subStatus) + (pendingPay ? ' ' + subPayBadge('Pending') : '') + '</h2>' +
+      '<h2>' + esc(t(S.company.plan)) + ' ' + companyStatusBadge(subStatus) + (pendingPay ? ' ' + subPayBadge('Pending') : '') + '</h2>' +
       '<p class="muted">' + esc(t('Access until {date}', { date: dateText(S.company.expires) })) + ' · ' +
       (daysLeft >= 0 ? esc(t('{n} day(s) remaining', { n: daysLeft })) : esc(t('Expired {n} day(s) ago', { n: Math.abs(daysLeft) }))) +
+      ' · ' + esc(t('{n}-day free trial included for new accounts', { n: trialDays })) +
       (latest ? ' · ' + esc(t('Latest payment')) + ': ' + esc(t(latest.status)) : '') + '</p></div></div>' +
-      '<div class="fee-breakdown">' +
-        '<div class="calc-row"><span>' + esc(t('Monthly subscription fee')) + '</span><strong>' + money(pr.subscriptionFee) + '</strong></div>' +
-        '<div class="calc-row"><span>' + esc(t('Maintenance charges')) + '</span><strong>' + money(pr.maintenanceFee) + '</strong></div>' +
-        '<div class="calc-row total"><span>' + esc(t('Total payable (30 days)')) + '</span><strong>' + money(pr.totalAmount) + '</strong></div>' +
-      '</div>' +
+      '<div style="margin-top:8px"><h3 style="margin-bottom:10px">' + esc(t('Choose your subscription plan')) + '</h3>' + planCardsHtml + '</div>' +
     '</section>' +
     bankDetailsCardHtml(S.bankDetails, false) +
     '<section class="panel form-panel">' +
       '<h3>' + esc(t('Submit manual payment proof')) + '</h3>' +
-      '<p class="small muted" style="margin-top:4px">' + esc(t('Transfer ₹2,000.00 to the company account above, then upload your screenshot or PDF receipt with the UTR / Transaction ID. Your subscription activates or renews for 30 days only after Admin verifies the actual bank transaction.')) + '</p>' +
+      '<p class="small muted" style="margin-top:4px">' + (selectedPlan
+        ? esc(t('Selected: {plan} — transfer {amount} to the company account above, then upload your screenshot or PDF receipt with the UTR / Transaction ID. Activates for {days} days after Admin verification.', { plan: t(selectedPlan.name), amount: money(selectedPlan.price), days: selectedPlan.durationDays }))
+        : esc(t('Select a plan (Monthly ₹799, 6 Months ₹5,499, or Annually ₹9,999), transfer the amount to the company account above, and upload your receipt with UTR / Transaction ID.'))) + '</p>' +
       '<form id="manual-sub-pay-form" style="margin-top:14px">' +
         '<div class="form-grid">' +
+          '<label class="field"><span>' + esc(t('Subscription Plan')) + '<span class="req">*</span></span><select id="f-sub-plan" name="plan" required>' +
+            '<option value="" disabled' + (!S.selectedSubPlan ? ' selected' : '') + '>' + esc(t('Choose a plan (Monthly / 6 Months / Annually)')) + '</option>' +
+            plans.map(pl => '<option value="' + esc(pl.name) + '"' + (S.selectedSubPlan === pl.name ? ' selected' : '') + '>' + esc(t(pl.name) + ' — ' + money(pl.price).replace(/\.00$/, '') + '/- (' + pl.durationDays + ' days)') + '</option>').join('') +
+          '</select></label>' +
           '<label class="field"><span>' + esc(t('Payment mode')) + '<span class="req">*</span></span><select id="f-paymentMode" name="paymentMode" required>' +
             modes.map(m => '<option value="' + esc(m) + '">' + esc(t(m)) + '</option>').join('') + '</select></label>' +
           field(t('UTR / Transaction ID'), 'utrNumber', '', 'text', 'required minlength="6" maxlength="64" placeholder="e.g. 436123456789"') +
           field(t('Payment date & time'), 'paidAt', localInput(), 'datetime-local', 'required') +
-          '<label class="field"><span>' + esc(t('Upload payment receipt (PNG/JPG/WebP/PDF, max 2 MB)')) + '<span class="req">*</span></span>' +
+          '<label class="field full"><span>' + esc(t('Upload payment receipt (PNG/JPG/WebP/PDF, max 2 MB)')) + '<span class="req">*</span></span>' +
             '<input id="sub-receipt-file" name="receiptFile" type="file" accept="image/png,image/jpeg,image/webp,application/pdf" required>' +
             '<div id="sub-receipt-preview" class="small muted" style="margin-top:4px"></div></label>' +
         '</div>' +
         field(t('Remarks (optional)'), 'notes', '', 'text', 'maxlength="300" placeholder="Sender name or bank reference"') +
         '<div class="form-error" role="alert"></div>' +
-        '<div class="form-actions"><button type="submit" class="primary">' + esc(t('Submit payment for verification')) + ' (' + money(pr.totalAmount) + ')</button></div>' +
+        '<div class="form-actions"><button type="submit" class="primary">' + esc(t('Submit payment for verification')) + (selectedPlan ? ' (' + money(selectedPlan.price) + ')' : '') + '</button></div>' +
       '</form>' +
     '</section>' +
     '<section class="panel"><div class="panel-head"><h2>' + esc(t('Subscription payment history')) + '</h2></div>' +
       '<div class="table-wrap"><table class="responsive-table"><thead><tr>' +
-        '<th>' + esc(t('Payment date & time')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Mode & UTR')) + '</th>' +
+        '<th>' + esc(t('Payment date & time')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Mode & UTR')) + '</th>' +
         '<th>' + esc(t('Status')) + '</th><th>' + esc(t('Validity')) + '</th><th>' + esc(t('Actions')) + '</th>' +
       '</tr></thead><tbody>' + historyRows + '</tbody></table></div></section>' +
     '<section class="panel form-panel"><h3>' + esc(t('Verification audit log')) + '</h3>' + auditHtml + '</section>' +
   '</div>';
 }
 function settingsPage() {
-  if (S.user?.role !== 'owner') {
+  if (S.user?.role !== 'owner' && S.user?.role !== 'co_owner') {
     return head(t('Settings'), t('Owner access required.')) +
       '<section class="panel pin-card"><div class="pin-badge tone-rose">' + icon('shield') + '</div><h2>' + esc(t('Owner access required.')) + '</h2>' +
       '<p class="muted" style="margin-top:8px">' + esc(t('Management settings are restricted to the company owner.')) + '</p></section>';
@@ -1924,12 +2093,13 @@ function adminReviewPaymentModal(id) {
       ? '<div class="receipt-box"><p class="small muted">' + esc(p.receiptName) + '</p><a class="primary" style="text-decoration:none" href="' + receiptUrl + '" target="_blank" rel="noopener">' + esc(t('Open PDF receipt')) + '</a></div>'
       : '<div class="receipt-box"><a href="' + receiptUrl + '" target="_blank" rel="noopener"><img src="' + receiptUrl + '" alt="' + esc(t('Payment receipt')) + '" class="receipt-img"></a><div class="small muted" style="margin-top:6px">' + esc(p.receiptName) + '</div></div>')
     : '<p class="muted small">' + esc(t('No receipt attached.')) + '</p>';
+  const durDays = Number(p.durationDays || (p.plan === 'Annually' ? 365 : p.plan === '6 Months' ? 180 : 30));
   const actionsHtml = p.status === 'Pending'
-    ? '<form id="admin-approve-pay-form" data-id="' + p.id + '" class="verify-action-box approve">' +
+    ? '<form id="admin-approve-pay-form" data-id="' + p.id + '" data-days="' + durDays + '" class="verify-action-box approve">' +
         '<h4>' + esc(t('Approve payment')) + '</h4>' +
         field(t('Verification note (optional)'), 'adminNote', '', 'text', 'maxlength="300" placeholder="Verified in bank statement"') +
         '<div class="form-error" role="alert"></div>' +
-        '<button type="submit" class="primary" style="width:100%">' + esc(t('Approve & activate 30 days')) + '</button>' +
+        '<button type="submit" class="primary" style="width:100%">' + esc(t('Approve & activate {days} days', { days: durDays })) + '</button>' +
       '</form>' +
       '<form id="admin-reject-pay-form" data-id="' + p.id + '" class="verify-action-box reject">' +
         '<h4>' + esc(t('Reject payment')) + '</h4>' +
@@ -1949,15 +2119,18 @@ function adminReviewPaymentModal(id) {
         '<div class="detail-grid" style="margin-bottom:14px">' +
           '<div><span class="small muted">' + esc(t('Company')) + '</span><strong>' + esc(p.companyName) + '</strong></div>' +
           '<div><span class="small muted">' + esc(t('Owner')) + '</span><strong>' + esc(p.submittedByName || p.ownerName || '—') + '</strong></div>' +
+          '<div><span class="small muted">' + esc(t('Plan')) + '</span><strong>' + esc(t(p.plan || 'Monthly')) + ' (' + durDays + 'd)</strong></div>' +
           '<div><span class="small muted">' + esc(t('Payment mode')) + '</span><strong>' + esc(p.paymentMode) + '</strong></div>' +
           '<div><span class="small muted">' + esc(t('UTR / Transaction ID')) + '</span><strong>' + esc(p.utrNumber) + '</strong></div>' +
           '<div><span class="small muted">' + esc(t('Payment date & time')) + '</span><strong>' + esc(formatDateTime24(p.paidAt)) + '</strong></div>' +
           '<div><span class="small muted">' + esc(t('Status')) + '</span><strong>' + subPayBadge(p.status) + '</strong></div>' +
         '</div>' +
         '<div class="fee-breakdown" style="margin-bottom:14px">' +
-          '<div class="calc-row"><span>' + esc(t('Monthly subscription fee')) + '</span><strong>' + money(p.subscriptionFee) + '</strong></div>' +
-          '<div class="calc-row"><span>' + esc(t('Maintenance charges')) + '</span><strong>' + money(p.maintenanceFee) + '</strong></div>' +
-          '<div class="calc-row total"><span>' + esc(t('Total payable (30 days)')) + '</span><strong>' + money(p.amount) + '</strong></div>' +
+          (Number(p.maintenanceFee || 0) > 0
+            ? '<div class="calc-row"><span>' + esc(t('Subscription fee')) + '</span><strong>' + money(p.subscriptionFee) + '</strong></div>' +
+              '<div class="calc-row"><span>' + esc(t('Maintenance charges')) + '</span><strong>' + money(p.maintenanceFee) + '</strong></div>'
+            : '<div class="calc-row"><span>' + esc(t(p.plan || 'Monthly')) + '</span><strong>' + money(p.amount) + '</strong></div>') +
+          '<div class="calc-row total"><span>' + esc(t('Total payable ({days} days)', { days: durDays })) + '</span><strong>' + money(p.amount) + '</strong></div>' +
         '</div>' +
         (p.notes ? '<p class="small muted" style="margin-bottom:12px"><b>' + esc(t('Trader note')) + ':</b> ' + esc(p.notes) + '</p>' : '') +
         actionsHtml +
@@ -1980,7 +2153,8 @@ function adminBillingPage() {
   const verifyRows = filtered.map(p =>
     '<tr>' +
       '<td class="rt-primary"><div class="cell-main">' + esc(p.companyName) + '</div><div class="cell-sub">' + esc(p.submittedByName || p.ownerName || '—') + ' · ' + esc(p.ownerEmail || '') + '</div></td>' +
-      '<td data-label="' + esc(t('Amount (₹)')) + '"><div class="cell-main">' + money(p.amount) + '</div><div class="cell-sub">' + money(p.subscriptionFee) + ' + ' + money(p.maintenanceFee) + '</div></td>' +
+      '<td data-label="' + esc(t('Plan')) + '"><div class="cell-main">' + esc(t(p.plan || 'Monthly')) + '</div><div class="cell-sub">' + esc(t('{days} days', { days: p.durationDays || 30 })) + '</div></td>' +
+      '<td data-label="' + esc(t('Amount (₹)')) + '"><div class="cell-main">' + money(p.amount) + '</div>' + (Number(p.maintenanceFee || 0) > 0 ? '<div class="cell-sub">' + money(p.subscriptionFee) + ' + ' + money(p.maintenanceFee) + '</div>' : '') + '</td>' +
       '<td data-label="' + esc(t('Mode & UTR')) + '"><div>' + esc(p.paymentMode) + '</div><div class="cell-sub">' + esc(p.utrNumber) + '</div></td>' +
       '<td data-label="' + esc(t('Payment date & time')) + '">' + esc(formatDateTime24(p.paidAt)) + '</td>' +
       '<td data-label="' + esc(t('Status')) + '">' + subPayBadge(p.status) + (p.adminNote ? '<div class="cell-sub">' + esc(p.adminNote) + '</div>' : '') + '</td>' +
@@ -1990,7 +2164,7 @@ function adminBillingPage() {
         (p.status === 'Approved' ? ' · <a class="link-btn" href="/api/subscription/payments/' + p.id + '/invoice?download=1" target="_blank" rel="noopener">' + esc(t('Invoice')) + '</a>' : '') +
       '</td>' +
     '</tr>'
-  ).join('') || '<tr><td colspan="7" class="muted">' + esc(t('No manual payments found.')) + '</td></tr>';
+  ).join('') || '<tr><td colspan="8" class="muted">' + esc(t('No manual payments found.')) + '</td></tr>';
   const auditRows = (a.subscriptionAudit || []).map(x =>
     '<tr>' +
       '<td class="small muted">' + esc(timeText(x.at)) + '</td>' +
@@ -2001,18 +2175,18 @@ function adminBillingPage() {
       '<td class="small muted" data-label="' + esc(t('Notes')) + '">' + esc(x.details?.adminNote || x.details?.receiptName || '—') + '</td>' +
     '</tr>'
   ).join('') || '<tr><td colspan="6" class="muted">' + esc(t('No audit records yet.')) + '</td></tr>';
-  return head(t('Payment verification & billing'), t('Verify manual bank transfers, activate 30-day subscriptions, and manage bank details.'),
+  return head(t('Payment verification & billing'), t('Verify manual bank transfers, activate plan subscriptions, and manage bank details.'),
     '<div class="head-actions">' + btn(t('Edit bank details'), 'admin-bank-details', 'edit', 'secondary') + btn(t('Set plan pricing'), 'plan', 'settings', 'ghost') + '</div>') +
     '<div class="stats">' +
       stat(t('Pending verifications'), count(pendingCount), t('Awaiting bank check'), 'clock', 'gold') +
-      stat(t('Approved payments'), count(approvedCount), t('30-day access activated'), 'shield', 'green') +
+      stat(t('Approved payments'), count(approvedCount), t('Subscriptions activated'), 'shield', 'green') +
       stat(t('Rejected payments'), count(rejectedCount), t('Declined / mismatched'), 'close', 'rose') +
-      stat(t('Monthly total fee'), money(pr.totalAmount), money(pr.subscriptionFee) + ' + ' + money(pr.maintenanceFee), 'coins', 'blue') +
+      stat(t('Subscription plans'), '₹799 / ₹5,499', t('Annually: ₹9,999 · 14d trial'), 'coins', 'blue') +
     '</div>' +
     bankDetailsCardHtml(a.bankDetails, true) +
     '<section class="panel" style="margin:16px 0"><div class="panel-head"><h2>' + esc(t('Manual payment verification queue')) + '</h2><div class="segments">' + filterTabs + '</div></div>' +
       '<div class="table-wrap"><table class="responsive-table"><thead><tr>' +
-        '<th>' + esc(t('Company')) + ' / ' + esc(t('Owner')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Mode & UTR')) + '</th>' +
+        '<th>' + esc(t('Company')) + ' / ' + esc(t('Owner')) + '</th><th>' + esc(t('Plan')) + '</th><th>' + esc(t('Amount (₹)')) + '</th><th>' + esc(t('Mode & UTR')) + '</th>' +
         '<th>' + esc(t('Payment date & time')) + '</th><th>' + esc(t('Status')) + '</th><th>' + esc(t('Validity & Invoice')) + '</th><th>' + esc(t('Actions')) + '</th>' +
       '</tr></thead><tbody>' + verifyRows + '</tbody></table></div></section>' +
     '<section class="panel" style="margin-bottom:16px"><div class="panel-head"><h2>' + esc(t('Verification audit logs')) + '</h2></div>' +
@@ -2160,18 +2334,24 @@ function resultsOnly() {
   if (adminTraders) adminTraders.innerHTML = adminTradersTable(filteredAdminCompanies());
   if (sales) {
     const q = S.query.toLowerCase();
-    const rows = S.sales.filter(s => !q || [s.buyer, s.location, s.vehicle, s.variety, s.notes].join(' ').toLowerCase().includes(q))
+    const rows = S.sales.filter(s => saleMatchQuery(s, q))
       .sort((a, b) => Date.parse(b.saleAt) - Date.parse(a.saleAt));
     sales.innerHTML = rows.length ? '<div class="cards">' + rows.map(saleCard).join('') + '</div>' :
-      '<div class="panel">' + empty(t('No matching dispatches'), t('Try another search.')) + '</div>';
+      '<div class="panel">' + empty(t('No matching buyers'), t('Try another search.')) + '</div>';
   }
 }
 function teamForm() {
-  modal(t('Add employee'), '<form id="team-form"><div class="form-grid">' +
-    field(t('Employee name'), 'name', '', 'text', 'required maxlength="160"') + field(t('Email address'), 'email', '', 'email', 'required') +
+  modal(t('Add team member'), '<form id="team-form"><div class="form-grid">' +
+    field(t('Member name'), 'name', '', 'text', 'required maxlength="160"') +
+    field(t('Email address'), 'email', '', 'email', 'required') +
+    '<div class="field"><label for="f-role">' + esc(t('Role')) + '<span class="req">*</span></label>' +
+      '<select id="f-role" name="role" required>' +
+        '<option value="employee">' + esc(t('Employee')) + '</option>' +
+        '<option value="co_owner">' + esc(t('Co-owner')) + '</option>' +
+      '</select></div>' +
     field(t('Initial password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') +
-    field(t('Employee PIN (4–6 digits)'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') +
-    '</div><p class="small muted" style="margin-top:10px">' + esc(t('Share the login securely with the employee.')) + '</p>' + formEnd(t('Create employee')));
+    field(t('Member PIN (4–6 digits)'), 'pin', '', 'password', 'required inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password" class="pin-input" placeholder="••••"') +
+    '</div><p class="small muted" style="margin-top:10px">' + esc(t('Co-owners can manage settings, team members, and subscriptions alongside the owner.')) + '</p>' + formEnd(t('Create member')));
 }
 function resetTeamPin(id) {
   const u = S.team.find(x => x.id === id);
@@ -2233,6 +2413,20 @@ document.addEventListener('click', async e => {
     if (card && !instStatusBtn.disabled) {
       card.querySelector('.inst-status').value = instStatusBtn.getAttribute('data-inst-status');
       updateCalc();
+    }
+    return;
+  }
+  const dispStatusBtn = e.target.closest('[data-disp-status]');
+  if (dispStatusBtn) {
+    const card = dispStatusBtn.closest('[data-disp-card]');
+    if (card) {
+      const nextSt = dispStatusBtn.getAttribute('data-disp-status');
+      const hidden = card.querySelector('.disp-status');
+      if (hidden) hidden.value = nextSt;
+      card.querySelectorAll('[data-disp-status]').forEach(b => {
+        const st = b.getAttribute('data-disp-status');
+        b.className = st === nextSt ? ('selected ' + (st === 'PAID' ? 'paid' : 'due')) : '';
+      });
     }
     return;
   }
@@ -2333,6 +2527,41 @@ document.addEventListener('click', async e => {
       case 'view-farmer': S.page = 'Purchases'; resetFilters(); S.query = el.dataset.value; render(); break;
       case 'new-sale': saleForm(); break;
       case 'edit-sale': { const s = S.sales.find(x => x.id === id); if (s) saleForm(s); break; }
+      case 'create-dispatch': {
+        const sec = document.querySelector('#dispatch-details-section');
+        const list = document.querySelector('#dispatch-cards-list');
+        if (sec && list) {
+          sec.style.display = 'block';
+          const nextIdx = list.querySelectorAll('[data-disp-card]').length + 1;
+          const wrap = document.createElement('div');
+          wrap.innerHTML = dispatchCardHtml(nextIdx, {});
+          list.appendChild(wrap.firstElementChild);
+          updateSaleCalc();
+        }
+        break;
+      }
+      case 'remove-dispatch': {
+        const card = el.closest('[data-disp-card]');
+        const list = document.querySelector('#dispatch-cards-list');
+        const sec = document.querySelector('#dispatch-details-section');
+        if (card) card.remove();
+        if (list && sec && !list.querySelectorAll('[data-disp-card]').length) sec.style.display = 'none';
+        updateSaleCalc();
+        break;
+      }
+      case 'add-dispatch': { const s = S.sales.find(x => x.id === id); if (s) dispatchForm(s, null); break; }
+      case 'edit-dispatch': {
+        const s = S.sales.find(x => x.id === id);
+        const disp = s?.dispatches?.find(x => x.id === Number(el.dataset.dispId));
+        if (s && disp) dispatchForm(s, disp);
+        break;
+      }
+      case 'delete-dispatch': {
+        const dispId = Number(el.dataset.dispId);
+        await api('sales/' + id + '/dispatches/' + dispId, 'DELETE', {});
+        await refresh(); render(); toast(t('Dispatch deleted.'));
+        break;
+      }
       case 'sale-payment': { const s = S.sales.find(x => x.id === id); if (s) salePaymentForm(s); break; }
       case 'export-purchases':
         exportCsv('paddy-purchases.csv', ['ID', 'Farmer ID', 'Date', 'Farmer', 'Location', 'Mobile number', 'Variety', 'Bags', 'Bag kg', 'Extra kg', 'Total kg', 'Price/qtl', 'Gross Purchase Value (GPV)', 'MF', 'CC', 'Net payable', 'Paid', 'Due', 'Status', 'Employee', 'Notes'],
@@ -2361,8 +2590,15 @@ document.addEventListener('click', async e => {
       case 'reset-team-pin': resetTeamPin(id); break;
       case 'toggle-team': {
         const u = S.team.find(x => x.id === id);
-        await api('team/' + id, 'PATCH', { active: !u.active }); await refresh(); render(); toast(t('Employee access updated.')); break;
+        await api('team/' + id, 'PATCH', { active: !u.active }); await refresh(); render(); toast(t('Member access updated.')); break;
       }
+      case 'toggle-team-role': {
+        const nextRole = el.dataset.role;
+        await api('team/' + id, 'PATCH', { role: nextRole }); await refresh(); render(); toast(t('Member role updated.')); break;
+      }
+      case 'select-sub-plan':
+        S.selectedSubPlan = el.dataset.value || '';
+        render(); break;
       case 'request-plan':
         await api('subscription/request', 'POST', { plan: el.dataset.value }); await refresh(); render(); toast(t('Plan request sent.')); break;
       case 'copy-text': {
@@ -2467,7 +2703,45 @@ document.addEventListener('input', e => {
   }
   if (e.target.closest('#purchase-form')) updateCalc();
   if (e.target.closest('#add-inst-form') || e.target.closest('#edit-inst-form') || e.target.closest('#pay-inst-form')) syncSingleInstallmentForm(e.target.closest('form'));
-  if (e.target.closest('#sale-form')) updateSaleCalc();
+  if (e.target.closest('#sale-form')) {
+    const card = e.target.closest('[data-disp-card]');
+    if (card) {
+      const f = e.target.closest('#sale-form');
+      const bw = +f.elements.bagWeight?.value || +S.company.settings.bagWeight || 65;
+      const pr = +f.elements.price?.value || 0;
+      if (e.target.classList.contains('disp-weight')) e.target.dataset.manual = e.target.value ? '1' : '';
+      if (e.target.classList.contains('disp-value')) e.target.dataset.manual = e.target.value ? '1' : '';
+      if (e.target.classList.contains('disp-bags')) {
+        const wInp = card.querySelector('.disp-weight');
+        if (wInp && !wInp.dataset.manual) wInp.value = Math.round((+e.target.value || 0) * bw * 1000) / 1000 || '';
+      }
+      const wVal = +(card.querySelector('.disp-weight')?.value || 0);
+      const vInp = card.querySelector('.disp-value');
+      if (vInp && !vInp.dataset.manual && pr > 0 && wVal > 0 && (e.target.classList.contains('disp-bags') || e.target.classList.contains('disp-weight'))) {
+        vInp.value = (Math.round(wVal / 100 * pr * 100) / 100).toFixed(2);
+      }
+    }
+    updateSaleCalc();
+  }
+  if (e.target.closest('#dispatch-form')) {
+    const f = e.target.closest('#dispatch-form');
+    const card = f.querySelector('[data-disp-card]');
+    if (card) {
+      const bw = +f.dataset.bagWeight || +S.company.settings.bagWeight || 65;
+      const pr = +f.dataset.price || 0;
+      if (e.target.classList.contains('disp-weight')) e.target.dataset.manual = e.target.value ? '1' : '';
+      if (e.target.classList.contains('disp-value')) e.target.dataset.manual = e.target.value ? '1' : '';
+      if (e.target.classList.contains('disp-bags')) {
+        const wInp = card.querySelector('.disp-weight');
+        if (wInp && !wInp.dataset.manual) wInp.value = Math.round((+e.target.value || 0) * bw * 1000) / 1000 || '';
+      }
+      const wVal = +(card.querySelector('.disp-weight')?.value || 0);
+      const vInp = card.querySelector('.disp-value');
+      if (vInp && !vInp.dataset.manual && pr > 0 && wVal > 0 && (e.target.classList.contains('disp-bags') || e.target.classList.contains('disp-weight'))) {
+        vInp.value = (Math.round(wVal / 100 * pr * 100) / 100).toFixed(2);
+      }
+    }
+  }
   if (e.target.id === 'search') { S.query = e.target.value; resultsOnly(); }
 });
 document.addEventListener('keydown', e => {
@@ -2479,6 +2753,7 @@ document.addEventListener('keydown', e => {
 document.addEventListener('change', e => {
   const id = e.target.id;
   if (id === 'lang-select') { S.lang = setLang(e.target.value); render(); return; }
+  if (id === 'f-sub-plan') { S.selectedSubPlan = e.target.value || ''; render(); return; }
   if (id === 'sub-receipt-file') {
     const file = e.target.files?.[0];
     const prev = document.querySelector('#sub-receipt-preview');
@@ -2722,9 +2997,18 @@ document.addEventListener('submit', async e => {
         if (original) v.revision = original.revision;
         v.saleAt = original && localInput(original.saleAt) === v.saleAt ? original.saleAt : iso(v.saleAt);
         if (v.paidAt) v.paidAt = iso(v.paidAt);
+        const dispCards = [...f.querySelectorAll('[data-disp-card]')];
+        if (dispCards.length) v.dispatches = dispCards.map(readDispatchCard);
         if (!id) { f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key; }
         await api('sales' + (id ? '/' + id : ''), id ? 'PATCH' : 'POST', v);
-        dialog.close(); await refresh(); render(); toast(t(id ? 'Dispatch updated.' : 'Dispatch saved.')); break;
+        dialog.close(); await refresh(); render(); toast(t(id ? 'Buyer updated.' : 'Buyer saved.')); break;
+      }
+      case 'dispatch-form': {
+        const saleId = f.dataset.saleId, dispId = f.dataset.dispId;
+        const card = f.querySelector('[data-disp-card]');
+        const payload = readDispatchCard(card);
+        await api('sales/' + saleId + '/dispatches' + (dispId ? '/' + dispId : ''), dispId ? 'PATCH' : 'POST', payload);
+        dialog.close(); await refresh(); render(); toast(t(dispId ? 'Dispatch updated.' : 'Dispatch saved.')); break;
       }
       case 'sale-payment-form':
         v.paidAt = iso(v.paidAt); f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;
@@ -2754,6 +3038,8 @@ document.addEventListener('submit', async e => {
       case 'plan-form':
         await api('admin/plans', 'POST', v); dialog.close(); await refresh(); render(); toast(t('Plan saved.')); break;
       case 'manual-sub-pay-form': {
+        const plan = String(v.plan || S.selectedSubPlan || '').trim();
+        if (!plan) throw Error(t('Select a subscription plan (Monthly, 6 Months, or Annually).'));
         const fileInp = f.querySelector('#sub-receipt-file');
         const file = fileInp?.files?.[0];
         if (!file) throw Error(t('Upload your payment screenshot or receipt.'));
@@ -2761,6 +3047,7 @@ document.addEventListener('submit', async e => {
         const dataUrl = await readFileAsBase64(file);
         f.dataset.key ||= (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2));
         await api('subscription/payments', 'POST', {
+          plan,
           paymentMode: v.paymentMode,
           utrNumber: v.utrNumber,
           paidAt: iso(v.paidAt),
@@ -2770,14 +3057,16 @@ document.addEventListener('submit', async e => {
           receiptBase64: dataUrl,
           requestKey: f.dataset.key
         });
-        f.reset(); delete f.dataset.key;
+        f.reset(); delete f.dataset.key; S.selectedSubPlan = '';
         await refresh(); render(); toast(t('Payment proof submitted for admin verification.')); break;
       }
       case 'admin-bank-form':
         await api('admin/bank-details', 'PUT', v); dialog.close(); await refresh(); render(); toast(t('Bank details saved.')); break;
-      case 'admin-approve-pay-form':
+      case 'admin-approve-pay-form': {
+        const days = Number(f.dataset.days || 30);
         await api('admin/subscription-payments/' + f.dataset.id + '/approve', 'PATCH', { adminNote: v.adminNote || '' });
-        dialog.close(); await refresh(); render(); toast(t('Payment approved. Subscription extended by 30 days.')); break;
+        dialog.close(); await refresh(); render(); toast(t('Payment approved. Subscription extended by {days} days.', { days })); break;
+      }
       case 'admin-reject-pay-form':
         await api('admin/subscription-payments/' + f.dataset.id + '/reject', 'PATCH', { adminNote: v.adminNote || '' });
         dialog.close(); await refresh(); render(); toast(t('Payment rejected.')); break;

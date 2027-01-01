@@ -575,31 +575,39 @@ function passwordResetEmail(userName, code, companyName, viewUrl, senderEmail) {
 }
 
 function manualPaymentSubmittedEmail(companyName, ownerName, pay, viewUrl, senderEmail) {
+  const planName = pay.plan || 'Monthly';
+  const days = Number(pay.durationDays || 30);
+  const maintFee = Number(pay.maintenanceFee ?? 0);
   const rows = [
     { labelEn: 'Company', labelTe: 'కంపెనీ', labelHi: 'कंपनी', value: companyName },
-    { labelEn: 'Subscription Fee', labelTe: 'నెలవారీ సబ్‌స్క్రిప్షన్ ఫీజు', labelHi: 'मासिक सदस्यता शुल्क', value: inr(pay.subscriptionFee) },
-    { labelEn: 'Maintenance Charges', labelTe: 'నిర్వహణ ఛార్జీలు', labelHi: 'रखरखाव शुल्क', value: inr(pay.maintenanceFee) },
+    { labelEn: 'Plan', labelTe: 'ప్లాన్', labelHi: 'प्लान', value: planName + ' (' + days + ' days)' }
+  ];
+  if (maintFee > 0) {
+    rows.push({ labelEn: 'Subscription Fee', labelTe: 'సబ్‌స్క్రిప్షన్ ఫీజు', labelHi: 'सदस्यता शुल्क', value: inr(pay.subscriptionFee) });
+    rows.push({ labelEn: 'Maintenance Charges', labelTe: 'నిర్వహణ ఛార్జీలు', labelHi: 'रखरखाव शुल्क', value: inr(maintFee) });
+  }
+  rows.push(
     { labelEn: 'Total Payable', labelTe: 'మొత్తం చెల్లింపు', labelHi: 'कुल देय राशि', value: inr(pay.amount) },
     { labelEn: 'Payment Mode', labelTe: 'చెల్లింపు విధానం', labelHi: 'भुगतान माध्यम', value: pay.paymentMode },
     { labelEn: 'UTR / Transaction ID', labelTe: 'UTR / లావాదేవీ ID', labelHi: 'UTR / लेनदेन आईडी', value: pay.utrNumber },
     { labelEn: 'Status', labelTe: 'స్థితి', labelHi: 'स्थिति', value: 'Pending Admin Verification' }
-  ];
+  );
   return buildTrilingualEmail({
     companyName, viewUrl, senderEmail,
     en: {
       subject: 'Subscription Payment Submitted - ' + companyName,
       title: 'Manual payment submitted for verification',
-      message: 'Hello ' + ownerName + ', we received your manual subscription payment proof (' + inr(pay.amount) + ' via ' + pay.paymentMode + ', UTR: ' + pay.utrNumber + '). Your subscription will be activated/renewed for 30 days once the admin verifies the bank transfer.'
+      message: 'Hello ' + ownerName + ', we received your manual payment proof for the ' + planName + ' plan (' + inr(pay.amount) + ' via ' + pay.paymentMode + ', UTR: ' + pay.utrNumber + '). Your subscription will be activated/renewed for ' + days + ' days once the admin verifies the bank transfer.'
     },
     te: {
       subject: 'సబ్‌స్క్రిప్షన్ చెల్లింపు సమర్పించబడింది - ' + companyName,
       title: 'ధృవీకరణ కోసం మాన్యువల్ చెల్లింపు అందింది',
-      message: 'నమస్కారం ' + ownerName + ' గారు, మీ ' + inr(pay.amount) + ' (' + pay.paymentMode + ', UTR: ' + pay.utrNumber + ') చెల్లింపు రుజువు అందింది. అడ్మిన్ బ్యాంక్ లావాదేవీని నిర్ధారించిన తర్వాత 30 రోజుల పాటు మీ సబ్‌స్క్రిప్షన్ యాక్టివేట్ అవుతుంది.'
+      message: 'నమస్కారం ' + ownerName + ' గారు, ' + planName + ' ప్లాన్ కోసం మీ ' + inr(pay.amount) + ' (' + pay.paymentMode + ', UTR: ' + pay.utrNumber + ') చెల్లింపు రుజువు అందింది. అడ్మిన్ బ్యాంక్ లావాదేవీని నిర్ధారించిన తర్వాత ' + days + ' రోజుల పాటు మీ సబ్‌స్క్రిప్షన్ యాక్టివేట్ అవుతుంది.'
     },
     hi: {
       subject: 'सदस्यता भुगतान जमा किया गया - ' + companyName,
       title: 'सत्यापन हेतु मैन्युअल भुगतान प्राप्त हुआ',
-      message: 'नमस्ते ' + ownerName + ' जी, आपका ' + inr(pay.amount) + ' (' + pay.paymentMode + ', UTR: ' + pay.utrNumber + ') का भुगतान विवरण प्राप्त हुआ है। एडमिन द्वारा बैंक लेनदेन की पुष्टि के बाद आपकी सदस्यता 30 दिनों के लिए सक्रिय/नवीनीकृत हो जाएगी।'
+      message: 'नमस्ते ' + ownerName + ' जी, ' + planName + ' प्लान के लिए आपका ' + inr(pay.amount) + ' (' + pay.paymentMode + ', UTR: ' + pay.utrNumber + ') का भुगतान विवरण प्राप्त हुआ है। एडमिन द्वारा बैंक लेनदेन की पुष्टि के बाद आपकी सदस्यता ' + days + ' दिनों के लिए सक्रिय/नवीनीकृत हो जाएगी।'
     },
     rows
   });

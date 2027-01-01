@@ -122,6 +122,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('team/'+suresh.id,'PATCH',{pin:'1357'},a.cookie)).status,200);
     assert.equal((await call('purchases/'+opCreated.data.id,'PATCH',{...baseOp,price:2150,actedBy:suresh.id,actorPin:'2468'},a.cookie)).status,401);
     assert.equal((await call('purchases/'+opCreated.data.id,'PATCH',{...baseOp,price:2150,actedBy:suresh.id,actorPin:'1357'},a.cookie)).status,200);
+    // Sales & Stock: Add Buyer + Dispatches (PAID & DUE, required Driver Mobile 1, optional Mobile 2, Payment Received By)
     const sale = await call('sales','POST',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
       variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2350,transport:500,requestKey:'sale-one',
       initialReceived:15000,method:'Bank Transfer'},employee.cookie);
@@ -134,6 +135,73 @@ test('Company purchase, payments, edits and isolation', async () => {
     const salesRows = (await call('data','GET',null,a.cookie)).data.sales;
     assert.equal(salesRows.length,1);
     assert.equal(salesRows[0].net,3005000); assert.equal(salesRows[0].received,2000000); assert.equal(salesRows[0].due,1005000);
+    // Reject dispatch missing required Driver Mobile 1
+    assert.equal((await call('sales/'+sale.data.id+'/dispatches','POST',{
+      vehicleNumber:'AP 37 ZZ 9999',dropLocation:'Rajahmundry',driverMobile1:'',bags:10,weightKg:650,travelExpenses:400,dispatchValue:10050,paymentMethod:'UPI',paymentStatus:'DUE'
+    },employee.cookie)).status,400);
+    // Add DUE dispatch with optional Mobile 2
+    const disp1 = await call('sales/'+sale.data.id+'/dispatches','POST',{
+      vehicleNumber:'AP 37 ZZ 1111',dropLocation:'Rajahmundry Mill',driverMobile1:'9876543210',driverMobile2:'9123456780',
+      bags:10,weightKg:650,travelExpenses:450,dispatchValue:5000,dispatchedAt:new Date().toISOString(),
+      notes:'Morning load',paymentMethod:'UPI',paymentStatus:'DUE',paymentReceivedBy:''
+    },employee.cookie);
+    assert.equal(disp1.status,201);
+    // Tenant isolation on dispatches
+    assert.equal((await call('sales/'+sale.data.id+'/dispatches','POST',{
+      vehicleNumber:'AP 01 XX 0001',dropLocation:'Nowhere',driverMobile1:'9876543210',bags:5,weightKg:325,travelExpenses:100,dispatchValue:1000,paymentMethod:'Cash',paymentStatus:'DUE'
+    },b.cookie)).status,404);
+    // Mark DUE dispatch as PAID -> creates linked payment & updates received/due
+    assert.equal((await call('sales/'+sale.data.id+'/dispatches/'+disp1.data.id,'PATCH',{
+      vehicleNumber:'AP 37 ZZ 1111',dropLocation:'Rajahmundry Mill',driverMobile1:'9876543210',driverMobile2:'9123456780',
+      bags:10,weightKg:650,travelExpenses:450,dispatchValue:5000,dispatchedAt:new Date().toISOString(),
+      notes:'Paid on delivery',paymentMethod:'Cash',paymentStatus:'PAID',paymentReceivedBy:'Ravi Manager'
+    },employee.cookie)).status,200);
+    const afterDispPaid = (await call('data','GET',null,a.cookie)).data.sales.find(x=>x.id===sale.data.id);
+    assert.equal(afterDispPaid.dispatches.length,1);
+    assert.equal(afterDispPaid.dispatches[0].paymentStatus,'PAID');
+    assert.equal(afterDispPaid.dispatches[0].paymentReceivedBy,'Ravi Manager');
+    assert.equal(afterDispPaid.dispatches[0].driverMobile2,'9123456780');
+    assert.equal(afterDispPaid.received,2500000);
+    assert.equal(afterDispPaid.due,505000);
+    // Refuse deleting PAID dispatch
+    assert.equal((await call('sales/'+sale.data.id+'/dispatches/'+disp1.data.id,'DELETE',{},employee.cookie)).status,400);
+    // Create Buyer with an inline PAID dispatch + DUE dispatch
+    const buyerWithDisp = await call('sales','POST',{
+      buyer:'Lakshmi Rice Mill',location:'Kakinada',phone:'9988776655',variety:'Common',price:2400,bags:10,bagWeight:65,extraKg:0,transport:200,notes:'Contract lot',
+      dispatches:[
+        {vehicleNumber:'AP 05 AB 2222',dropLocation:'Kakinada Port',driverMobile1:'9000111222',bags:5,weightKg:325,travelExpenses:300,dispatchValue:5000,paymentMethod:'UPI',paymentStatus:'PAID',paymentReceivedBy:'Suresh'},
+        {vehicleNumber:'AP 05 AB 3333',dropLocation:'Samalkot',driverMobile1:'9000333444',bags:5,weightKg:325,travelExpenses:250,dispatchValue:10400,paymentMethod:'Bank Transfer',paymentStatus:'DUE',paymentReceivedBy:''}
+      ]
+    },employee.cookie);
+    assert.equal(buyerWithDisp.status,201);
+    const bwdRow = (await call('data','GET',null,a.cookie)).data.sales.find(x=>x.id===buyerWithDisp.data.id);
+    assert.equal(bwdRow.dispatches.length,2);
+    assert.equal(bwdRow.dispatchedBags,10);
+    assert.equal(bwdRow.dispatchedKg,650);
+    assert.equal(bwdRow.totalTravelExpenses,55000);
+    assert.equal(bwdRow.received,500000);
+    // Delete DUE dispatch succeeds
+    const dueDisp = bwdRow.dispatches.find(d=>d.paymentStatus==='DUE');
+    assert.equal((await call('sales/'+buyerWithDisp.data.id+'/dispatches/'+dueDisp.id,'DELETE',{},employee.cookie)).status,200);
+    assert.equal((await call('data','GET',null,a.cookie)).data.sales.find(x=>x.id===buyerWithDisp.data.id).dispatches.length,1);
+    // Team Member Co-owner role: create with PIN, verify owner-gated access, role toggle, self-disable guard
+    assert.equal((await call('team','POST',{name:'BadRole',email:'badrole@example.com',password:'password123',role:'superadmin'},a.cookie)).status,400);
+    assert.equal((await call('team','POST',{name:'Partner Co',email:'coowner@example.com',password:'password123',role:'co_owner',pin:'6543'},a.cookie)).status,201);
+    const coTeamRow = (await call('data','GET',null,a.cookie)).data.team.find(t=>t.email==='coowner@example.com');
+    assert.equal(coTeamRow.role,'co_owner'); assert.equal(coTeamRow.hasPin,true);
+    const coLogin = await call('login','POST',{email:'coowner@example.com',password:'password123'});
+    assert.equal(coLogin.status,200); assert.equal(coLogin.data.user.role,'co_owner');
+    const coVerifyPin = await call('team/verify-pin','POST',{actedBy:coTeamRow.id,actorPin:'6543'},coLogin.cookie);
+    assert.equal(coVerifyPin.status,200); assert.equal(coVerifyPin.data.actor.role,'co_owner');
+    // Co-owner can manage settings & team; cannot disable self or change own role
+    assert.equal((await call('settings','PUT',{name:'Farm A',bagWeight:65,marketFee:25,cashPercent:1,varieties:['Common','Grade A']},coLogin.cookie)).status,200);
+    assert.equal((await call('team/'+coTeamRow.id,'PATCH',{active:false},coLogin.cookie)).status,400);
+    assert.equal((await call('team/'+coTeamRow.id,'PATCH',{role:'employee'},coLogin.cookie)).status,400);
+    // Owner can switch Co-owner role to employee and back
+    assert.equal((await call('team/'+coTeamRow.id,'PATCH',{role:'employee'},a.cookie)).status,200);
+    assert.equal((await call('settings','PUT',{name:'Farm A',bagWeight:65,marketFee:25,cashPercent:1,varieties:['Common','Grade A']},coLogin.cookie)).status,403);
+    assert.equal((await call('team/'+coTeamRow.id,'PATCH',{role:'co_owner'},a.cookie)).status,200);
+    assert.equal((await call('settings','PUT',{name:'Farm A',bagWeight:65,marketFee:25,cashPercent:1,varieties:['Common','Grade A']},coLogin.cookie)).status,200);
     assert.equal((await call('data','GET',null,b.cookie)).data.purchases.length,0);
     assert.equal((await call('purchases/'+id+'/audit','GET',null,b.cookie)).status,404);
     assert.equal((await call('purchases/'+id,'PATCH',{...entry,price:2250},b.cookie)).status,404);
@@ -286,7 +354,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal(enrichedA.purchaseCount, 4);
     const compDetail = (await call('admin/companies/'+compA.id,'GET',null,adminLogin.cookie)).data;
     assert.equal(compDetail.recentPurchases.length, 4);
-    assert.equal(compDetail.team.length, 3);
+    assert.equal(compDetail.team.length, 4);
     assert.equal((await call('admin/companies/'+compA.id+'/reset-owner-password','POST',{password:'ownerreset123'},adminLogin.cookie)).status, 200);
     const a3 = await call('login','POST',{email:'a@example.com',password:'ownerreset123'},null,'10.0.0.3');
     assert.equal(a3.status, 200);
@@ -501,13 +569,17 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal(sum3.data.cached, false);
     assert.equal(sum3.data.purchaseCount, countBefore + 1);
 
-    // Manual Subscription Payment System (₹1,500 + ₹500 = ₹2,000, 30 days on admin approval)
+    // Manual Subscription Payment System (14-day trial + Monthly ₹799, 6 Months ₹5,499, Annually ₹9,999)
     const initDataA = (await call('data', 'GET', null, a3.cookie)).data;
-    assert.equal(initDataA.subscriptionPricing.subscriptionFee, 150000);
-    assert.equal(initDataA.subscriptionPricing.maintenanceFee, 50000);
-    assert.equal(initDataA.subscriptionPricing.totalAmount, 200000);
-    assert.equal(initDataA.subscriptionPricing.durationDays, 30);
+    assert.equal(initDataA.subscriptionPricing.trialDays, 14);
+    const spMap = Object.fromEntries(initDataA.subscriptionPricing.plans.map(x => [x.name, x]));
+    assert.equal(spMap['Monthly'].price, 79900); assert.equal(spMap['Monthly'].durationDays, 30);
+    assert.equal(spMap['6 Months'].price, 549900); assert.equal(spMap['6 Months'].durationDays, 180);
+    assert.equal(spMap['Annually'].price, 999900); assert.equal(spMap['Annually'].durationDays, 365);
     assert.ok(initDataA.bankDetails && initDataA.bankDetails.accountHolder);
+    // Check 14-day free trial on signup for Farm B
+    const bExpDays = Math.round((Date.parse((await call('data', 'GET', null, b.cookie)).data.company.expires) - Date.now()) / 86400000);
+    assert.ok(bExpDays >= 13 && bExpDays <= 14, 'Signup must give a 14-day free trial, got ' + bExpDays);
     // Non-admin cannot edit bank details
     assert.equal((await call('admin/bank-details', 'PUT', {
       accountHolder: 'Fake', accountNumber: '123', ifsc: 'FAKE0001', bankName: 'X', branch: 'Y', upiId: 'x@upi'
@@ -523,18 +595,22 @@ test('Company purchase, payments, edits and isolation', async () => {
     // Tiny valid 1x1 PNG receipt & forged payload
     const validPngB64 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
     const forgedB64 = 'data:image/png;base64,' + Buffer.from('NOT_A_REAL_PNG').toString('base64');
-    const payBase = { paymentMode: 'UPI', utrNumber: 'UTR436123456', paidAt: new Date().toISOString(), notes: 'Monthly renewal', receiptName: 'receipt.png', receiptMime: 'image/png', receiptBase64: validPngB64, requestKey: 'sub-pay-req-1' };
-    // Reject employee, invalid mode, invalid UTR, and forged receipt bytes
+    const payBase = { plan: 'Monthly', paymentMode: 'UPI', utrNumber: 'UTR436123456', paidAt: new Date().toISOString(), notes: 'Monthly renewal', receiptName: 'receipt.png', receiptMime: 'image/png', receiptBase64: validPngB64, requestKey: 'sub-pay-req-1' };
+    // Reject employee, missing/invalid plan, invalid mode, invalid UTR, and forged receipt bytes
     assert.equal((await call('subscription/payments', 'POST', payBase, employee.cookie)).status, 403);
+    assert.equal((await call('subscription/payments', 'POST', { ...payBase, plan: '' }, a3.cookie)).status, 400);
+    assert.equal((await call('subscription/payments', 'POST', { ...payBase, plan: 'Quarterly' }, a3.cookie)).status, 400);
     assert.equal((await call('subscription/payments', 'POST', { ...payBase, paymentMode: 'Crypto' }, a3.cookie)).status, 400);
     assert.equal((await call('subscription/payments', 'POST', { ...payBase, utrNumber: '12' }, a3.cookie)).status, 400);
     assert.equal((await call('subscription/payments', 'POST', { ...payBase, receiptBase64: forgedB64 }, a3.cookie)).status, 400);
     const expiryBefore = (await call('data', 'GET', null, a3.cookie)).data.company.expires;
-    // Valid submission creates Pending payment & does NOT extend expiry yet
+    // Valid Monthly submission creates Pending payment (₹799) & does NOT extend expiry yet
     const sub1 = await call('subscription/payments', 'POST', payBase, a3.cookie);
     assert.equal(sub1.status, 201);
     assert.equal(sub1.data.status, 'Pending');
-    assert.equal(sub1.data.amount, 200000);
+    assert.equal(sub1.data.plan, 'Monthly');
+    assert.equal(sub1.data.amount, 79900);
+    assert.equal(sub1.data.durationDays, 30);
     const sub1Id = sub1.data.id;
     // Idempotent requestKey deduplication
     const sub1DupKey = await call('subscription/payments', 'POST', payBase, a3.cookie);
@@ -556,12 +632,14 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.equal((await call('admin/subscription-payments/' + sub1Id + '/reject', 'PATCH', { adminNote: '' }, adminLogin.cookie)).status, 400);
     assert.equal((await call('admin/subscription-payments/' + sub1Id + '/reject', 'PATCH', { adminNote: 'UTR not found in bank statement' }, adminLogin.cookie)).status, 200);
     assert.equal((await call('data', 'GET', null, a3.cookie)).data.company.expires, expiryBefore);
-    // Resubmit with new UTR, admin approves -> activates/renews for 30 days & generates invoice
+    // Resubmit Monthly with new UTR, admin approves -> activates/renews for 30 days & generates ₹799 invoice
     const sub2 = await call('subscription/payments', 'POST', { ...payBase, utrNumber: 'UTR999888777', requestKey: 'sub-pay-req-3' }, a3.cookie);
     assert.equal(sub2.status, 201);
     const sub2Id = sub2.data.id;
     const approve1 = await call('admin/subscription-payments/' + sub2Id + '/approve', 'PATCH', { adminNote: 'Matched HDFC statement' }, adminLogin.cookie);
     assert.equal(approve1.status, 200);
+    assert.equal(approve1.data.plan, 'Monthly');
+    assert.equal(approve1.data.durationDays, 30);
     assert.match(approve1.data.invoiceNumber, /^PL-INV-\d{6}-\d{4}$/);
     const diffDays1 = Math.round((Date.parse(approve1.data.periodEnd) - Date.parse(approve1.data.periodStart)) / 86400000);
     assert.equal(diffDays1, 30);
@@ -570,6 +648,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     const dataAfterApprove = (await call('data', 'GET', null, a3.cookie)).data;
     assert.equal(dataAfterApprove.company.plan, 'Monthly');
     assert.equal(dataAfterApprove.company.expires, approve1.data.periodEnd);
+    assert.equal(dataAfterApprove.manualPayments.find(x => x.id === sub2Id).maintenanceFee, 0);
     assert.ok(dataAfterApprove.subscriptionAudit.some(x => x.action === 'Submitted payment'));
     assert.ok(dataAfterApprove.subscriptionAudit.some(x => x.action === 'Rejected payment'));
     assert.ok(dataAfterApprove.subscriptionAudit.some(x => x.action === 'Approved payment'));
@@ -579,18 +658,34 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok(invRes.headers.get('content-disposition').includes('attachment'));
     const invHtml = await invRes.text();
     assert.ok(invHtml.includes(approve1.data.invoiceNumber));
-    assert.ok(invHtml.includes('1,500.00'));
-    assert.ok(invHtml.includes('500.00'));
-    assert.ok(invHtml.includes('2,000.00'));
+    assert.ok(invHtml.includes('799.00'));
+    assert.ok(!invHtml.includes('Maintenance Charges'));
     assert.ok(invHtml.includes('UTR999888777'));
     assert.equal((await fetch(base + '/api/subscription/payments/' + sub2Id + '/invoice', { headers: { Cookie: b.cookie }, signal: AbortSignal.timeout(5000) })).status, 404);
-    // Second approved payment extends by +30 days from existing future expiry (no days lost!)
-    const sub3 = await call('subscription/payments', 'POST', { ...payBase, paymentMode: 'NEFT', utrNumber: 'NEFT11223344', requestKey: 'sub-pay-req-4' }, a3.cookie);
+    // 6 Months plan (₹5,499, +180 days)
+    const sub3 = await call('subscription/payments', 'POST', { ...payBase, plan: '6 Months', paymentMode: 'NEFT', utrNumber: 'NEFT11223344', requestKey: 'sub-pay-req-4' }, a3.cookie);
     assert.equal(sub3.status, 201);
-    const approve2 = await call('admin/subscription-payments/' + sub3.data.id + '/approve', 'PATCH', { adminNote: 'Renewal verified' }, adminLogin.cookie);
+    assert.equal(sub3.data.amount, 549900);
+    assert.equal(sub3.data.durationDays, 180);
+    const approve2 = await call('admin/subscription-payments/' + sub3.data.id + '/approve', 'PATCH', { adminNote: '6 months verified' }, adminLogin.cookie);
     assert.equal(approve2.status, 200);
+    assert.equal(approve2.data.plan, '6 Months');
     assert.equal(approve2.data.periodStart, approve1.data.periodEnd);
-    assert.equal(Math.round((Date.parse(approve2.data.periodEnd) - Date.parse(approve1.data.periodEnd)) / 86400000), 30);
+    assert.equal(Math.round((Date.parse(approve2.data.periodEnd) - Date.parse(approve1.data.periodEnd)) / 86400000), 180);
+    // Annually plan (₹9,999, +365 days)
+    const sub4 = await call('subscription/payments', 'POST', { ...payBase, plan: 'Annually', paymentMode: 'RTGS', utrNumber: 'RTGS55667788', requestKey: 'sub-pay-req-5' }, a3.cookie);
+    assert.equal(sub4.status, 201);
+    assert.equal(sub4.data.amount, 999900);
+    assert.equal(sub4.data.durationDays, 365);
+    const approve3 = await call('admin/subscription-payments/' + sub4.data.id + '/approve', 'PATCH', { adminNote: 'Annual verified' }, adminLogin.cookie);
+    assert.equal(approve3.status, 200);
+    assert.equal(approve3.data.plan, 'Annually');
+    assert.equal(approve3.data.periodStart, approve2.data.periodEnd);
+    assert.equal(Math.round((Date.parse(approve3.data.periodEnd) - Date.parse(approve2.data.periodEnd)) / 86400000), 365);
+    const invAnn = await (await fetch(base + '/api/subscription/payments/' + sub4.data.id + '/invoice', { headers: { Cookie: a3.cookie }, signal: AbortSignal.timeout(5000) })).text();
+    assert.ok(invAnn.includes('Annually Subscription'));
+    assert.ok(invAnn.includes('9,999.00'));
+    assert.ok(invAnn.includes('365 days'));
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
@@ -749,6 +844,28 @@ test('Workspace screens render with sample records', () => {
   for (const page of ['Farmers','Sales & Stock']) {
     vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
     assert.ok(elements['#app'].innerHTML.includes('class="responsive-table"'), 'responsive-table:'+page);
+  }
+  // Verify Sales & Stock Add Buyer, Buyer Details, hidden Dispatch Details, Dispatch Card, Team Co-owner, and 3 Subscription Plans
+  vm.runInContext('S.lang=setLang("en"); S.page="Sales & Stock"; render();', context);
+  assert.ok(elements['#app'].innerHTML.includes('Add Buyer'));
+  vm.runInContext('saleForm();', context);
+  const sfHtml = elements['#modal-content'].innerHTML;
+  for (const lbl of ['Buyer Details','Buyer Name','Location','Mobile No.','Selling Price','Variety','No. of Bags','Extra Kg','Weight/Bag (Kg)','Transport Charges/Expenses','Notes','Create Dispatch','Dispatch Details']) {
+    assert.ok(sfHtml.includes(lbl), 'saleForm missing: '+lbl);
+  }
+  assert.ok(sfHtml.includes('id="dispatch-details-section" class="form-section" style="display:none"'), 'Dispatch Details must be hidden until Create Dispatch is clicked');
+  const dispHtml = vm.runInContext('dispatchCardHtml(1,{});', context);
+  for (const lbl of ['Vehicle Number','Drop Location','Mobile 1 (Required)','Mobile 2 (Optional)','No. of Bags','Weight','Travel Expenses for this Dispatch','Value of the Dispatch','Date &amp; Time','Notes','Payment Method','Payment Status','PAID','DUE','Payment Received By']) {
+    assert.ok(dispHtml.includes(lbl), 'dispatchCardHtml missing: '+lbl);
+  }
+  vm.runInContext('teamForm();', context);
+  const tfHtml = elements['#modal-content'].innerHTML;
+  assert.ok(tfHtml.includes('name="role"'));
+  assert.ok(tfHtml.includes('Co-owner'));
+  vm.runInContext('S.settingsUnlocked=true; S.page="Settings"; S.settingsTab="Subscription"; render();', context);
+  const subHtml = elements['#app'].innerHTML;
+  for (const tok of ['Monthly','6 Months','Annually','799','5,499','9,999','14-day free trial','Choose your subscription plan']) {
+    assert.ok(subHtml.includes(tok), 'subscription panel missing: '+tok);
   }
   const indexHtml=fs.readFileSync(path.join(__dirname,'public','index.html'),'utf8');
   assert.ok(indexHtml.includes('viewport-fit=cover'));

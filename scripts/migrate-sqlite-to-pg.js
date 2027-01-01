@@ -33,6 +33,7 @@ const TABLES_IN_ORDER = [
   { name: 'subscription_payment_audit', pk: 'id' },
   { name: 'sales', pk: 'id' },
   { name: 'sale_payments', pk: 'id' },
+  { name: 'sale_dispatches', pk: 'id' },
   { name: 'sale_requests', pk: null },
   { name: 'notifications', pk: 'id' },
   { name: 'platform_settings', pk: null },
