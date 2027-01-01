@@ -118,7 +118,7 @@ function setStoredPref(key, val) {
   } catch {}
 }
 const S = {
-  user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Week', chartDays: 7, lang: getLang(),
+  user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Day', chartDays: 7, lang: getLang(),
   purchaseView: getStoredPref('pl_purchase_view', 'grid') === 'list' ? 'list' : 'grid',
   purchaseGridCols: Number(getStoredPref('pl_grid_cols', '2')) === 3 ? 3 : 2,
   bankDetails: null,
@@ -2825,7 +2825,7 @@ document.addEventListener('click', async e => {
         break;
       }
       case 'logout':
-        await api('logout', 'POST'); S.user = null; S.company = null; S.purchases = []; S.sales = []; S.auth = 'login'; S.menu = false;
+        await api('logout', 'POST'); S.user = null; S.company = null; S.purchases = []; S.sales = []; S.auth = 'login'; S.menu = false; S.period = 'Day';
         S.settingsUnlocked = false; S.pinResetMode = false; S.settingsTab = 'Company'; S.operator = null; S.opPopoverOpen = false; S.modalActor = null;
         render(); break;
     }

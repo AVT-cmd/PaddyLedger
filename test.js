@@ -753,6 +753,7 @@ test('Workspace screens render with sample records', () => {
   const source=fs.readFileSync(path.join(__dirname,'public','app.js'),'utf8').replace(/\ninit\(\);\s*$/,'');
   vm.runInContext(source,context);
   assert.equal(vm.runInContext('S.lang',context),'en');
+  assert.equal(vm.runInContext('S.period',context),'Day');
   vm.runInContext(`
     S.user={id:1,companyId:1,name:'Owner',role:'owner'};
     S.company={name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),
@@ -883,6 +884,7 @@ test('Workspace screens render with sample records', () => {
   assert.ok(!instSheet.includes('Second settlement'), 'Installment #1 up-to-date receipt must exclude future installment #2');
   // Mobile responsive markup & CSS assertions
   vm.runInContext('S.page="Overview"; render();',context);
+  assert.ok(elements['#app'].innerHTML.includes('data-value="Day" class="selected">Today</button>'), 'Overview must default to Today');
   assert.ok(elements['#app'].innerHTML.includes('op-trigger-btn'), 'Topbar must render Handled By & PIN button');
   assert.ok(elements['#app'].innerHTML.includes('class="mobile-nav"'));
   assert.ok(elements['#app'].innerHTML.includes('crumb-prefix'));
