@@ -831,7 +831,17 @@ const I18N = {
     'Team member deleted and archived in BIN.': 'బృంద సభ్యుడు తొలగించబడి BIN లో శాశ్వతంగా నిల్వ చేయబడింది.',
     'Purchase deleted and archived in BIN.': 'కొనుగోలు తొలగించబడి BIN లో శాశ్వతంగా నిల్వ చేయబడింది.',
     'Buyer deleted and archived in BIN.': 'కొనుగోలుదారు తొలగించబడి BIN లో శాశ్వతంగా నిల్వ చేయబడింది.',
-    'Installment deleted and archived in BIN.': 'వాయిదా తొలగించబడి BIN లో శాశ్వతంగా నిల్వ చేయబడింది.'
+    'Installment deleted and archived in BIN.': 'వాయిదా తొలగించబడి BIN లో శాశ్వతంగా నిల్వ చేయబడింది.',
+    'Full Buyer Receipt': 'పూర్తి కొనుగోలుదారు రసీదు',
+    'Buyer Slip #{id}': 'కొనుగోలుదారు స్లిప్ #{id}',
+    'Dispatch #{n} Receipt': 'డిస్పాచ్ #{n} రసీదు',
+    'Buyer signature: _______________': 'కొనుగోలుదారు సంతకం: _______________',
+    'Edited buyer': 'కొనుగోలుదారు సవరించబడింది',
+    'Added dispatch': 'డిస్పాచ్ జోడించబడింది',
+    'Deleted dispatch': 'డిస్పాచ్ తొలగించబడింది',
+    'Received up to this date': 'ఈ తేదీ వరకు అందిన మొత్తం',
+    'Total received': 'మొత్తం అందినది',
+    'Print': 'ప్రింట్'
   },
   hi: {
     // Brand & shell
@@ -1659,7 +1669,17 @@ const I18N = {
     'Team member deleted and archived in BIN.': 'टीम सदस्य हटाया गया और BIN में स्थायी रूप से सहेजा गया।',
     'Purchase deleted and archived in BIN.': 'खरीद हटाई गई और BIN में स्थायी रूप से सहेजी गई।',
     'Buyer deleted and archived in BIN.': 'खरीदार हटाया गया और BIN में स्थायी रूप से सहेजा गया।',
-    'Installment deleted and archived in BIN.': 'किस्त हटाई गई और BIN में स्थायी रूप से सहेजी गई।'
+    'Installment deleted and archived in BIN.': 'किस्त हटाई गई और BIN में स्थायी रूप से सहेजी गई।',
+    'Full Buyer Receipt': 'पूर्ण खरीदार रसीद',
+    'Buyer Slip #{id}': 'खरीदार पर्ची #{id}',
+    'Dispatch #{n} Receipt': 'डिस्पैच #{n} रसीद',
+    'Buyer signature: _______________': 'खरीदार के हस्ताक्षर: _______________',
+    'Edited buyer': 'खरीदार संपादित किया गया',
+    'Added dispatch': 'डिस्पैच जोड़ा गया',
+    'Deleted dispatch': 'डिस्पैच हटाया गया',
+    'Received up to this date': 'इस तिथि तक प्राप्त राशि',
+    'Total received': 'कुल प्राप्त',
+    'Print': 'प्रिंट'
   }
 };
 

@@ -183,6 +183,17 @@ test('Company purchase, payments, edits and isolation', async () => {
     // Delete DUE dispatch succeeds
     const dueDisp = bwdRow.dispatches.find(d=>d.paymentStatus==='DUE');
     assert.equal((await call('sales/'+buyerWithDisp.data.id+'/dispatches/'+dueDisp.id,'DELETE',{},employee.cookie)).status,200);
+    // Sale/Buyer audit history: edit buyer, verify Recorded payment / Added dispatch / Edited dispatch / Edited buyer / Deleted dispatch, and tenant isolation
+    assert.equal((await call('sales/'+sale.data.id,'PATCH',{buyer:'Sri Mill',location:'Eluru',vehicle:'AP 37 TC 1234',
+      variety:'Common',bags:20,bagWeight:65,extraKg:0,price:2400,transport:500},employee.cookie)).status,200);
+    assert.equal((await call('sales/'+sale.data.id+'/audit','GET',null,b.cookie)).status,404);
+    const saleAuditA = (await call('sales/'+sale.data.id+'/audit','GET',null,a.cookie)).data.audit;
+    assert.ok(saleAuditA.some(x=>x.action==='Recorded payment'));
+    assert.ok(saleAuditA.some(x=>x.action==='Added dispatch'));
+    assert.ok(saleAuditA.some(x=>x.action==='Edited dispatch #1' && x.changes.some(c=>c.field==='paymentStatus' && c.old==='DUE' && c.new==='PAID')));
+    assert.ok(saleAuditA.some(x=>x.action==='Edited buyer' && x.changes.some(c=>c.field==='price' && c.old===2350 && c.new===2400)));
+    const bwdAudit = (await call('sales/'+buyerWithDisp.data.id+'/audit','GET',null,a.cookie)).data.audit;
+    assert.ok(bwdAudit.some(x=>x.action==='Deleted dispatch'));
     assert.equal((await call('data','GET',null,a.cookie)).data.sales.find(x=>x.id===buyerWithDisp.data.id).dispatches.length,1);
     // Team Member Co-owner role: create with PIN, verify owner-gated access, role toggle, self-disable guard
     assert.equal((await call('team','POST',{name:'BadRole',email:'badrole@example.com',password:'password123',role:'superadmin'},a.cookie)).status,400);
@@ -724,7 +735,7 @@ test('Company purchase, payments, edits and isolation', async () => {
     const binA = (await call('bin', 'GET', null, a3.cookie)).data;
     assert.ok(binA.items.some(r => r.entityType === 'employee' && r.title === 'Buyer' && r.deletedByName && r.deletedAt));
     assert.ok(binA.items.some(r => r.entityType === 'purchase' && r.entityId === delPurId && r.snapshot.farmer === 'ToDeleteFarmer'));
-    assert.ok(binA.items.some(r => r.entityType === 'sale' && r.entityId === delTargetSale.data.id && r.snapshot.buyer === 'ToDeleteBuyer'));
+    assert.ok(binA.items.some(r => r.entityType === 'sale' && r.entityId === delTargetSale.data.id && r.snapshot.buyer === 'ToDeleteBuyer' && Array.isArray(r.snapshot.audit)));
     assert.ok(binA.items.some(r => r.entityType === 'installment'));
     assert.ok(binA.items.some(r => r.entityType === 'dispatch'));
     // Tenant isolation & permanence (no DELETE endpoints for BIN)
@@ -894,9 +905,41 @@ test('Workspace screens render with sample records', () => {
     vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
     assert.ok(elements['#app'].innerHTML.includes('class="responsive-table"'), 'responsive-table:'+page);
   }
-  // Verify Sales & Stock Add Buyer, Buyer Details, hidden Dispatch Details, Dispatch Card, Team Co-owner, and 3 Subscription Plans
-  vm.runInContext('S.lang=setLang("en"); S.page="Sales & Stock"; render();', context);
-  assert.ok(elements['#app'].innerHTML.includes('Add Buyer'));
+  // Verify Sales & Stock Add Buyer, Buyer Details, hidden Dispatch Details, Dispatch Card, Buyer Card Parity, Team Co-owner, and 3 Subscription Plans
+  vm.runInContext('S.sales[0].dispatches=[{id:1,seq:1,vehicleNumber:"AP 37 ZZ 1111",dropLocation:"Eluru Mill",driverMobile1:"9876543210",driverMobile2:"9123456780",bags:10,weightKg:650,travelExpenses:50000,dispatchValue:1500000,dispatchedAt:new Date().toISOString(),notes:"Morning",paymentMethod:"UPI",paymentStatus:"PAID",paymentReceivedBy:"Ravi"}];', context);
+  vm.runInContext('S.lang=setLang("en"); S.page="Sales & Stock"; S.salesView="grid"; S.salesGridCols=2; render();', context);
+  const salesPageHtml = elements['#app'].innerHTML;
+  assert.ok(salesPageHtml.includes('Add Buyer'));
+  assert.ok(salesPageHtml.includes('cards cols-2'));
+  assert.ok(salesPageHtml.includes('id="status-filter"'));
+  assert.ok(salesPageHtml.includes('id="filter-from"'));
+  assert.ok(salesPageHtml.includes('id="filter-to"'));
+  assert.ok(salesPageHtml.includes('data-action="sale-receipt"'), 'Buyer card must include Receipt button');
+  assert.ok(salesPageHtml.includes('data-action="sale-audit"'), 'Buyer card must include Edits button');
+  assert.ok(salesPageHtml.includes('data-action="print-disp-receipt"'), 'Dispatch item must include Print button');
+  assert.ok(salesPageHtml.includes('Edit Details'), 'Buyer card must include Edit Details button');
+  assert.ok(salesPageHtml.includes('data-action="delete-sale"'), 'Buyer card must include Delete button');
+  vm.runInContext('S.salesGridCols=3; render();', context);
+  assert.ok(elements['#app'].innerHTML.includes('cards cols-3'));
+  vm.runInContext('S.salesView="list"; render();', context);
+  assert.ok(elements['#app'].innerHTML.includes('sale-list-table'));
+  vm.runInContext('S.salesView="grid"; S.salesGridCols=2;', context);
+  for (const lang of ['en','te','hi']) {
+    vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+'); saleReceiptForm(S.sales[0], null);', context);
+    const fullBuyerRec = elements['#modal-content'].innerHTML;
+    assert.ok(fullBuyerRec.includes('receipt-sheet'), lang+':buyer-receipt-sheet');
+    assert.ok(fullBuyerRec.includes('print-table'), lang+':buyer-print-table');
+    assert.ok(fullBuyerRec.includes('AP 37 ZZ 1111'), lang+':buyer-receipt-vehicle');
+    assert.ok(fullBuyerRec.includes('9876543210'), lang+':buyer-receipt-driver');
+    assert.ok(fullBuyerRec.includes('Ravi'), lang+':buyer-receipt-receivedby');
+    assert.ok(!fullBuyerRec.includes('undefined'), lang+':buyer-receipt-undef');
+    vm.runInContext('saleReceiptForm(S.sales[0], 1);', context);
+    const dispRec = elements['#modal-content'].innerHTML;
+    assert.ok(dispRec.includes('inst-highlight-box'), lang+':disp-receipt-highlight');
+    assert.ok(dispRec.includes('PAID'), lang+':disp-receipt-status');
+    assert.ok(!dispRec.includes('undefined'), lang+':disp-receipt-undef');
+  }
+  vm.runInContext('S.lang=setLang("en");', context);
   vm.runInContext('saleForm();', context);
   const sfHtml = elements['#modal-content'].innerHTML;
   for (const lbl of ['Buyer Details','Buyer Name','Location','Mobile No.','Selling Price','Variety','No. of Bags','Extra Kg','Weight/Bag (Kg)','Transport Charges/Expenses','Notes','Create Dispatch','Dispatch Details']) {

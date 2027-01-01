@@ -121,6 +121,8 @@ const S = {
   user: null, company: null, purchases: [], sales: [], team: [], plans: [], notifications: [], emails: [], notifTab: 'all', page: 'Overview', period: 'Day', chartDays: 7, lang: getLang(),
   purchaseView: getStoredPref('pl_purchase_view', 'grid') === 'list' ? 'list' : 'grid',
   purchaseGridCols: Number(getStoredPref('pl_grid_cols', '2')) === 3 ? 3 : 2,
+  salesView: getStoredPref('pl_sales_view', 'grid') === 'list' ? 'list' : 'grid',
+  salesGridCols: Number(getStoredPref('pl_sales_grid_cols', '2')) === 3 ? 3 : 2,
   bankDetails: null,
   subscriptionPricing: {
     trialDays: 14,
@@ -807,9 +809,22 @@ function dispatchSummaryItemHtml(saleId, d) {
     '</div>' +
     (d.notes ? '<div class="small muted" style="margin-top:4px">' + esc(d.notes) + '</div>' : '') +
     '<div class="dispatch-item-actions">' +
-      '<button type="button" class="link-btn" data-action="edit-dispatch" data-id="' + saleId + '" data-disp-id="' + d.id + '">' + esc(t('Edit')) + '</button>' +
+      '<button type="button" class="link-btn" data-action="print-disp-receipt" data-id="' + saleId + '" data-disp-id="' + d.id + '">' + esc(t('Print')) + '</button>' +
+      ' · <button type="button" class="link-btn" data-action="edit-dispatch" data-id="' + saleId + '" data-disp-id="' + d.id + '">' + esc(t('Edit')) + '</button>' +
       (!isPaid ? ' · <button type="button" class="link-btn" style="color:var(--rose)" data-action="delete-dispatch" data-id="' + saleId + '" data-disp-id="' + d.id + '">' + esc(t('Delete')) + '</button>' : '') +
     '</div></div>';
+}
+function filteredSalesRows() {
+  const q = String(S.query || '').toLowerCase();
+  const st = S.status && S.status !== 'All statuses' ? S.status : '';
+  return S.sales.filter(s => {
+    if (!saleMatchQuery(s, q)) return false;
+    if (st && s.status !== st) return false;
+    const dKey = dayKey(new Date(s.saleAt));
+    if (S.from && dKey < S.from) return false;
+    if (S.to && dKey > S.to) return false;
+    return true;
+  }).sort((a, b) => Date.parse(b.saleAt) - Date.parse(a.saleAt));
 }
 function saleCard(s) {
   const disps = s.dispatches || [];
@@ -817,16 +832,56 @@ function saleCard(s) {
     esc(s.buyer) + '</h3><div class="muted small">' + esc(s.location || t('Buyer record')) + ' · ' + esc(timeText(s.saleAt)) + '</div></div>' + saleBadge(s) +
     '</div><div class="detail-grid"><div><small>' + esc(t('No. of Bags')) + '</small><b>' + esc(t('{bags} bags + {extra} kg', { bags: count(s.bags), extra: count(s.extraKg) })) + '</b></div>' +
     '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(s.variety) + '</b></div><div><small>' + esc(t('Selling Price')) + '</small><b>' + money(s.price * 100) +
-    '</b></div><div><small>' + esc(t('Sale value')) + '</small><b>' + money(s.gross) + '</b></div><div><small>' + esc(t('Transport Charges/Expenses')) + '</small><b>' +
-    money(s.expenses) + '</b></div><div><small>' + esc(t('Net receivable')) + '</small><b>' + money(s.net) + '</b></div></div>' +
+    '</b></div><div><small>' + esc(t('Sale value')) + '</small><b>' + money(s.gross) + '</b><div class="cell-sub">' + esc(t('Net receivable')) + ': <b>' + money(s.net) + '</b></div></div><div><small>' + esc(t('Transport Charges/Expenses')) + '</small><b>' +
+    money(s.expenses) + '</b></div><div><small>' + esc(t('Recorded by')) + '</small><b>' + esc(s.employee || '—') + '</b></div></div>' +
     '<div class="balance-box"><span class="muted small">' + esc(t('Pending receivable')) + '</span><b>' + money(s.due) + '</b></div>' +
     (s.notes ? '<p class="small muted" style="margin-top:8px">' + esc(s.notes) + '</p>' : '') +
     (disps.length ? '<div class="dispatch-list"><div class="eyebrow" style="margin-bottom:6px">' + esc(t('Dispatch Details')) + ' (' + disps.length + ')</div>' +
       disps.map(d => dispatchSummaryItemHtml(s.id, d)).join('') + '</div>' : '') +
     '<div class="card-actions">' + btn(t('Create Dispatch'), 'add-dispatch', 'truck', 'primary', 'data-id="' + s.id + '"') +
     btn(t('Record Receipt'), 'sale-payment', 'wallet', 'secondary', 'data-id="' + s.id + '"') +
-    btn(t('Edit Buyer'), 'edit-sale', 'edit', 'ghost', 'data-id="' + s.id + '"') +
+    btn(t('Receipt'), 'sale-receipt', 'printer', 'secondary', 'data-id="' + s.id + '"') +
+    btn(t('Edit Details'), 'edit-sale', 'edit', 'secondary', 'data-id="' + s.id + '"') +
+    btn(t('Edits'), 'sale-audit', 'history', 'ghost', 'data-id="' + s.id + '"') +
     btn(t('Delete'), 'delete-sale', 'trash', 'ghost danger-link', 'data-id="' + s.id + '"') + '</div></article>';
+}
+function saleListRow(s) {
+  const dispCount = s.dispatches?.length || 0;
+  return '<tr>' +
+    '<td class="cell-main">#' + s.id + '<div class="cell-sub">' + esc(timeText(s.saleAt)) + '</div></td>' +
+    '<td class="rt-primary"><div class="cell-main">' + esc(s.buyer) + '</div><div class="cell-sub">' + esc(s.location || '—') + (s.phone ? ' · ' + esc(s.phone) : '') + (dispCount ? ' · ' + dispCount + ' ' + esc(t('Dispatches')) : '') + '</div></td>' +
+    '<td data-label="' + esc(t('Variety')) + '"><div>' + esc(s.variety) + '</div><div class="cell-sub">' + esc(t('{bags} bags + {extra} kg', { bags: count(s.bags), extra: count(s.extraKg) })) + '</div></td>' +
+    '<td data-label="' + esc(t('Selling Price')) + '">' + money(s.price * 100) + '</td>' +
+    '<td data-label="' + esc(t('Sale value')) + '"><div class="cell-main">' + money(s.gross) + '</div><div class="cell-sub">' + esc(t('Net receivable')) + ': <b>' + money(s.net) + '</b></div></td>' +
+    '<td data-label="' + esc(t('Received')) + ' / ' + esc(t('Pending')) + '"><div>' + money(s.received) + '</div><div class="cell-sub">' + esc(t('Pending')) + ': <b>' + money(s.overpaid || s.due) + '</b></div></td>' +
+    '<td data-label="' + esc(t('Status')) + '">' + saleBadge(s) + '</td>' +
+    '<td class="rt-action"><div class="row-actions">' +
+      '<button type="button" class="primary" data-action="add-dispatch" data-id="' + s.id + '">' + esc(t('Create Dispatch')) + '</button>' +
+      '<button type="button" class="secondary" data-action="sale-payment" data-id="' + s.id + '">' + esc(t('Record Receipt')) + '</button>' +
+      '<button type="button" class="secondary" data-action="sale-receipt" data-id="' + s.id + '">' + esc(t('Receipt')) + '</button>' +
+      '<button type="button" class="secondary" data-action="edit-sale" data-id="' + s.id + '">' + esc(t('Edit')) + '</button>' +
+      '<button type="button" class="ghost" data-action="sale-audit" data-id="' + s.id + '">' + esc(t('Edits')) + '</button>' +
+      '<button type="button" class="ghost danger-link" data-action="delete-sale" data-id="' + s.id + '">' + esc(t('Delete')) + '</button>' +
+    '</div></td>' +
+  '</tr>';
+}
+function saleCardResults() {
+  const rows = filteredSalesRows();
+  if (!rows.length) {
+    return '<div class="panel">' + empty(S.sales.length ? t('No matching buyers') : t('No buyers added yet'), S.sales.length ? t('Try changing your filters.') : t('Click Add Buyer to record a sale and optionally add dispatch details.')) + '</div>';
+  }
+  if (S.salesView === 'list') {
+    return '<section class="panel"><div class="table-wrap"><table class="responsive-table sale-list-table"><thead><tr>' +
+      '<th>' + esc(t('Buyer #')) + '</th><th>' + esc(t('Buyer')) + '</th><th>' + esc(t('Variety')) + ' / ' + esc(t('Quantity')) + '</th>' +
+      '<th>' + esc(t('Selling Price')) + '</th><th>' + esc(t('Sale value')) + '</th><th>' + esc(t('Received')) + ' / ' + esc(t('Pending')) + '</th>' +
+      '<th>' + esc(t('Status')) + '</th><th>' + esc(t('Actions')) + '</th>' +
+    '</tr></thead><tbody>' + rows.map(saleListRow).join('') + '</tbody></table></div></section>';
+  }
+  const cols = S.salesGridCols === 3 ? 3 : 2;
+  return '<div class="cards cols-' + cols + '">' + rows.map(saleCard).join('') + '</div>';
+}
+function salesStatusOptions() {
+  return ['All statuses', 'Pending', 'Partially Received', 'Received', 'Overpaid'].map(x => '<option value="' + esc(x) + '" ' + (S.status === x ? 'selected' : '') + '>' + esc(t(x)) + '</option>').join('');
 }
 function salesPage() {
   const stock = stockByVariety();
@@ -834,9 +889,18 @@ function salesPage() {
   const totalSalesNet = sum(S.sales, 'net'), totalReceivable = sum(S.sales, 'due');
   const avgBuy = sum(S.purchases, 'quintals') ? sum(S.purchases, 'net') / sum(S.purchases, 'quintals') : 0;
   const estMargin = Math.round(totalSalesNet - sum(S.sales, 'quintals') * avgBuy);
-  const q = S.query.toLowerCase();
-  const rows = S.sales.filter(s => saleMatchQuery(s, q))
-    .sort((a, b) => Date.parse(b.saleAt) - Date.parse(a.saleAt));
+  const viewControls = '<div class="view-controls">' +
+    '<div class="segments" role="group" aria-label="' + esc(t('View mode')) + '">' +
+      '<button type="button" data-action="set-sales-view" data-value="grid" class="' + (S.salesView === 'grid' ? 'selected' : '') + '">' + esc(t('Grid View')) + '</button>' +
+      '<button type="button" data-action="set-sales-view" data-value="list" class="' + (S.salesView === 'list' ? 'selected' : '') + '">' + esc(t('List View')) + '</button>' +
+    '</div>' +
+    (S.salesView === 'grid'
+      ? '<div class="segments" role="group" aria-label="' + esc(t('Cards per row')) + '">' +
+          '<button type="button" data-action="set-sales-grid-cols" data-value="2" class="' + (S.salesGridCols === 2 ? 'selected' : '') + '">' + esc(t('2 / row')) + '</button>' +
+          '<button type="button" data-action="set-sales-grid-cols" data-value="3" class="' + (S.salesGridCols === 3 ? 'selected' : '') + '">' + esc(t('3 / row')) + '</button>' +
+        '</div>'
+      : '') +
+  '</div>';
   return head(t('Sales & stock'), t('Track rice mill buyers, dispatches, godown stock and receivables.'),
     '<div class="head-actions">' + btn(t('Export CSV'), 'export-sales', 'download', 'secondary') + btn(t('Add Buyer'), 'new-sale', 'plus') + '</div>') +
     '<div class="stats">' +
@@ -849,9 +913,12 @@ function salesPage() {
     (stock.map(x => '<tr><td class="cell-main rt-primary">' + esc(x.variety) + '</td><td data-label="' + esc(t('Purchased')) + '">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.boughtKg / 100), bags: count(x.boughtBags) })) + '</td><td data-label="' + esc(t('Dispatched')) + '">' +
       esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.soldKg / 100), bags: count(x.soldBags) })) + '</td><td class="cell-main" data-label="' + esc(t('In stock')) + '">' + esc(t('{qtl} qtl ({bags} bags)', { qtl: count(x.stockKg / 100), bags: count(x.stockBags) })) + '</td></tr>').join('') ||
       '<tr><td colspan="4" class="muted">' + esc(t('No stock records yet.')) + '</td></tr>') + '</tbody></table></div></section>' +
-    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search buyer, vehicle number, driver mobile or variety')) + '" value="' + esc(S.query) + '"></div>' +
-    '<div id="sales-results">' + (rows.length ? '<div class="cards">' + rows.map(saleCard).join('') + '</div>' :
-      '<div class="panel">' + empty(t('No buyers added yet'), t('Click Add Buyer to record a sale and optionally add dispatch details.')) + '</div>') + '</div>';
+    '<div class="toolbar"><input class="search" id="search" placeholder="' + esc(t('Search buyer, vehicle number, driver mobile or variety')) + '" value="' + esc(S.query) +
+    '"><select id="status-filter" aria-label="' + esc(t('Payment status')) + '">' + salesStatusOptions() + '</select>' +
+    '<input type="date" id="filter-from" aria-label="' + esc(t('From date')) + '" value="' + esc(S.from) + '">' +
+    '<input type="date" id="filter-to" aria-label="' + esc(t('To date')) + '" value="' + esc(S.to) + '">' +
+    btn(t('Clear'), 'clear-filters', '', 'ghost') + viewControls + '</div>' +
+    '<div id="sales-results">' + saleCardResults() + '</div>';
 }
 function selectFilter(id, label, values, current) {
   return '<select id="' + id + '" aria-label="' + esc(label) + '"><option value="">' + esc(label) + '</option>' +
@@ -1494,14 +1561,18 @@ const fieldNames = {
   extraKg: 'Extra kg', variety: 'Variety', feesApplicable: 'Market fees applicable', marketFeeRate: 'MF per bag', extraFeeBag: 'Additional fee bag', feeBags: 'Fee-counted bags', marketFee: 'Total market fees', ccOnGpv: 'CC on GPV', cashApplicable: 'CC applicable',
   cashPercent: 'CC %', purchaseAt: 'Purchase date',
   instAmount: 'Installment amount', instMethod: 'Payment method', instStatus: 'Payment status',
-  instScheduledAt: 'Date & Time', instCcApplicable: 'CC', instCcPercent: 'CC %', instCcAmount: 'CC amount', instNetAmount: 'Net amount', instNotes: 'Notes'
+  instScheduledAt: 'Date & Time', instCcApplicable: 'CC', instCcPercent: 'CC %', instCcAmount: 'CC amount', instNetAmount: 'Net amount', instNotes: 'Notes',
+  buyer: 'Buyer Name', transport: 'Transport Charges/Expenses', saleAt: 'Date & Time',
+  vehicleNumber: 'Vehicle Number', dropLocation: 'Drop Location', driverMobile1: 'Mobile 1 (Required)', driverMobile2: 'Mobile 2 (Optional)',
+  weightKg: 'Weight', travelExpenses: 'Travel Expenses for this Dispatch', dispatchValue: 'Value of the Dispatch', dispatchedAt: 'Date & Time',
+  paymentMethod: 'Payment Method', paymentStatus: 'Payment Status', paymentReceivedBy: 'Payment Received By'
 };
 function changeValue(key, v) {
   if (v === null || v === undefined || v === '') return '—';
-  if (key === 'purchaseAt' || key === 'dueAt') return timeText(v);
-  if (key === 'instScheduledAt') return formatDateTime24(v);
-  if (['price', 'marketFeeRate'].includes(key)) return money(Number(v) * 100);
-  if (['marketFee', 'instAmount', 'instCcAmount', 'instNetAmount'].includes(key)) return money(Number(v));
+  if (key === 'purchaseAt' || key === 'dueAt' || key === 'saleAt') return timeText(v);
+  if (key === 'instScheduledAt' || key === 'dispatchedAt') return formatDateTime24(v);
+  if (['price', 'marketFeeRate', 'transport'].includes(key)) return money(Number(v) * 100);
+  if (['marketFee', 'instAmount', 'instCcAmount', 'instNetAmount', 'travelExpenses', 'dispatchValue'].includes(key)) return money(Number(v));
   if (typeof v === 'boolean') return t(v ? 'Yes' : 'No');
   return String(v);
 }
@@ -1753,9 +1824,131 @@ function updateSaleCalc() {
     '</b></div><div class="calc-row"><span>' + esc(t('Transport Charges/Expenses')) + '</span><b>' + money(exp) +
     '</b></div><div class="calc-row total"><span>' + esc(t('Net receivable')) + '</span><b>' + money(gross - exp) + '</b></div>' + dispSummary;
 }
+function saleReceiptForm(s, selectedDispId = null) {
+  const dispList = Array.isArray(s.dispatches) ? [...s.dispatches].sort((a, b) => Date.parse(a.dispatchedAt) - Date.parse(b.dispatchedAt) || a.seq - b.seq) : [];
+  const selectedDisp = selectedDispId ? dispList.find(x => x.id === Number(selectedDispId)) : null;
+  const standalonePays = (Array.isArray(s.payments) ? s.payments : []).filter(x => !String(x.request_key || '').startsWith('dispatch:'));
+  const modeBar = dispList.length
+    ? '<div class="receipt-mode-bar no-print">' +
+        '<button type="button" class="' + (!selectedDisp ? 'primary' : 'secondary') + '" data-action="sale-receipt" data-id="' + s.id + '">' + esc(t('Full Buyer Receipt')) + '</button>' +
+        dispList.map(d => '<button type="button" class="' + (selectedDisp && selectedDisp.id === d.id ? 'primary' : 'secondary') + '" data-action="print-disp-receipt" data-id="' + s.id + '" data-disp-id="' + d.id + '">' + esc(t('Dispatch #{id}', { id: d.seq })) + '</button>').join('') +
+      '</div>'
+    : '';
+  let upToDisps = dispList;
+  let upToStandalone = standalonePays;
+  let recSummaryLabel = t('Total received');
+  let dueSummaryLabel = t('Pending receivable');
+  let recSummaryAmount = Number(s.received || 0);
+  let dueSummaryAmount = Number(s.due || 0);
+  let selectedDispBox = '';
+  if (selectedDisp) {
+    const selMs = Date.parse(selectedDisp.dispatchedAt);
+    upToDisps = dispList.filter(d => {
+      const dMs = Date.parse(d.dispatchedAt);
+      return dMs < selMs || (dMs === selMs && d.seq <= selectedDisp.seq) || d.id === selectedDisp.id;
+    });
+    upToStandalone = standalonePays.filter(x => Date.parse(x.paid_at) <= selMs);
+    recSummaryAmount = upToDisps.filter(d => d.paymentStatus === 'PAID').reduce((sum, d) => sum + Number(d.dispatchValue || 0), 0) +
+      upToStandalone.reduce((sum, x) => sum + Number(x.amount || 0), 0);
+    dueSummaryAmount = Math.max(0, Number(s.net || 0) - recSummaryAmount);
+    recSummaryLabel = t('Received up to this date');
+    dueSummaryLabel = t('Balance remaining as of this date');
+    selectedDispBox = '<div class="inst-highlight-box">' +
+      '<div class="eyebrow">' + esc(t('Dispatch #{n} Receipt', { n: selectedDisp.seq })) + '</div>' +
+      '<div class="detail-grid">' +
+        '<div><small>' + esc(t('Vehicle Number')) + '</small><b>' + esc(selectedDisp.vehicleNumber || '—') + '</b></div>' +
+        '<div><small>' + esc(t('Drop Location')) + '</small><b>' + esc(selectedDisp.dropLocation || '—') + '</b></div>' +
+        '<div><small>' + esc(t('Mobile 1 (Required)')) + '</small><b>' + esc(selectedDisp.driverMobile1 || '—') + '</b></div>' +
+        (selectedDisp.driverMobile2 ? '<div><small>' + esc(t('Mobile 2 (Optional)')) + '</small><b>' + esc(selectedDisp.driverMobile2) + '</b></div>' : '') +
+        '<div><small>' + esc(t('No. of Bags')) + '</small><b>' + count(selectedDisp.bags) + '</b></div>' +
+        '<div><small>' + esc(t('Weight')) + '</small><b>' + count(selectedDisp.weightKg) + ' kg</b></div>' +
+        '<div><small>' + esc(t('Travel Expenses for this Dispatch')) + '</small><b>' + money(selectedDisp.travelExpenses) + '</b></div>' +
+        '<div><small>' + esc(t('Value of the Dispatch')) + '</small><b>' + money(selectedDisp.dispatchValue) + '</b></div>' +
+        '<div><small>' + esc(t('Date & Time')) + '</small><b>' + esc(formatDateTime24(selectedDisp.dispatchedAt)) + '</b></div>' +
+        '<div><small>' + esc(t('Payment Method')) + '</small><b>' + esc(t(selectedDisp.paymentMethod)) + '</b></div>' +
+        '<div><small>' + esc(t('Payment Status')) + '</small><b>' + esc(selectedDisp.paymentStatus) + '</b></div>' +
+        (selectedDisp.paymentReceivedBy ? '<div><small>' + esc(t('Payment Received By')) + '</small><b>' + esc(selectedDisp.paymentReceivedBy) + '</b></div>' : '') +
+        (selectedDisp.notes ? '<div><small>' + esc(t('Notes')) + '</small><b>' + esc(selectedDisp.notes) + '</b></div>' : '') +
+      '</div></div>';
+  }
+  const dispTable = upToDisps.length
+    ? '<div class="form-section"><h3>' + esc(t('Dispatch Details')) + '</h3>' +
+      '<div class="table-wrap"><table class="print-table"><thead><tr>' +
+        '<th>#</th><th>' + esc(t('Vehicle Number')) + '</th><th>' + esc(t('Drop Location')) + '</th>' +
+        '<th>' + esc(t("Driver's Number")) + '</th><th>' + esc(t('Quantity')) + '</th><th>' + esc(t('Travel exp.')) + '</th>' +
+        '<th>' + esc(t('Value')) + '</th><th>' + esc(t('Date & Time')) + '</th><th>' + esc(t('Method')) + '</th>' +
+        '<th>' + esc(t('Status')) + '</th><th>' + esc(t('Received by')) + '</th>' +
+      '</tr></thead><tbody>' +
+      upToDisps.map(d => '<tr><td>#' + d.seq + '</td><td>' + esc(d.vehicleNumber || '—') + '</td><td>' + esc(d.dropLocation || '—') + '</td>' +
+        '<td>' + esc([d.driverMobile1, d.driverMobile2].filter(Boolean).join(', ') || '—') + '</td>' +
+        '<td>' + count(d.bags) + ' / ' + count(d.weightKg) + ' kg</td><td>' + money(d.travelExpenses) + '</td><td>' + money(d.dispatchValue) + '</td>' +
+        '<td>' + esc(formatDateTime24(d.dispatchedAt)) + '</td><td>' + esc(t(d.paymentMethod)) + '</td><td>' + esc(d.paymentStatus) + '</td>' +
+        '<td>' + esc(d.paymentReceivedBy || '—') + '</td></tr>').join('') +
+      '</tbody></table></div></div>'
+    : '';
+  const payTable = upToStandalone.length
+    ? '<div class="form-section"><h3>' + esc(t('Receipt history')) + '</h3>' +
+      '<div class="table-wrap"><table class="print-table"><thead><tr>' +
+        '<th>' + esc(t('Date & Time')) + '</th><th>' + esc(t('Method')) + '</th><th>' + esc(t('Amount')) + '</th><th>' + esc(t('Recorded by')) + '</th><th>' + esc(t('Notes')) + '</th>' +
+      '</tr></thead><tbody>' +
+      upToStandalone.map(x => '<tr><td>' + esc(formatDateTime24(x.paid_at)) + '</td><td>' + esc(t(x.method)) + '</td><td>' + money(x.amount) + '</td><td>' + esc(x.userName || '—') + '</td><td>' + esc(x.notes || '—') + '</td></tr>').join('') +
+      '</tbody></table></div></div>'
+    : '';
+  const titleText = selectedDisp ? t('Dispatch #{n} Receipt', { n: selectedDisp.seq }) + ' · #' + s.id : t('Buyer Slip #{id}', { id: s.id });
+  modal(titleText,
+    modeBar +
+    '<div class="receipt-sheet"><div class="receipt-head"><div><h3>' + esc(S.company.name) + '</h3><div class="small muted">' +
+    esc(selectedDisp ? t('Buyer #{id} · Dispatch #{n}', { id: s.id, n: selectedDisp.seq }) : t('Buyer Slip #{id}', { id: s.id })) +
+    '</div></div><div class="small muted" style="text-align:right"><div>' + esc(timeText(s.saleAt)) + '</div><div><b>' + esc(t(s.status)) + '</b></div></div></div>' +
+    '<div class="detail-grid">' +
+      '<div><small>' + esc(t('Buyer Name')) + '</small><b>' + esc(s.buyer) + '</b></div>' +
+      (s.phone ? '<div><small>' + esc(t('Mobile No.')) + '</small><b>' + esc(s.phone) + '</b></div>' : '') +
+      '<div><small>' + esc(t('Location')) + '</small><b>' + esc(s.location || '—') + '</b></div>' +
+      '<div><small>' + esc(t('Variety')) + '</small><b>' + esc(s.variety) + '</b></div>' +
+      '<div><small>' + esc(t('No. of Bags')) + '</small><b>' + count(s.bags) + '</b></div>' +
+      '<div><small>' + esc(t('Weight/Bag (Kg)')) + '</small><b>' + esc(t('{n} kg', { n: count(s.bagWeight) })) + '</b></div>' +
+      '<div><small>' + esc(t('Extra Kg')) + '</small><b>' + esc(t('{n} kg', { n: count(s.extraKg) })) + '</b></div>' +
+      '<div><small>' + esc(t('Total weight')) + '</small><b>' + esc(t('{n} kg', { n: count(s.totalKg) })) + ' (' + esc(t('{n} qtl', { n: count(s.quintals) })) + ')</b></div>' +
+      '<div><small>' + esc(t('Selling Price')) + '</small><b>' + money(s.price * 100) + '</b></div>' +
+      '<div><small>' + esc(t('Recorded by')) + '</small><b>' + esc(s.employee || '—') + '</b></div>' +
+      '<div><small>' + esc(t('Date & Time')) + '</small><b>' + esc(formatDateTime24(s.saleAt)) + '</b></div>' +
+    '</div>' +
+    '<div class="calc">' +
+      '<div class="calc-row gpv-row"><span>' + esc(t('Gross sale value')) + '</span><b>' + money(s.gross) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(t('Transport Charges/Expenses')) + '</span><b>' + money(s.expenses) + '</b></div>' +
+      '<div class="calc-row total"><span>' + esc(t('Net receivable')) + '</span><b>' + money(s.net) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(recSummaryLabel) + '</span><b>' + money(recSummaryAmount) + '</b></div>' +
+      '<div class="calc-row"><span>' + esc(dueSummaryLabel) + '</span><b>' + money(dueSummaryAmount) + '</b></div>' +
+    '</div>' +
+    selectedDispBox +
+    dispTable +
+    payTable +
+    (s.notes ? '<p class="small muted" style="margin-top:8px">' + esc(t('Notes')) + ': ' + esc(s.notes) + '</p>' : '') +
+    '<div class="receipt-foot small muted"><span>' + esc(t('Recorded by: {name}', { name: s.employee || '—' })) + '</span><span>' + esc(t('Buyer signature: _______________')) + '</span></div></div>' +
+    '<div class="form-actions no-print"><button type="button" class="ghost" data-action="close">' + esc(t('Close')) + '</button>' +
+    btn(t('Print / Save PDF'), 'print-receipt', 'printer', 'primary') + '</div>', true);
+}
+async function saleAuditForm(s) {
+  const data = await api('sales/' + s.id + '/audit');
+  modal(t('Edit history · #{id}', { id: s.id }), data.audit.map(a => {
+    const changes = Array.isArray(a.changes) ? a.changes : [];
+    const detailHtml = a.action === 'Recorded payment'
+      ? '<div class="change">' + money(a.changes.amount) + ' · ' + esc(t(a.changes.method)) + '</div>'
+      : a.action === 'Added dispatch'
+        ? '<div class="change">#' + esc(a.changes.seq) + ' · ' + esc(a.changes.vehicleNumber) + ' · ' + money(a.changes.dispatchValue) + ' · ' + esc(a.changes.paymentStatus) + '</div>'
+        : a.action === 'Deleted dispatch'
+          ? '<div class="change">#' + esc(a.changes.seq) + ' · ' + esc(a.changes.vehicleNumber) + ' · ' + money(a.changes.dispatchValue) + '</div>'
+          : changes.map(c => '<div class="change"><b>' + esc(t(fieldNames[c.field] || c.field)) + '</b> · ' +
+              esc(changeValue(c.field, c.old)) + ' → ' + esc(changeValue(c.field, c.new)) + '</div>').join('');
+    return '<div class="history-item"><b>' + esc(t(a.action)) + '</b><div class="muted small">' + esc(a.userName) + ' · ' + esc(timeText(a.at)) + '</div>' + detailHtml + '</div>';
+  }).join('') || empty(t('No history'), t('No changes have been recorded.')));
+}
 function salePaymentForm(s) {
   modal(t('Record mill receipt'),
-    '<p class="muted">' + esc(t('Dispatch #{id}', { id: s.id })) + ' · ' + esc(s.buyer) + '</p><div class="calc"><div class="calc-row"><span>' + esc(t('Net receivable')) + '</span><b>' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">' +
+      '<p class="muted" style="margin:0">' + esc(t('Buyer #{id}', { id: s.id })) + ' · ' + esc(s.buyer) + '</p>' +
+      btn(t('Print Receipt'), 'sale-receipt', 'printer', 'secondary', 'data-id="' + s.id + '"') +
+    '</div><div class="calc"><div class="calc-row"><span>' + esc(t('Net receivable')) + '</span><b>' +
     money(s.net) + '</b></div><div class="calc-row"><span>' + esc(t('Received')) + '</span><b>' + money(s.received) +
     '</b></div><div class="calc-row total"><span>' + esc(t('Pending')) + '</span><b>' + money(s.due) + '</b></div></div>' +
     (s.due > 0 ? '<form id="sale-payment-form" data-id="' + s.id + '"><div class="form-section"><h3>' + esc(t('Record payment received')) + '</h3><div class="form-grid">' +
@@ -2486,13 +2679,7 @@ function resultsOnly() {
   if (farmers) farmers.innerHTML = farmersTable();
   if (adminTraders) adminTraders.innerHTML = adminTradersTable(filteredAdminCompanies());
   if (binRes) binRes.innerHTML = binTableHtml();
-  if (sales) {
-    const q = S.query.toLowerCase();
-    const rows = S.sales.filter(s => saleMatchQuery(s, q))
-      .sort((a, b) => Date.parse(b.saleAt) - Date.parse(a.saleAt));
-    sales.innerHTML = rows.length ? '<div class="cards">' + rows.map(saleCard).join('') + '</div>' :
-      '<div class="panel">' + empty(t('No matching buyers'), t('Try another search.')) + '</div>';
-  }
+  if (sales) sales.innerHTML = saleCardResults();
 }
 function teamForm() {
   modal(t('Add team member'), '<form id="team-form"><div class="form-grid">' +
@@ -2675,6 +2862,17 @@ document.addEventListener('click', async e => {
         S.purchaseGridCols = Number(el.dataset.value) === 3 ? 3 : 2;
         setStoredPref('pl_grid_cols', S.purchaseGridCols);
         render(); break;
+      case 'set-sales-view':
+        S.salesView = el.dataset.value === 'list' ? 'list' : 'grid';
+        setStoredPref('pl_sales_view', S.salesView);
+        render(); break;
+      case 'set-sales-grid-cols':
+        S.salesGridCols = Number(el.dataset.value) === 3 ? 3 : 2;
+        setStoredPref('pl_sales_grid_cols', S.salesGridCols);
+        render(); break;
+      case 'sale-receipt': { const s = S.sales.find(x => x.id === id); if (s) saleReceiptForm(s, null); break; }
+      case 'print-disp-receipt': { const s = S.sales.find(x => x.id === id); if (s) saleReceiptForm(s, Number(el.dataset.dispId)); break; }
+      case 'sale-audit': { const s = S.sales.find(x => x.id === id); if (s) await saleAuditForm(s); break; }
       case 'print-receipt': window.print(); break;
       case 'audit': if (p) await auditForm(p); break;
       case 'detail': if (p) detailForm(p); break;

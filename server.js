@@ -664,6 +664,10 @@ function formatDispatchPaymentNote(d) {
   if (d.notes) parts.push(d.notes);
   return parts.join(' · ').slice(0, 500);
 }
+async function saleAudit(saleId, uid, action, changes) {
+  await db.run('INSERT INTO sale_audit(sale_id,user_id,at,action,changes) VALUES(?,?,?,?,?)',
+    [saleId, uid, now(), action, JSON.stringify(changes)]);
+}
 async function insertSaleDispatch(saleId, companyId, uid, item, seq) {
   const d = normalizeSaleDispatch(item, seq);
   const stamp = now();
@@ -688,6 +692,10 @@ async function insertSaleDispatch(saleId, companyId, uid, item, seq) {
     );
     await db.run('UPDATE sale_dispatches SET payment_id=? WHERE id=?', [payId, dispId]);
   }
+  await saleAudit(saleId, uid, 'Added dispatch', {
+    seq: d.seq, vehicleNumber: d.vehicleNumber, dropLocation: d.dropLocation,
+    bags: d.bags, weightKg: d.weightKg, dispatchValue: d.dispatchValue, paymentStatus: d.paymentStatus
+  });
   return dispId;
 }
 async function serializeSalesBatch(sRows) {
@@ -771,6 +779,7 @@ async function writeSalePayment(id, uid, body, opts = {}) {
   const notes = typeof body.notes === 'string' ? body.notes.slice(0, 500) : '';
   const paymentId = await db.insert('INSERT INTO sale_payments(sale_id,user_id,amount,paid_at,method,notes,request_key) VALUES(?,?,?,?,?,?,?)',
     [id, uid, amount, at, method, notes, key]);
+  await saleAudit(id, uid, 'Recorded payment', { amount, paidAt: at, method, notes });
   const actor = (await db.get('SELECT name FROM users WHERE id=?', [uid])).name;
   const buyer = JSON.parse(s.details).buyer;
   await notify(s.company_id, 'payment', 'Mill receipt recorded', inr(amount) + ' received from ' + buyer + ' (' + method + ') by ' + actor + (notes ? ' · ' + notes : ''), 'sale', id);
@@ -2576,12 +2585,16 @@ async function api(req, res, url) {
     metrics.recordBusiness('sales.created', 'success');
     return json(res, 201, { id });
   }
-  const sm = /^\/api\/sales\/(\d+)(?:\/(payments|dispatches)(?:\/(\d+))?)?$/.exec(route);
+  const sm = /^\/api\/sales\/(\d+)(?:\/(payments|dispatches|audit)(?:\/(\d+))?)?$/.exec(route);
   if (sm) {
     const id = Number(sm[1]);
     await getSale(id, c.id);
     const sub = sm[2];
     const dispId = sm[3] ? Number(sm[3]) : null;
+    if (sub === 'audit' && method === 'GET') {
+      const rows = await db.all('SELECT a.*, u.name AS "userName" FROM sale_audit a JOIN users u ON u.id=a.user_id WHERE sale_id=? ORDER BY a.id DESC', [id]);
+      return json(res, 200, { audit: rows.map(x => ({ ...x, changes: (() => { try { return JSON.parse(x.changes || '[]'); } catch { return []; } })() })) });
+    }
     if (sub === 'payments' && method === 'POST') {
       const b = await readBody(req);
       await transaction(async () => {
@@ -2642,6 +2655,23 @@ async function api(req, res, url) {
             dispId, id
           ]
         );
+        const dispChecks = [
+          ['vehicleNumber', existing.vehicle_number || '', d.vehicleNumber],
+          ['dropLocation', existing.drop_location || '', d.dropLocation],
+          ['driverMobile1', existing.driver_mobile_1 || '', d.driverMobile1],
+          ['driverMobile2', existing.driver_mobile_2 || '', d.driverMobile2],
+          ['bags', Number(existing.bags || 0), d.bags],
+          ['weightKg', Number(existing.weight_kg || 0), d.weightKg],
+          ['travelExpenses', Number(existing.travel_expenses || 0), d.travelExpenses],
+          ['dispatchValue', Number(existing.dispatch_value || 0), d.dispatchValue],
+          ['dispatchedAt', existing.dispatched_at || '', d.dispatchedAt],
+          ['paymentMethod', existing.payment_method || '', d.paymentMethod],
+          ['paymentStatus', existing.payment_status || '', d.paymentStatus],
+          ['paymentReceivedBy', existing.payment_received_by || '', d.paymentReceivedBy],
+          ['notes', existing.notes || '', d.notes]
+        ];
+        const dispChanges = dispChecks.filter(([, o, n]) => String(o) !== String(n)).map(([field, o, n]) => ({ field, old: o, new: n }));
+        if (dispChanges.length) await saleAudit(id, u.id, 'Edited dispatch #' + existing.seq, dispChanges);
       });
       cache.invalidateCompany(c.id); cache.invalidateAdmin();
       return json(res, 200, { ok: true });
@@ -2670,6 +2700,7 @@ async function api(req, res, url) {
             paymentReceivedBy: existing.payment_received_by || ''
           }
         );
+        await saleAudit(id, u.id, 'Deleted dispatch', { seq: Number(existing.seq), vehicleNumber: existing.vehicle_number || '', dispatchValue: Number(existing.dispatch_value || 0) });
         await db.run('DELETE FROM sale_dispatches WHERE id=? AND sale_id=?', [dispId, id]);
       });
       cache.invalidateCompany(c.id); cache.invalidateAdmin();
@@ -2680,16 +2711,19 @@ async function api(req, res, url) {
         await db.lockRow('sales', id, c.id);
         const current = await getSale(id, c.id);
         const full = await serializeSale(current);
+        const auditRows = (await db.all('SELECT a.*, u.name AS "userName" FROM sale_audit a JOIN users u ON u.id=a.user_id WHERE sale_id=? ORDER BY a.id DESC', [id]))
+          .map(x => ({ ...x, changes: (() => { try { return JSON.parse(x.changes || '[]'); } catch { return []; } })() }));
         await logDeletedRecord(
           c.id, 'sale', id,
           'Buyer #' + id + ' · ' + full.buyer,
           full.variety + ' · ' + full.bags + ' bags · Net ' + inr(full.net),
           u,
-          full
+          { ...full, audit: auditRows }
         );
         await db.run('DELETE FROM sale_dispatches WHERE sale_id=?', [id]);
         await db.run('DELETE FROM sale_payments WHERE sale_id=?', [id]);
         await db.run('DELETE FROM sale_requests WHERE sale_id=?', [id]);
+        await db.run('DELETE FROM sale_audit WHERE sale_id=?', [id]);
         await db.run('DELETE FROM sales WHERE id=? AND company_id=?', [id, c.id]);
         await notify(c.id, 'admin', 'Buyer deleted', 'Buyer #' + id + ' (' + full.buyer + ') deleted by ' + u.name, 'bin', id);
       });
@@ -2706,7 +2740,10 @@ async function api(req, res, url) {
         const old = JSON.parse(current.details);
         const settings = { ...c.settings, varieties: [...new Set([...c.settings.varieties, old.variety])] };
         const updated = calculateSale(b, settings);
+        const sLabels = ['buyer','location','phone','buyerEmail','vehicle','notes','price','bags','bagWeight','extraKg','variety','transport','saleAt'];
+        const changedList = sLabels.filter(k => (old[k] ?? '') !== (updated[k] ?? '')).map(k => ({ field: k, old: old[k] ?? '', new: updated[k] ?? '' }));
         await db.run('UPDATE sales SET details=?, revision=revision+1 WHERE id=?', [JSON.stringify(updated), id]);
+        if (changedList.length) await saleAudit(id, u.id, 'Edited buyer', changedList);
         if (Array.isArray(b.dispatches) && b.dispatches.length > 0) {
           const maxRow = await db.get('SELECT COALESCE(MAX(seq),0) AS n FROM sale_dispatches WHERE sale_id=?', [id]);
           let nextSeq = Number(maxRow?.n || 0);

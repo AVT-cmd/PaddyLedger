@@ -309,6 +309,15 @@ const PG_DDL = [
   `CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id)`,
   `CREATE INDEX IF NOT EXISTS sales_company_id ON sales(company_id, id DESC)`,
   `CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id)`,
+  `CREATE TABLE IF NOT EXISTS sale_audit (
+    id SERIAL PRIMARY KEY,
+    sale_id INTEGER NOT NULL REFERENCES sales(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    changes TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS sale_audit_sale ON sale_audit(sale_id)`,
   `CREATE INDEX IF NOT EXISTS sale_dispatches_sale ON sale_dispatches(sale_id)`,
   `CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)`,
   `CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires)`,
@@ -541,6 +550,15 @@ const SQLITE_DDL = `
   CREATE INDEX IF NOT EXISTS sales_company ON sales(company_id);
   CREATE INDEX IF NOT EXISTS sales_company_id ON sales(company_id, id DESC);
   CREATE INDEX IF NOT EXISTS sale_payments_sale ON sale_payments(sale_id);
+  CREATE TABLE IF NOT EXISTS sale_audit (
+    id INTEGER PRIMARY KEY,
+    sale_id INTEGER NOT NULL REFERENCES sales(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    changes TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS sale_audit_sale ON sale_audit(sale_id);
   CREATE INDEX IF NOT EXISTS sale_dispatches_sale ON sale_dispatches(sale_id);
   CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
