@@ -35,6 +35,7 @@ const TABLES_IN_ORDER = [
   { name: 'sale_payments', pk: 'id' },
   { name: 'sale_dispatches', pk: 'id' },
   { name: 'sale_requests', pk: null },
+  { name: 'deleted_records', pk: 'id' },
   { name: 'notifications', pk: 'id' },
   { name: 'platform_settings', pk: null },
   { name: 'email_logs', pk: 'id' },

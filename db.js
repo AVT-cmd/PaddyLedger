@@ -68,9 +68,11 @@ const PG_DDL = [
     password TEXT NOT NULL,
     role TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
-    pin_hash TEXT NOT NULL DEFAULT ''
+    pin_hash TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT
   )`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TEXT`,
   `CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id),
@@ -321,6 +323,21 @@ const PG_DDL = [
   `CREATE INDEX IF NOT EXISTS msp_utr ON manual_subscription_payments(utr_number)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS msp_reqkey ON manual_subscription_payments(company_id, request_key) WHERE request_key <> ''`,
   `CREATE INDEX IF NOT EXISTS spa_payment ON subscription_payment_audit(payment_id, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS deleted_records (
+    id SERIAL PRIMARY KEY,
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    deleted_by INTEGER REFERENCES users(id),
+    deleted_by_name TEXT NOT NULL,
+    deleted_by_role TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL,
+    snapshot TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS deleted_records_company ON deleted_records(company_id, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS deleted_records_type ON deleted_records(company_id, entity_type, id DESC)`,
   `CREATE INDEX IF NOT EXISTS spa_company ON subscription_payment_audit(company_id, id DESC)`
 ];
 
@@ -334,7 +351,7 @@ const SQLITE_DDL = `
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, company_id INTEGER REFERENCES companies(id),
     name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL,
-    active INTEGER NOT NULL DEFAULT 1, pin_hash TEXT NOT NULL DEFAULT ''
+    active INTEGER NOT NULL DEFAULT 1, pin_hash TEXT NOT NULL DEFAULT '', deleted_at TEXT
   );
   CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
@@ -536,6 +553,21 @@ const SQLITE_DDL = `
   CREATE INDEX IF NOT EXISTS msp_utr ON manual_subscription_payments(utr_number);
   CREATE UNIQUE INDEX IF NOT EXISTS msp_reqkey ON manual_subscription_payments(company_id, request_key) WHERE request_key <> '';
   CREATE INDEX IF NOT EXISTS spa_payment ON subscription_payment_audit(payment_id, id DESC);
+  CREATE TABLE IF NOT EXISTS deleted_records (
+    id INTEGER PRIMARY KEY,
+    company_id INTEGER NOT NULL REFERENCES companies(id),
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    deleted_by INTEGER REFERENCES users(id),
+    deleted_by_name TEXT NOT NULL,
+    deleted_by_role TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL,
+    snapshot TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS deleted_records_company ON deleted_records(company_id, id DESC);
+  CREATE INDEX IF NOT EXISTS deleted_records_type ON deleted_records(company_id, entity_type, id DESC);
   CREATE INDEX IF NOT EXISTS spa_company ON subscription_payment_audit(company_id, id DESC);
 `;
 
@@ -552,6 +584,8 @@ function migrateSqliteSchema(conn) {
     conn.exec("ALTER TABLE purchases ADD COLUMN commitments TEXT NOT NULL DEFAULT '[]'");
   if (!conn.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'pin_hash'))
     conn.exec("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''");
+  if (!conn.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'deleted_at'))
+    conn.exec("ALTER TABLE users ADD COLUMN deleted_at TEXT");
   const payCols = conn.prepare('PRAGMA table_info(payments)').all().map(c => c.name);
   if (!payCols.includes('gross_amount')) conn.exec('ALTER TABLE payments ADD COLUMN gross_amount INTEGER NOT NULL DEFAULT 0');
   if (!payCols.includes('cc_applicable')) conn.exec('ALTER TABLE payments ADD COLUMN cc_applicable INTEGER NOT NULL DEFAULT 0');

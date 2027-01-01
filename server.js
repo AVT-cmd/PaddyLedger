@@ -103,7 +103,7 @@ async function makeUser(companyId, name, mail, pass, role, pin = '') {
 async function resolveActor(req, cid, currentUser, body) {
   const actorId = body && body.actedBy ? Number(body.actedBy) : currentUser.id;
   if (!Number.isInteger(actorId) || actorId < 1) fail(400, 'Select an active employee.');
-  const actor = await db.get('SELECT * FROM users WHERE id=? AND company_id=? AND active=1', [actorId, cid]);
+  const actor = await db.get('SELECT * FROM users WHERE id=? AND company_id=? AND active=1 AND deleted_at IS NULL', [actorId, cid]);
   if (!actor) fail(400, 'Select an active employee.');
   let expectedHash = actor.pin_hash || '';
   if (!expectedHash && actor.role === 'owner') {
@@ -291,6 +291,41 @@ const inr = paise => '₹' + (Number(paise || 0) / 100).toLocaleString('en-IN', 
 async function notify(companyId, category, title, body, refType = '', refId = null) {
   await db.run('INSERT INTO notifications(company_id,category,title,body,ref_type,ref_id,created_at,is_read) VALUES(?,?,?,?,?,?,?,0)',
     [companyId ?? null, category, String(title).slice(0, 120), String(body).slice(0, 500), refType, refId ?? null, now()]);
+}
+async function logDeletedRecord(companyId, entityType, entityId, title, summary, actor, snapshot) {
+  await db.run(
+    `INSERT INTO deleted_records(company_id, entity_type, entity_id, title, summary, deleted_by, deleted_by_name, deleted_by_role, deleted_at, snapshot)
+     VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    [
+      companyId,
+      String(entityType || '').slice(0, 40),
+      Number(entityId || 0),
+      String(title || '').slice(0, 200),
+      String(summary || '').slice(0, 500),
+      actor?.id ?? null,
+      String(actor?.name || actor?.email || 'Unknown').slice(0, 160),
+      String(actor?.role || '').slice(0, 40),
+      now(),
+      JSON.stringify(snapshot || {})
+    ]
+  );
+}
+function serializeBinRow(r) {
+  let snap = {};
+  try { snap = JSON.parse(r.snapshot || '{}'); } catch {}
+  return {
+    id: r.id,
+    companyId: r.company_id,
+    entityType: r.entity_type,
+    entityId: Number(r.entity_id),
+    title: r.title,
+    summary: r.summary || '',
+    deletedBy: r.deleted_by || null,
+    deletedByName: r.deleted_by_name || '—',
+    deletedByRole: r.deleted_by_role || '',
+    deletedAt: r.deleted_at,
+    snapshot: snap
+  };
 }
 async function paid(id) {
   const row = await db.get('SELECT COALESCE(SUM(amount),0) AS n FROM payments WHERE purchase_id=?', [id]);
@@ -823,7 +858,7 @@ async function sessionUser(req) {
   if (!token) return null;
   const hash = security.hashToken(token);
   const q = `SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
-    WHERE s.token=? AND s.expires>? AND u.active=1`;
+    WHERE s.token=? AND s.expires>? AND u.active=1 AND u.deleted_at IS NULL`;
   let u = await db.get(q, [hash, Date.now()]);
   if (!u && db.engine === 'blob-sqlite') {
     await db.sync();
@@ -1246,12 +1281,12 @@ async function api(req, res, url) {
     await checkRateLimit(req, 'login_ip', 15, 60000);
     const b = await readBody(req), mail = email(b.email);
     await checkRateLimit(req, 'login_email', 10, 60000, mail);
-    let u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
+    let u = await db.get('SELECT * FROM users WHERE email=? AND active=1 AND deleted_at IS NULL', [mail]);
     if (!u && db.engine === 'blob-sqlite') {
       await db.sync();
-      u = await db.get('SELECT * FROM users WHERE email=? AND active=1', [mail]);
+      u = await db.get('SELECT * FROM users WHERE email=? AND active=1 AND deleted_at IS NULL', [mail]);
     }
-    if (typeof b.password !== 'string' || b.password.length > 200 || !u || !await verifyPassword(b.password, u.password)) {
+    if (typeof b.password !== 'string' || b.password.length > 200 || !u || u.deleted_at || !await verifyPassword(b.password, u.password)) {
       metrics.recordAuth('login', 'failure');
       fail(401, 'Incorrect email or password.');
     }
@@ -1265,7 +1300,7 @@ async function api(req, res, url) {
   if (route === '/api/recover/request' && method === 'POST') {
     await checkRateLimit(req, 'recover_req', 5, 15 * 60000);
     const b = await readBody(req), mail = email(b.email);
-    const u = await db.get('SELECT id, company_id, name, email, role FROM users WHERE email=? AND active=1', [mail]);
+    const u = await db.get('SELECT id, company_id, name, email, role FROM users WHERE email=? AND active=1 AND deleted_at IS NULL', [mail]);
     if (u && b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
     const genericMsg = 'If an active account exists for this email, a 6-digit verification code has been sent.';
     if (u) {
@@ -1295,7 +1330,7 @@ async function api(req, res, url) {
     const b = await readBody(req), mail = email(b.email), pass = password(b.password);
     const rawCode = typeof b.code === 'string' ? b.code.trim() : '';
     if (!/^\d{6}$/.test(rawCode)) fail(400, 'Enter the 6-digit verification code sent to your email.');
-    const u = await db.get('SELECT id, role FROM users WHERE email=? AND active=1', [mail]);
+    const u = await db.get('SELECT id, role FROM users WHERE email=? AND active=1 AND deleted_at IS NULL', [mail]);
     if (!u) fail(400, 'Verification code is invalid or expired. Request a new code.');
     if (b.portal === 'admin' && u.role !== 'admin') fail(403, 'Platform admin account required for the Admin Portal.');
     const resetRow = await db.get(
@@ -1447,7 +1482,7 @@ async function api(req, res, url) {
       if (!companyRows.length) return [];
       const [allOwners, allTeamStats, allPurchasesRaw, allSalesRaw, allPending] = await Promise.all([
         db.all("SELECT company_id, id, name, email FROM users WHERE role='owner' AND company_id IS NOT NULL ORDER BY id"),
-        db.all('SELECT company_id, COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id IS NOT NULL GROUP BY company_id'),
+        db.all('SELECT company_id, COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id IS NOT NULL AND deleted_at IS NULL GROUP BY company_id'),
         db.all('SELECT * FROM purchases ORDER BY id DESC'),
         db.all('SELECT * FROM sales ORDER BY id DESC'),
         db.all('SELECT company_id, COUNT(*) AS n FROM subscription_requests WHERE resolved=0 GROUP BY company_id')
@@ -1477,7 +1512,7 @@ async function api(req, res, url) {
     const summarizeCompany = async cRow => {
       const [ownerRow, teamCounts, pRowsRaw, sRowsRaw, pendingRequestsRow] = await Promise.all([
         db.get("SELECT id,name,email FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", [cRow.id]),
-        db.get('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id=?', [cRow.id]),
+        db.get('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM users WHERE company_id=? AND deleted_at IS NULL', [cRow.id]),
         db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [cRow.id]),
         db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [cRow.id]),
         db.get('SELECT COUNT(*) AS n FROM subscription_requests WHERE company_id=? AND resolved=0', [cRow.id])
@@ -1676,7 +1711,7 @@ async function api(req, res, url) {
       const recentSalesRaw = await db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC LIMIT 10', [cid]);
       return json(res, 200, {
         company: await summarizeCompany(cRow),
-        team: await db.all('SELECT id,name,email,role,active FROM users WHERE company_id=? ORDER BY id', [cid]),
+        team: await db.all('SELECT id,name,email,role,active FROM users WHERE company_id=? AND deleted_at IS NULL ORDER BY id', [cid]),
         recentPurchases: await serializePurchasesBatch(recentPurchasesRaw),
         recentSales: await serializeSalesBatch(recentSalesRaw),
         payments: (await db.all('SELECT * FROM subscription_payments WHERE company_id=? ORDER BY id DESC LIMIT 30', [cid])).map(p => ({ ...p, amount: Number(p.amount || 0) })),
@@ -1810,13 +1845,14 @@ async function api(req, res, url) {
   const c = await company(u.company_id);
   if (!c || !c.active) fail(403, 'Company account is suspended.');
   if (route === '/api/data' && method === 'GET') {
-    const [purchasesRaw, salesRaw, teamRows, requests, notifications, emails] = await Promise.all([
+    const [purchasesRaw, salesRaw, teamRows, requests, notifications, emails, binRows] = await Promise.all([
       db.all('SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC', [c.id]),
       db.all('SELECT * FROM sales WHERE company_id=? ORDER BY id DESC', [c.id]),
-      db.all('SELECT id,name,email,role,active,pin_hash FROM users WHERE company_id=? ORDER BY id', [c.id]),
+      db.all('SELECT id,name,email,role,active,pin_hash FROM users WHERE company_id=? AND deleted_at IS NULL ORDER BY id', [c.id]),
       db.all('SELECT * FROM subscription_requests WHERE company_id=? ORDER BY id DESC', [c.id]),
       db.all('SELECT * FROM notifications WHERE company_id=? ORDER BY id DESC LIMIT 50', [c.id]),
-      db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30', [c.id])
+      db.all('SELECT id,company_id,view_token,event_type,recipients,subject,status,error,created_at,sent_at FROM email_logs WHERE company_id=? ORDER BY id DESC LIMIT 30', [c.id]),
+      db.all('SELECT * FROM deleted_records WHERE company_id=? ORDER BY id DESC LIMIT 200', [c.id])
     ]);
     const [purchases, sales] = await Promise.all([
       serializePurchasesBatch(purchasesRaw),
@@ -1849,8 +1885,23 @@ async function api(req, res, url) {
       'SELECT * FROM subscription_payment_audit WHERE company_id=? ORDER BY id DESC LIMIT 50',
       [c.id]
     )).map(a => ({ ...a, details: (() => { try { return JSON.parse(a.details || '{}'); } catch { return {}; } })() }));
+    const bin = binRows.map(serializeBinRow);
     const bankDetails = await getBankDetails();
-    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans, bankDetails, subscriptionPricing: { trialDays: TRIAL_DAYS, plans }, manualPayments, subscriptionAudit });
+    return json(res, 200, { user: publicUser(u), company: c, purchases, sales, team, requests, notifications, emails, plans, bankDetails, subscriptionPricing: { trialDays: TRIAL_DAYS, plans }, manualPayments, subscriptionAudit, bin });
+  }
+  if (route === '/api/bin' && method === 'GET') {
+    const page = Math.max(1, Number(url.searchParams.get('page') || 1) || 1);
+    const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 100) || 100));
+    const typeFilter = String(url.searchParams.get('type') || '').trim().toLowerCase();
+    const search = String(url.searchParams.get('search') || '').trim().toLowerCase();
+    const rows = await db.all('SELECT * FROM deleted_records WHERE company_id=? ORDER BY id DESC', [c.id]);
+    let all = rows.map(serializeBinRow);
+    if (typeFilter && typeFilter !== 'all') all = all.filter(r => r.entityType === typeFilter);
+    if (search) all = all.filter(r => [r.title, r.summary, r.entityType, r.deletedByName, r.deletedAt].some(x => String(x || '').toLowerCase().includes(search)));
+    const total = all.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const items = all.slice((page - 1) * limit, page * limit);
+    return json(res, 200, { items, total, page, limit, totalPages });
   }
   if (route === '/api/subscription/payments' && method === 'POST') {
     owner(u);
@@ -2090,30 +2141,58 @@ async function api(req, res, url) {
       if (targetId === u.id) fail(400, 'You cannot change your own role.');
       const role = String(b.role).trim();
       if (!TEAM_ROLES.has(role)) fail(400, 'Select a valid team role (Employee or Co-owner).');
-      const r = await db.run("UPDATE users SET role=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')",
+      const r = await db.run("UPDATE users SET role=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner') AND deleted_at IS NULL",
         [role, targetId, c.id]);
       if (!r.changes) fail(404, 'Team member not found.');
       cache.invalidateCompany(c.id); cache.invalidateAdmin();
       return json(res, 200, { ok: true, role });
     }
     if (b.pin !== undefined) {
-      const r = await db.run("UPDATE users SET pin_hash=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')",
+      const r = await db.run("UPDATE users SET pin_hash=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner') AND deleted_at IS NULL",
         [await hashPassword(pinCode(String(b.pin))), targetId, c.id]);
       if (!r.changes) fail(404, 'Team member not found.');
       return json(res, 200, { ok: true });
     }
     if (b.password) {
-      const r = await db.run("UPDATE users SET password=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')",
+      const r = await db.run("UPDATE users SET password=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner') AND deleted_at IS NULL",
         [await hashPassword(password(b.password)), targetId, c.id]);
       if (!r.changes) fail(404, 'Team member not found.');
       await db.run('DELETE FROM sessions WHERE user_id=?', [targetId]);
       return json(res, 200, { ok: true });
     }
     if (targetId === u.id && !b.active) fail(400, 'You cannot disable your own account.');
-    const r = await db.run("UPDATE users SET active=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner')", [b.active ? 1 : 0, targetId, c.id]);
+    const r = await db.run("UPDATE users SET active=? WHERE id=? AND company_id=? AND role IN ('employee','co_owner') AND deleted_at IS NULL", [b.active ? 1 : 0, targetId, c.id]);
     if (!r.changes) fail(404, 'Team member not found.');
     if (!b.active) await db.run('DELETE FROM sessions WHERE user_id=?', [targetId]);
     cache.invalidateCompany(c.id); cache.invalidateAdmin();
+    return json(res, 200, { ok: true });
+  }
+  if (teamMatch && method === 'DELETE') {
+    owner(u);
+    const targetId = Number(teamMatch[1]);
+    if (targetId === u.id) fail(400, 'You cannot delete your own account.');
+    await transaction(async () => {
+      const target = await db.get(
+        "SELECT id,name,email,role,active,pin_hash FROM users WHERE id=? AND company_id=? AND role IN ('employee','co_owner') AND deleted_at IS NULL",
+        [targetId, c.id]
+      );
+      if (!target) fail(404, 'Team member not found.');
+      const stamp = now();
+      const archivedEmail = 'deleted_' + target.id + '_' + Date.now() + '_' + target.email;
+      await logDeletedRecord(
+        c.id, 'employee', target.id, target.name,
+        (target.role === 'co_owner' ? 'Co-owner' : 'Employee') + ' · ' + target.email,
+        u,
+        { id: target.id, name: target.name, email: target.email, role: target.role, active: Boolean(target.active), hasPin: Boolean(target.pin_hash), deletedAt: stamp }
+      );
+      await db.run('DELETE FROM sessions WHERE user_id=?', [target.id]);
+      await db.run('UPDATE password_resets SET used=1 WHERE user_id=? AND used=0', [target.id]);
+      await db.run("UPDATE users SET active=0, deleted_at=?, pin_hash='', email=? WHERE id=? AND company_id=?",
+        [stamp, archivedEmail, target.id, c.id]);
+      await notify(c.id, 'admin', 'Team member deleted', target.name + ' (' + target.email + ') deleted by ' + u.name, 'bin', target.id);
+    });
+    cache.invalidateCompany(c.id); cache.invalidateAdmin();
+    metrics.recordBusiness('team.deleted', 'success');
     return json(res, 200, { ok: true });
   }
   if (route === '/api/purchases' && method === 'POST') {
@@ -2362,11 +2441,54 @@ async function api(req, res, url) {
         const inst = await db.get('SELECT * FROM purchase_installments WHERE id=? AND purchase_id=?', [instParam, id]);
         if (!inst) fail(404, 'Installment not found.');
         if (inst.status === 'PAID') fail(400, 'Paid installments cannot be deleted.');
+        const current = await getPurchase(id, c.id);
+        const d = JSON.parse(current.details);
+        await logDeletedRecord(
+          c.id, 'installment', instParam,
+          'Installment #' + inst.seq + ' · ' + d.farmer,
+          'Purchase #' + id + ' · ' + inr(inst.net_amount) + ' (' + inst.method + ', ' + inst.status + ')',
+          actor,
+          {
+            id: inst.id, purchaseId: id, farmer: d.farmer,
+            farmerId: d.farmerId || farmerIdFromPhone(d.phone || ''),
+            seq: Number(inst.seq), amount: Number(inst.amount || 0),
+            ccApplicable: Boolean(inst.cc_applicable), ccPercent: Number(inst.cc_percent || 0),
+            ccAmount: Number(inst.cc_amount || 0), netAmount: Number(inst.net_amount || 0),
+            method: inst.method, status: inst.status, scheduledAt: inst.scheduled_at, notes: inst.notes || ''
+          }
+        );
         await db.run('DELETE FROM purchase_installments WHERE id=?', [instParam]);
         await recalcPurchaseTotals(id);
         await audit(id, actor.id, 'Deleted installment', { seq: inst.seq, amount: Number(inst.amount || 0) });
       });
       cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      return json(res, 200, { ok: true });
+    }
+    if (!sub && method === 'DELETE') {
+      const b = await readBody(req);
+      const actor = await resolveActor(req, c.id, u, b);
+      await transaction(async () => {
+        await db.lockRow('purchases', id, c.id);
+        const current = await getPurchase(id, c.id);
+        const serialized = await serializePurchase(current);
+        const auditRows = (await db.all('SELECT a.*, u.name AS "userName" FROM audit a JOIN users u ON u.id=a.user_id WHERE purchase_id=? ORDER BY a.id DESC', [id]))
+          .map(x => ({ ...x, changes: (() => { try { return JSON.parse(x.changes || '[]'); } catch { return []; } })() }));
+        await logDeletedRecord(
+          c.id, 'purchase', id,
+          'Purchase #' + id + ' · ' + serialized.farmer,
+          serialized.variety + ' · ' + serialized.bags + ' bags' + (serialized.extraKg ? ' + ' + serialized.extraKg + ' kg' : '') + ' · GPV ' + inr(serialized.gross) + ' · Net ' + inr(serialized.net),
+          actor,
+          { ...serialized, audit: auditRows }
+        );
+        await db.run('DELETE FROM purchase_installments WHERE purchase_id=?', [id]);
+        await db.run('DELETE FROM payments WHERE purchase_id=?', [id]);
+        await db.run('DELETE FROM purchase_requests WHERE purchase_id=?', [id]);
+        await db.run('DELETE FROM audit WHERE purchase_id=?', [id]);
+        await db.run('DELETE FROM purchases WHERE id=? AND company_id=?', [id, c.id]);
+        await notify(c.id, 'admin', 'Purchase deleted', 'Purchase #' + id + ' (' + serialized.farmer + ') deleted by ' + actor.name, 'bin', id);
+      });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      metrics.recordBusiness('purchases.deleted', 'success');
       return json(res, 200, { ok: true });
     }
     if (sub === 'audit' && method === 'GET') {
@@ -2530,9 +2652,49 @@ async function api(req, res, url) {
         const existing = await db.get('SELECT * FROM sale_dispatches WHERE id=? AND sale_id=?', [dispId, id]);
         if (!existing) fail(404, 'Dispatch not found.');
         if (existing.payment_status === 'PAID') fail(400, 'Cannot delete a PAID dispatch. Change status to DUE first.');
+        const saleRow = await getSale(id, c.id);
+        const sd = JSON.parse(saleRow.details);
+        await logDeletedRecord(
+          c.id, 'dispatch', dispId,
+          'Dispatch #' + existing.seq + ' · ' + (existing.vehicle_number || sd.buyer),
+          sd.buyer + ' · ' + (existing.drop_location || '') + ' · ' + Number(existing.bags || 0) + ' bags · ' + inr(existing.dispatch_value),
+          u,
+          {
+            id: existing.id, saleId: id, buyer: sd.buyer, seq: Number(existing.seq),
+            vehicleNumber: existing.vehicle_number || '', dropLocation: existing.drop_location || '',
+            driverMobile1: existing.driver_mobile_1 || '', driverMobile2: existing.driver_mobile_2 || '',
+            bags: Number(existing.bags || 0), weightKg: Number(existing.weight_kg || 0),
+            travelExpenses: Number(existing.travel_expenses || 0), dispatchValue: Number(existing.dispatch_value || 0),
+            dispatchedAt: existing.dispatched_at, notes: existing.notes || '',
+            paymentMethod: existing.payment_method, paymentStatus: existing.payment_status,
+            paymentReceivedBy: existing.payment_received_by || ''
+          }
+        );
         await db.run('DELETE FROM sale_dispatches WHERE id=? AND sale_id=?', [dispId, id]);
       });
       cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      return json(res, 200, { ok: true });
+    }
+    if (!sub && method === 'DELETE') {
+      await transaction(async () => {
+        await db.lockRow('sales', id, c.id);
+        const current = await getSale(id, c.id);
+        const full = await serializeSale(current);
+        await logDeletedRecord(
+          c.id, 'sale', id,
+          'Buyer #' + id + ' · ' + full.buyer,
+          full.variety + ' · ' + full.bags + ' bags · Net ' + inr(full.net),
+          u,
+          full
+        );
+        await db.run('DELETE FROM sale_dispatches WHERE sale_id=?', [id]);
+        await db.run('DELETE FROM sale_payments WHERE sale_id=?', [id]);
+        await db.run('DELETE FROM sale_requests WHERE sale_id=?', [id]);
+        await db.run('DELETE FROM sales WHERE id=? AND company_id=?', [id, c.id]);
+        await notify(c.id, 'admin', 'Buyer deleted', 'Buyer #' + id + ' (' + full.buyer + ') deleted by ' + u.name, 'bin', id);
+      });
+      cache.invalidateCompany(c.id); cache.invalidateAdmin();
+      metrics.recordBusiness('sales.deleted', 'success');
       return json(res, 200, { ok: true });
     }
     if (!sub && method === 'PATCH') {

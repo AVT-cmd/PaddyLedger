@@ -23,7 +23,8 @@ const paths = {
   truck: 'M3 6h11v9H3z M14 9h4l3 3v3h-7z M7 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4 M17 18a2 2 0 1 0 0-4 2 2 0 0 0 0 4',
   printer: 'M6 9V3h12v6 M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2 M6 14h12v7H6z',
   download: 'M12 3v12 M7 10l5 5 5-5 M4 20h16',
-  book: 'M4 5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-2z M8 7h8 M8 11h8'
+  book: 'M4 5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-2z M8 7h8 M8 11h8',
+  trash: 'M3 6h18 M8 6V4h8v2 M6 6l1 14h10l1-14 M10 11v6 M14 11v6'
 };
 const icon = n => '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="' + (paths[n] || paths.grid) + '"/></svg>';
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -130,6 +131,7 @@ const S = {
     ]
   },
   selectedSubPlan: '',
+  bin: [], binType: 'all',
   manualPayments: [], subscriptionAudit: [], adminPayFilter: 'All',
   settingsTab: 'Company', settingsUnlocked: false, pinResetMode: false,
   operator: null, opPopoverOpen: false, modalActor: null,
@@ -184,7 +186,8 @@ async function refresh() {
     bankDetails: d.bankDetails || S.bankDetails,
     subscriptionPricing: d.subscriptionPricing || S.subscriptionPricing,
     manualPayments: d.manualPayments || [],
-    subscriptionAudit: d.subscriptionAudit || []
+    subscriptionAudit: d.subscriptionAudit || [],
+    bin: d.bin || []
   });
 }
 function liveReminders() {
@@ -337,7 +340,7 @@ function brand() {
   return '<div class="brand"><img src="/mark.svg" alt=""><div><div class="brand-name">PaddyLedger</div><div class="brand-sub">' + esc(t('Trader workspace')) + '</div></div></div>';
 }
 const navGroups = [
-  ['Workspace', [['Overview', 'grid'], ['Purchases', 'receipt'], ['Farmers', 'book'], ['Sales & Stock', 'truck'], ['Payments', 'wallet'], ['Analytics', 'chart']]],
+  ['Workspace', [['Overview', 'grid'], ['Purchases', 'receipt'], ['Farmers', 'book'], ['Sales & Stock', 'truck'], ['Payments', 'wallet'], ['Analytics', 'chart'], ['BIN', 'trash']]],
   ['Management', [['Settings', 'settings']]]
 ];
 function navButton(name, ico) {
@@ -361,7 +364,7 @@ function mobileBottomNav() {
     ['Farmers', 'book'],
     ['Payments', 'wallet']
   ];
-  const moreActive = ['Sales & Stock', 'Analytics', 'Settings'].includes(S.page);
+  const moreActive = ['Sales & Stock', 'Analytics', 'BIN', 'Settings'].includes(S.page);
   return '<nav class="mobile-nav" aria-label="' + esc(t('Navigation')) + '">' + primary.map(([page, ico]) =>
     '<button type="button" class="mobile-nav-btn ' + (S.page === page ? 'active' : '') + '" data-nav="' + esc(page) + '">' +
     icon(ico) + '<span>' + esc(t(page)) + '</span></button>').join('') +
@@ -663,7 +666,8 @@ function card(p) {
     '<div class="card-actions">' + btn(t('Update Payment'), 'payment', 'wallet', 'primary', 'data-id="' + p.id + '"') +
     btn(t('Receipt'), 'receipt', 'printer', 'secondary', 'data-id="' + p.id + '"') +
     btn(t('Edit Details'), 'edit', 'edit', 'secondary', 'data-id="' + p.id + '"') +
-    btn(t('Edits'), 'audit', 'history', 'ghost', 'data-id="' + p.id + '"') + '</div></article>';
+    btn(t('Edits'), 'audit', 'history', 'ghost', 'data-id="' + p.id + '"') +
+    btn(t('Delete'), 'delete-purchase', 'trash', 'ghost danger-link', 'data-id="' + p.id + '"') + '</div></article>';
 }
 function purchaseListRow(p) {
   const fid = p.farmerId || farmerIdFromPhone(p.phone || '');
@@ -680,6 +684,7 @@ function purchaseListRow(p) {
       '<button type="button" class="secondary" data-action="receipt" data-id="' + p.id + '">' + esc(t('Receipt')) + '</button>' +
       '<button type="button" class="secondary" data-action="edit" data-id="' + p.id + '">' + esc(t('Edit')) + '</button>' +
       '<button type="button" class="ghost" data-action="audit" data-id="' + p.id + '">' + esc(t('Edits')) + '</button>' +
+      '<button type="button" class="ghost danger-link" data-action="delete-purchase" data-id="' + p.id + '">' + esc(t('Delete')) + '</button>' +
     '</div></td>' +
   '</tr>';
 }
@@ -820,7 +825,8 @@ function saleCard(s) {
       disps.map(d => dispatchSummaryItemHtml(s.id, d)).join('') + '</div>' : '') +
     '<div class="card-actions">' + btn(t('Create Dispatch'), 'add-dispatch', 'truck', 'primary', 'data-id="' + s.id + '"') +
     btn(t('Record Receipt'), 'sale-payment', 'wallet', 'secondary', 'data-id="' + s.id + '"') +
-    btn(t('Edit Buyer'), 'edit-sale', 'edit', 'ghost', 'data-id="' + s.id + '"') + '</div></article>';
+    btn(t('Edit Buyer'), 'edit-sale', 'edit', 'ghost', 'data-id="' + s.id + '"') +
+    btn(t('Delete'), 'delete-sale', 'trash', 'ghost danger-link', 'data-id="' + s.id + '"') + '</div></article>';
 }
 function salesPage() {
   const stock = stockByVariety();
@@ -1784,6 +1790,7 @@ function teamPage() {
       if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team-role" data-id="' + u.id + '" data-role="' + (u.role === 'co_owner' ? 'employee' : 'co_owner') + '">' + esc(u.role === 'co_owner' ? t('Set as Employee') : t('Make Co-owner')) + '</button>');
       if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) + '</button>');
       if (canManage) acts.push('<button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>');
+      if (canManage && notSelf) acts.push('<button class="link-btn link-danger" data-action="delete-team" data-id="' + u.id + '">' + esc(t('Delete')) + '</button>');
       return '<tr><td class="cell-main">' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td><span class="badge ' + (u.role === 'owner' || u.role === 'co_owner' ? 'approved' : '') + '">' + esc(roleLabel(u.role)) +
         '</span></td><td><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td>' +
         (acts.length ? acts.join(' · ') : '—') + '</td></tr>';
@@ -1823,6 +1830,7 @@ function settingsTeamPanel() {
       if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team-role" data-id="' + u.id + '" data-role="' + (u.role === 'co_owner' ? 'employee' : 'co_owner') + '">' + esc(u.role === 'co_owner' ? t('Set as Employee') : t('Make Co-owner')) + '</button>');
       if (canManage && notSelf) acts.push('<button class="link-btn" data-action="toggle-team" data-id="' + u.id + '">' + esc(t(u.active ? 'Disable' : 'Enable')) + '</button>');
       if (canManage) acts.push('<button class="link-btn" data-action="reset-team" data-id="' + u.id + '">' + esc(t('Reset password')) + '</button>');
+      if (canManage && notSelf) acts.push('<button class="link-btn link-danger" data-action="delete-team" data-id="' + u.id + '">' + esc(t('Delete')) + '</button>');
       return '<tr><td class="cell-main rt-primary">' + esc(u.name) + '</td><td data-label="' + esc(t('Email')) + '">' + esc(u.email) + '</td><td data-label="' + esc(t('Role')) + '"><span class="badge ' + (u.role === 'owner' || u.role === 'co_owner' ? 'approved' : '') + '">' + esc(roleLabel(u.role)) +
         '</span></td><td data-label="' + esc(t('PIN')) + '"><span class="badge ' + (u.hasPin ? '' : 'partial') + '">' + esc(t(u.hasPin ? 'Set' : 'Not set')) + '</span></td>' +
         '<td data-label="' + esc(t('Status')) + '"><span class="badge ' + (u.active ? '' : 'unpaid') + '">' + esc(t(u.active ? 'Active' : 'Disabled')) + '</span></td><td class="rt-action">' +
@@ -2241,6 +2249,150 @@ function adminResetOwnerForm(id) {
   modal(t('Reset owner password'), '<p class="muted">' + esc(c ? c.name + ' · ' + c.ownerEmail : '') + '</p><form id="admin-reset-owner-form" data-id="' + id + '"><div class="form-grid">' +
     field(t('New password'), 'password', '', 'password', 'required minlength="8" maxlength="200" autocomplete="new-password"') + '</div>' + formEnd(t('Reset password')));
 }
+function binTypeLabel(type) {
+  switch (String(type || '').toLowerCase()) {
+    case 'purchase': return t('Purchase');
+    case 'installment': return t('Installment');
+    case 'employee': return t('Employee');
+    case 'sale': return t('Buyer');
+    case 'dispatch': return t('Dispatch');
+    default: return t(type || 'Record');
+  }
+}
+function binFilteredRows() {
+  const q = String(S.query || '').toLowerCase();
+  const type = String(S.binType || 'all').toLowerCase();
+  return (S.bin || []).filter(r => {
+    if (type !== 'all' && r.entityType !== type) return false;
+    if (!q) return true;
+    return [r.title, r.summary, r.entityType, r.deletedByName, r.deletedAt].join(' ').toLowerCase().includes(q);
+  });
+}
+function binTableHtml() {
+  const rows = binFilteredRows();
+  if (!rows.length) {
+    return '<div class="panel">' + empty(t('No deleted records found'), t('Deleted purchases, installments, buyers, dispatches, and employees will appear here permanently.')) + '</div>';
+  }
+  const body = rows.map(r => {
+    const cls = r.entityType === 'employee' ? 'rejected' : r.entityType === 'purchase' || r.entityType === 'sale' ? 'overdue' : 'partial';
+    return '<tr>' +
+      '<td data-label="' + esc(t('Type')) + '"><span class="badge ' + cls + '">' + esc(binTypeLabel(r.entityType)) + '</span></td>' +
+      '<td class="rt-primary"><div class="cell-main">' + esc(r.title) + '</div><div class="cell-sub">' + esc(r.summary || '—') + '</div></td>' +
+      '<td data-label="' + esc(t('Deleted By')) + '"><div class="cell-main">' + esc(r.deletedByName || '—') + '</div><div class="cell-sub">' + esc(roleLabel(r.deletedByRole)) + '</div></td>' +
+      '<td data-label="' + esc(t('Date & Time')) + '">' + esc(formatDateTime24(r.deletedAt)) + '</td>' +
+      '<td class="rt-action"><button type="button" class="link-btn" data-action="bin-detail" data-id="' + r.id + '">' + esc(t('View snapshot')) + '</button></td>' +
+    '</tr>';
+  }).join('');
+  return '<section class="panel"><div class="table-wrap"><table class="responsive-table"><thead><tr>' +
+    '<th>' + esc(t('Type')) + '</th><th>' + esc(t('Deleted Item')) + '</th><th>' + esc(t('Deleted By')) + '</th><th>' + esc(t('Date & Time')) + '</th><th>' + esc(t('Details')) + '</th>' +
+  '</tr></thead><tbody>' + body + '</tbody></table></div></section>';
+}
+function binPage() {
+  const all = S.bin || [];
+  const pCount = all.filter(r => r.entityType === 'purchase' || r.entityType === 'installment').length;
+  const sCount = all.filter(r => r.entityType === 'sale' || r.entityType === 'dispatch').length;
+  const eCount = all.filter(r => r.entityType === 'employee').length;
+  const tabs = [['all', 'All'], ['purchase', 'Purchase'], ['installment', 'Installment'], ['employee', 'Employee'], ['sale', 'Buyer'], ['dispatch', 'Dispatch']];
+  return head(t('BIN'), t('Permanent history of all deleted purchases, installments, buyers, dispatches, and employees. Records in BIN are stored permanently.')) +
+    '<div class="bin-banner">' + icon('shield') + '<span>' + esc(t('Permanent archive: records inside BIN cannot be cleared or erased. Every deletion is stored with the user who deleted it and the exact date & time.')) + '</span></div>' +
+    '<div class="stats">' +
+      stat(t('Total deleted records'), count(all.length), t('Stored permanently'), 'trash', 'rose') +
+      stat(t('Purchases & installments'), count(pCount), t('Purchase history archive'), 'receipt', 'gold') +
+      stat(t('Buyers & dispatches'), count(sCount), t('Sales history archive'), 'truck', 'blue') +
+      stat(t('Employees'), count(eCount), t('Removed team members'), 'users', 'green') +
+    '</div>' +
+    '<div class="toolbar">' +
+      '<input class="search" id="search" placeholder="' + esc(t('Search deleted item, user, or type')) + '" value="' + esc(S.query) + '">' +
+      '<div class="segments">' + tabs.map(([k, lbl]) =>
+        '<button type="button" data-action="bin-type" data-value="' + k + '" class="' + (S.binType === k ? 'selected' : '') + '">' + esc(t(lbl)) + '</button>').join('') +
+      '</div>' +
+    '</div>' +
+    '<div id="bin-results">' + binTableHtml() + '</div>';
+}
+function binDetailModal(r) {
+  const sn = r.snapshot || {};
+  const pairs = [];
+  if (r.entityType === 'employee') {
+    pairs.push([t('Name'), sn.name || '—'], [t('Email'), sn.email || '—'], [t('Role'), roleLabel(sn.role)]);
+  } else if (r.entityType === 'purchase') {
+    pairs.push(
+      [t('Farmer'), sn.farmer || '—'], [t('Farmer ID'), sn.farmerId || '—'],
+      [t('Location'), sn.location || '—'], [t('Mobile No.'), sn.phone || '—'],
+      [t('Variety'), sn.variety || '—'], [t('Quantity'), count(sn.bags) + ' bags + ' + count(sn.extraKg) + ' kg'],
+      [t('Gross Purchase Value (GPV)'), money(sn.gross)], [t('Net Payable Value'), money(sn.net)],
+      [t('Paid'), money(sn.paid)], [t('Due'), money(sn.due)]
+    );
+  } else if (r.entityType === 'installment') {
+    pairs.push(
+      [t('Farmer'), sn.farmer || '—'], [t('Purchase #'), '#' + (sn.purchaseId || '—')],
+      [t('Installment #'), '#' + (sn.seq || '—')], [t('Amount'), money(sn.netAmount ?? sn.amount)],
+      [t('Method'), t(sn.method || '—')], [t('Status'), sn.status || '—'],
+      [t('Date & Time'), formatDateTime24(sn.scheduledAt)], [t('Notes'), sn.notes || '—']
+    );
+  } else if (r.entityType === 'sale') {
+    pairs.push(
+      [t('Buyer Name'), sn.buyer || '—'], [t('Location'), sn.location || '—'],
+      [t('Mobile No.'), sn.phone || '—'], [t('Variety'), sn.variety || '—'],
+      [t('Quantity'), count(sn.bags) + ' bags + ' + count(sn.extraKg) + ' kg'],
+      [t('Gross sale value'), money(sn.gross)], [t('Net receivable'), money(sn.net)],
+      [t('Received'), money(sn.received)], [t('Due'), money(sn.due)]
+    );
+  } else if (r.entityType === 'dispatch') {
+    pairs.push(
+      [t('Buyer Name'), sn.buyer || '—'], [t('Vehicle Number'), sn.vehicleNumber || '—'],
+      [t('Drop Location'), sn.dropLocation || '—'], [t("Driver's Number"), [sn.driverMobile1, sn.driverMobile2].filter(Boolean).join(', ') || '—'],
+      [t('Quantity'), count(sn.bags) + ' bags · ' + count(sn.weightKg) + ' kg'],
+      [t('Travel Expenses for this Dispatch'), money(sn.travelExpenses)],
+      [t('Value of the Dispatch'), money(sn.dispatchValue)],
+      [t('Payment Status'), sn.paymentStatus || '—'], [t('Payment Received By'), sn.paymentReceivedBy || '—']
+    );
+  }
+  const instList = Array.isArray(sn.installments) && sn.installments.length
+    ? '<div class="form-section" style="margin-top:14px"><h3>' + esc(t('Deleted installments')) + ' (' + sn.installments.length + ')</h3>' +
+      sn.installments.map(i => '<div class="history-item"><b>#' + i.seq + ' · ' + money(i.netAmount ?? i.amount) + '</b> · ' + esc(t(i.method)) + ' · ' + esc(i.status) + '<div class="small muted">' + esc(formatDateTime24(i.scheduledAt)) + (i.notes ? ' · ' + esc(i.notes) : '') + '</div></div>').join('') + '</div>'
+    : '';
+  const dispList = Array.isArray(sn.dispatches) && sn.dispatches.length
+    ? '<div class="form-section" style="margin-top:14px"><h3>' + esc(t('Deleted dispatches')) + ' (' + sn.dispatches.length + ')</h3>' +
+      sn.dispatches.map(d => '<div class="history-item"><b>#' + d.seq + ' · ' + esc(d.vehicleNumber) + '</b> · ' + money(d.dispatchValue) + ' · ' + esc(d.paymentStatus) + '<div class="small muted">' + esc(d.dropLocation) + ' · ' + esc(d.driverMobile1) + '</div></div>').join('') + '</div>'
+    : '';
+  modal(t('BIN Snapshot') + ' · ' + r.title,
+    '<div class="bin-banner" style="margin-bottom:14px">' + icon('shield') + '<span>' + esc(t('Permanent BIN Archive — cannot be erased')) + '</span></div>' +
+    '<div class="detail-grid" style="margin-bottom:14px">' +
+      '<div><small>' + esc(t('Type')) + '</small><b>' + esc(binTypeLabel(r.entityType)) + '</b></div>' +
+      '<div><small>' + esc(t('Deleted By')) + '</small><b>' + esc(r.deletedByName) + ' (' + esc(roleLabel(r.deletedByRole)) + ')</b></div>' +
+      '<div><small>' + esc(t('Date & Time')) + '</small><b>' + esc(formatDateTime24(r.deletedAt)) + '</b></div>' +
+    '</div>' +
+    '<div class="bin-snapshot-grid">' + pairs.map(([k, v]) => '<div><small>' + esc(k) + '</small><b>' + esc(v) + '</b></div>').join('') + '</div>' +
+    instList + dispList +
+    '<div class="form-actions"><button type="button" class="primary" data-action="close">' + esc(t('Close')) + '</button></div>', true);
+}
+function deleteTeamModal(id) {
+  const u = S.team.find(x => x.id === id);
+  if (!u) return;
+  modal(t('Delete team member'),
+    '<p class="muted">' + esc(t('Remove {name} ({email}) from the active team? Their login will be revoked immediately and this record will be stored permanently in BIN.', { name: u.name, email: u.email })) + '</p>' +
+    '<form id="delete-team-form" data-id="' + u.id + '"><div class="detail-grid" style="margin:14px 0"><div><small>' + esc(t('Name')) + '</small><b>' + esc(u.name) + '</b></div><div><small>' + esc(t('Role')) + '</small><b>' + esc(roleLabel(u.role)) + '</b></div></div>' +
+    '<div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
+    '<button type="submit" class="danger-btn">' + esc(t('Delete & Move to BIN')) + '</button></div></form>');
+}
+function deletePurchaseModal(p) {
+  if (!p) return;
+  const actor = S.modalActor || S.operator;
+  modal(t('Delete purchase'),
+    '<p class="muted">' + esc(t('Delete Purchase #{id} ({farmer})? All details, payments, and installments will be archived permanently in BIN.', { id: p.id, farmer: p.farmer })) + '</p>' +
+    '<div class="detail-grid" style="margin:14px 0"><div><small>' + esc(t('Gross Purchase Value (GPV)')) + '</small><b>' + money(p.gross) + '</b></div><div><small>' + esc(t('Net Payable Value')) + '</small><b>' + money(p.net) + '</b></div>' +
+    '<div><small>' + esc(t('Deleted By')) + '</small><b>' + esc(actor?.name || S.user?.name || '—') + '</b></div></div>' +
+    '<form id="delete-purchase-form" data-id="' + p.id + '"><div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
+    '<button type="submit" class="danger-btn">' + esc(t('Delete & Move to BIN')) + '</button></div></form>');
+}
+function deleteSaleModal(s) {
+  if (!s) return;
+  modal(t('Delete buyer'),
+    '<p class="muted">' + esc(t('Delete Buyer #{id} ({buyer}) and its dispatches? All details will be archived permanently in BIN.', { id: s.id, buyer: s.buyer })) + '</p>' +
+    '<div class="detail-grid" style="margin:14px 0"><div><small>' + esc(t('Buyer Name')) + '</small><b>' + esc(s.buyer) + '</b></div><div><small>' + esc(t('Net receivable')) + '</small><b>' + money(s.net) + '</b></div></div>' +
+    '<form id="delete-sale-form" data-id="' + s.id + '"><div class="form-error" role="alert"></div><div class="form-actions"><button type="button" class="ghost" data-action="close">' + esc(t('Cancel')) + '</button>' +
+    '<button type="submit" class="danger-btn">' + esc(t('Delete & Move to BIN')) + '</button></div></form>');
+}
 function pageContent() {
   switch (S.page) {
     case 'Overview': return overview();
@@ -2248,6 +2400,7 @@ function pageContent() {
     case 'Farmers': return farmersPage();
     case 'Sales & Stock': return salesPage();
     case 'Analytics': return analyticsPage();
+    case 'BIN': return binPage();
     case 'Team members': S.settingsTab = 'Team'; return settingsPage();
     case 'Settings': return settingsPage();
     case 'Subscription': S.settingsTab = 'Subscription'; return settingsPage();
@@ -2327,11 +2480,12 @@ function nav(page) {
 function resultsOnly() {
   const cards = document.querySelector('#card-results'), analytics = document.querySelector('#analytics-results');
   const farmers = document.querySelector('#farmers-results'), sales = document.querySelector('#sales-results');
-  const adminTraders = document.querySelector('#admin-traders-results');
+  const adminTraders = document.querySelector('#admin-traders-results'), binRes = document.querySelector('#bin-results');
   if (cards) cards.innerHTML = cardResults();
   if (analytics) analytics.innerHTML = analyticsResult();
   if (farmers) farmers.innerHTML = farmersTable();
   if (adminTraders) adminTraders.innerHTML = adminTradersTable(filteredAdminCompanies());
+  if (binRes) binRes.innerHTML = binTableHtml();
   if (sales) {
     const q = S.query.toLowerCase();
     const rows = S.sales.filter(s => saleMatchQuery(s, q))
@@ -2586,6 +2740,11 @@ document.addEventListener('click', async e => {
         S.from = y + '-01-01'; S.to = y + '-12-31'; render(); break;
       }
       case 'add-team': teamForm(); break;
+      case 'delete-purchase': if (p) openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: actor => { S.modalActor = actor; deletePurchaseModal(p); } }); break;
+      case 'delete-sale': { const s = S.sales.find(x => x.id === id); if (s) deleteSaleModal(s); break; }
+      case 'delete-team': deleteTeamModal(id); break;
+      case 'bin-type': S.binType = el.dataset.value || 'all'; render(); break;
+      case 'bin-detail': { const r = (S.bin || []).find(x => x.id === id); if (r) binDetailModal(r); break; }
       case 'reset-team': resetTeam(id); break;
       case 'reset-team-pin': resetTeamPin(id); break;
       case 'toggle-team': {
@@ -2645,6 +2804,7 @@ document.addEventListener('click', async e => {
         dialog.close();
         if (refType === 'purchase') { const pr = S.purchases.find(x => x.id === refId); render(); if (pr) paymentForm(pr); }
         else if (refType === 'sale') nav('Sales & Stock');
+        else if (refType === 'bin') nav('BIN');
         else if (refType === 'subscription') nav('Subscription');
         else if (refType === 'company' && S.user?.role === 'admin') { render(); if (S.admin.companies.some(c => c.id === refId)) adminCompany(refId); }
         else render();
@@ -2980,7 +3140,21 @@ document.addEventListener('submit', async e => {
         await refresh();
         const updated = S.purchases.find(x => x.id === Number(f.dataset.id));
         if (updated) paymentForm(updated); else dialog.close();
-        render(); toast(t('Installment deleted.')); break;
+        render(); toast(t('Installment deleted and archived in BIN.')); break;
+      }
+      case 'delete-purchase-form': {
+        const actor = S.modalActor || S.operator;
+        if (!actor) { openOperatorPopup({ title: t('Handled by & PIN'), forcePrompt: true, onVerified: a => { S.modalActor = a; } }); break; }
+        await api('purchases/' + f.dataset.id, 'DELETE', { actedBy: actor.id, actorPin: actor.pin });
+        dialog.close(); await refresh(); render(); toast(t('Purchase deleted and archived in BIN.')); break;
+      }
+      case 'delete-sale-form': {
+        await api('sales/' + f.dataset.id, 'DELETE', {});
+        dialog.close(); await refresh(); render(); toast(t('Buyer deleted and archived in BIN.')); break;
+      }
+      case 'delete-team-form': {
+        await api('team/' + f.dataset.id, 'DELETE', {});
+        dialog.close(); await refresh(); render(); toast(t('Team member deleted and archived in BIN.')); break;
       }
       case 'payment-form':
         v.paidAt = iso(v.paidAt); f.dataset.key ||= crypto.randomUUID(); v.requestKey = f.dataset.key;

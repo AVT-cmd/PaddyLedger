@@ -686,6 +686,52 @@ test('Company purchase, payments, edits and isolation', async () => {
     assert.ok(invAnn.includes('Annually Subscription'));
     assert.ok(invAnn.includes('9,999.00'));
     assert.ok(invAnn.includes('365 days'));
+
+    // Delete Employee + Delete Purchase + Delete Buyer + Permanent BIN Archive
+    // 1. Delete Purchase (requires active actor/PIN)
+    const delTargetPur = await call('purchases', 'POST', {
+      farmer: 'ToDeleteFarmer', location: 'VZG', phone: '9848099887', price: 2100, bags: 10, bagWeight: 65, extraKg: 0,
+      variety: 'Common', feesApplicable: false, ccOnGpv: false, actorPin: '4321'
+    }, a3.cookie, '10.0.0.9');
+    assert.equal(delTargetPur.status, 201);
+    const delPurId = delTargetPur.data.id;
+    assert.equal((await call('purchases/' + delPurId, 'DELETE', { actorPin: '9999' }, a3.cookie)).status, 401);
+    assert.equal((await call('purchases/' + delPurId, 'DELETE', { actorPin: '4321' }, a3.cookie)).status, 200);
+    assert.ok(!(await call('data', 'GET', null, a3.cookie)).data.purchases.some(x => x.id === delPurId));
+
+    // 2. Delete Buyer / Sale (cascades dispatches & logs to BIN)
+    const delTargetSale = await call('sales', 'POST', {
+      buyer: 'ToDeleteBuyer', location: 'VJA', phone: '9848077665', variety: 'Common', price: 2200, bags: 5, bagWeight: 65, extraKg: 0, transport: 0,
+      dispatches: [{ vehicleNumber: 'AP 16 ZZ 0001', dropLocation: 'VJA Mill', driverMobile1: '9000123456', bags: 5, weightKg: 325, travelExpenses: 100, dispatchValue: 7150, paymentMethod: 'Cash', paymentStatus: 'DUE' }]
+    }, a3.cookie, '10.0.0.9');
+    assert.equal(delTargetSale.status, 201);
+    assert.equal((await call('sales/' + delTargetSale.data.id, 'DELETE', {}, a3.cookie)).status, 200);
+    assert.ok(!(await call('data', 'GET', null, a3.cookie)).data.sales.some(x => x.id === delTargetSale.data.id));
+
+    // 3. Delete Employee (soft-delete preserves FK on existing purchases, revokes session, frees email)
+    assert.equal((await call('team/' + a3.data.user.id, 'DELETE', {}, a3.cookie)).status, 400); // cannot delete self
+    assert.equal((await call('team/' + employee.data.user.id, 'DELETE', {}, employee.cookie)).status, 403); // employee cannot delete
+    assert.equal((await call('team/' + employee.data.user.id, 'DELETE', {}, a3.cookie)).status, 200);
+    assert.ok(!(await call('data', 'GET', null, a3.cookie)).data.team.some(x => x.id === employee.data.user.id));
+    assert.equal((await call('me', 'GET', null, employee.cookie)).status, 401);
+    assert.equal((await call('login', 'POST', { email: 'buyer@example.com', password: 'password123' })).status, 401);
+    // Original purchase created by deleted employee still exists with their name
+    assert.equal((await call('data', 'GET', null, a3.cookie)).data.purchases.find(x => x.id === id).employee, 'Buyer');
+    // Re-creating a new team member with the freed email works
+    assert.equal((await call('team', 'POST', { name: 'New Buyer', email: 'buyer@example.com', password: 'password123', role: 'employee' }, a3.cookie)).status, 201);
+
+    // 4. Verify BIN contains permanent entries for installment, dispatch, purchase, sale, and employee
+    const binA = (await call('bin', 'GET', null, a3.cookie)).data;
+    assert.ok(binA.items.some(r => r.entityType === 'employee' && r.title === 'Buyer' && r.deletedByName && r.deletedAt));
+    assert.ok(binA.items.some(r => r.entityType === 'purchase' && r.entityId === delPurId && r.snapshot.farmer === 'ToDeleteFarmer'));
+    assert.ok(binA.items.some(r => r.entityType === 'sale' && r.entityId === delTargetSale.data.id && r.snapshot.buyer === 'ToDeleteBuyer'));
+    assert.ok(binA.items.some(r => r.entityType === 'installment'));
+    assert.ok(binA.items.some(r => r.entityType === 'dispatch'));
+    // Tenant isolation & permanence (no DELETE endpoints for BIN)
+    assert.equal((await call('bin', 'GET', null, b.cookie)).data.total, 0);
+    assert.equal((await call('bin', 'DELETE', {}, a3.cookie)).status, 404);
+    assert.equal((await call('bin/' + binA.items[0].id, 'DELETE', {}, a3.cookie)).status, 404);
+    assert.equal((await call('bin?type=employee', 'GET', null, a3.cookie)).data.items.length, 1);
   } finally {
     child.kill();
     await new Promise(resolve=>child.exitCode!==null ? resolve() : child.once('exit',resolve));
@@ -724,7 +770,8 @@ test('Workspace screens render with sample records', () => {
       price:2350,bags:20,bagWeight:65,extraKg:0,variety:'Common',transport:500,saleAt:new Date().toISOString(),
       gross:3055000,expenses:50000,net:3005000,received:2000000,due:1005000,overpaid:0,totalKg:1300,quintals:13,
       status:'Partially Received',payments:[],employee:'Buyer',notes:''}];
-    S.team=[]; S.plans=[]; S.requests=[];
+    S.team=[{id:2,name:'Staff One',email:'staff@example.com',role:'employee',active:1,hasPin:true}]; S.plans=[]; S.requests=[];
+    S.bin=[{id:1,entityType:'employee',entityId:9,title:'Old Staff',summary:'Employee · old@example.com',deletedByName:'Owner',deletedByRole:'owner',deletedAt:new Date().toISOString(),snapshot:{name:'Old Staff',email:'old@example.com',role:'employee'}}];
     S.emails=[{id:1,event_type:'purchase_created',recipients:'farmer@example.com, traderledgeradmin@gmail.com',subject:'New Purchase #1',status:'queued',created_at:new Date().toISOString()}];
     S.admin={companies:[{id:1,name:'Test trader',plan:'Monthly',expires:new Date().toISOString(),active:true}],plans:[{name:'Monthly',price:99900,months:1}],requests:[],payments:[],revenue:0,notifications:[],emails:S.emails,emailSettings:{companyEmail:'traderledgeradmin@gmail.com',smtpHost:'smtp.gmail.com',smtpPort:465,smtpUser:'traderledgeradmin@gmail.com',hasSmtpPass:false,autoPaymentAlerts:true,autoFestivalGreetings:true,publicUrl:''},festivals:[{id:'sankranti',en:'Makar Sankranti',te:'మకర సంక్రాంతి',hi:'मकर संक्रांति'}]};
     S.notifications=[
@@ -734,7 +781,7 @@ test('Workspace screens render with sample records', () => {
   `,context);
   for (const lang of ['en','te','hi']) {
     vm.runInContext('S.lang=setLang('+JSON.stringify(lang)+'); S.settingsUnlocked=false; S.company.hasSettingsPin=true;',context);
-    for (const page of ['Overview','Purchases','Farmers','Sales & Stock','Payments','Analytics','Settings']) {
+    for (const page of ['Overview','Purchases','Farmers','Sales & Stock','Payments','Analytics','BIN','Settings']) {
       vm.runInContext('S.page='+JSON.stringify(page)+'; render();',context);
       assert.ok(elements['#app'].innerHTML.includes('PaddyLedger'),lang+':'+page);
       assert.ok(!elements['#app'].innerHTML.includes('undefined'),lang+':'+page);
@@ -862,6 +909,16 @@ test('Workspace screens render with sample records', () => {
   const tfHtml = elements['#modal-content'].innerHTML;
   assert.ok(tfHtml.includes('name="role"'));
   assert.ok(tfHtml.includes('Co-owner'));
+  vm.runInContext('S.settingsUnlocked=true; S.page="Settings"; S.settingsTab="Team"; render();', context);
+  assert.ok(elements['#app'].innerHTML.includes('delete-team'), 'Team table must include Delete action button');
+  vm.runInContext('S.page="BIN"; render();', context);
+  const binHtml = elements['#app'].innerHTML;
+  assert.ok(binHtml.includes('Old Staff'));
+  assert.ok(binHtml.includes('Deleted By'));
+  assert.ok(binHtml.includes('Permanent archive'));
+  assert.ok(!binHtml.includes('Clear BIN') && !binHtml.includes('Empty BIN'));
+  vm.runInContext('binDetailModal(S.bin[0]); deleteTeamModal(2); deletePurchaseModal(S.purchases[0]); deleteSaleModal(S.sales[0]);', context);
+  assert.ok(!elements['#modal-content'].innerHTML.includes('undefined'));
   vm.runInContext('S.settingsUnlocked=true; S.page="Settings"; S.settingsTab="Subscription"; render();', context);
   const subHtml = elements['#app'].innerHTML;
   for (const tok of ['Monthly','6 Months','Annually','799','5,499','9,999','14-day free trial','Choose your subscription plan']) {
